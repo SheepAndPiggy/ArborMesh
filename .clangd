@@ -1,0 +1,47 @@
+# clangd configuration for CUDA 13.x and the current NVIDIA GPU.
+CompileFlags:
+  Compiler: /usr/bin/clang++-22
+  CompilationDatabase: build
+  Add:
+    - --cuda-path=/usr/local/cuda-13.4
+    - -I/usr/local/cuda-13.4/include
+    - -I/usr/local/cuda-13.4/include/cccl
+    - --cuda-gpu-arch=sm_120
+    - -Wno-unknown-cuda-version
+    - -Wno-pragma-system-header-outside-header
+  Remove:
+    - -G
+    - -stdpar
+    - "-Xfatbin*"
+    - "-Xcompiler*"
+    - "-Xcudafe*"
+    - "-rdc=*"
+    - "-gpu=*"
+    - "--diag_suppress*"
+    - "-gencode*"
+    - "--generate-code*"
+    - -fcoroutines
+    - "-ccbin*"
+    - "--compiler-options*"
+    - "--extended-lambda"
+    - "--expt-extended-lambda"
+    - "--expt-relaxed-constexpr"
+    - -forward-unknown-to-host-compiler
+    - -Werror=cross-execution-space-call
+    - -allow-unsupported-compiler
+
+---
+
+If:
+  PathMatch: '.*\.(cu|cuh)$'
+CompileFlags:
+  Add:
+    - -x
+    - cuda
+Diagnostics:
+  Suppress:
+    - variadic_device_fn
+    - attributes_not_allowed
+    - template_param_shadow
+    - deduction_guide_target_attr
+    - shared_var_init
