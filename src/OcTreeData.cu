@@ -1,5 +1,6 @@
 #include "OcTreeData.hpp"
 
+#include <thrust/binary_search.h>
 #include <thrust/copy.h>
 #include <thrust/count.h>
 #include <thrust/execution_policy.h>
@@ -66,6 +67,37 @@ __device__ std::uint32_t findLeaf(
         }
     }
     return lo - 1;
+}
+
+// Leaf across one face of the leaf with min corner u and edge length size
+// (integer units): the leaf holding the unit cell just outside the face at
+// the min corner. It always shares a face with the leaf, and when it is not
+// finer it is the only leaf across that face. Returns false on the domain
+// boundary.
+__device__ bool faceNeighbor(
+    const GridGeometry& grid,
+    const MortonCode* codes,
+    std::uint32_t count,
+    const std::uint32_t u[3],
+    std::uint32_t size,
+    int axis,
+    int side,
+    std::uint32_t& neighbor
+) {
+    std::uint32_t p[3] = {u[0], u[1], u[2]};
+    if (side == 0) {
+        if (u[axis] == 0) {
+            return false;
+        }
+        p[axis] = u[axis] - 1;
+    } else {
+        if (u[axis] + size >= grid.unitCount[axis]) {
+            return false;
+        }
+        p[axis] = u[axis] + size;
+    }
+    neighbor = findLeaf(codes, count, morton::encode(p[0], p[1], p[2]));
+    return true;
 }
 
 __global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCode* codes) {
@@ -151,20 +183,10 @@ __global__ void balanceFront(
     bool violated = false;
     for (int axis = 0; axis < 3; ++axis) {
         for (int side = 0; side < 2; ++side) {
-            std::uint32_t p[3] = {u[0], u[1], u[2]};
-            if (side == 0) {
-                if (u[axis] == 0) {
-                    continue;
-                }
-                p[axis] = u[axis] - 1;
-            } else {
-                if (u[axis] + size >= grid.unitCount[axis]) {
-                    continue;
-                }
-                p[axis] = u[axis] + size;
+            std::uint32_t j = 0;
+            if (!faceNeighbor(grid, codes, count, u, size, axis, side, j)) {
+                continue;
             }
-            const std::uint32_t j =
-                findLeaf(codes, count, morton::encode(p[0], p[1], p[2]));
             if (levels[j] + 1 < level) {
                 split[j] = 1;  // idempotent concurrent store
                 violated = true;
@@ -206,6 +228,121 @@ __global__ void scatterSplit(
         outLevels[o] = level;
         outFlags[o] = flags[i];
         outState[o] = keep != nullptr ? keep[i] : 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zone classification: lock-free union-find over the face adjacency of the
+// non-cut leaves (the scheme of ECL-CC, Jaiganesh & Burtscher 2018).
+
+struct IsOwnLabel {
+    const std::uint32_t* labels;
+    const std::uint8_t* flags;
+    __device__ bool operator()(std::uint32_t i) const {
+        return (flags[i] & LeafSurface) == 0 && labels[i] == i;
+    }
+};
+
+struct IsZone {
+    std::uint8_t zone;
+    __host__ __device__ bool operator()(std::uint8_t value) const {
+        return value == zone;
+    }
+};
+
+__global__ void initLabels(std::uint32_t count, std::uint32_t* labels) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        labels[i] = i;
+    }
+}
+
+// Root of the set holding x, halving the path on the way. A parent is only
+// ever replaced by one of its ancestors, so concurrent updates are benign.
+__device__ std::uint32_t findRoot(std::uint32_t* labels, std::uint32_t x) {
+    while (true) {
+        const std::uint32_t parent = labels[x];
+        if (parent == x) {
+            return x;
+        }
+        const std::uint32_t grand = labels[parent];
+        if (grand != parent) {
+            labels[x] = grand;
+        }
+        x = parent;
+    }
+}
+
+// Roots are hooked under the smaller index, which rules out cycles.
+__device__ void uniteSets(std::uint32_t* labels, std::uint32_t a, std::uint32_t b) {
+    while (true) {
+        a = findRoot(labels, a);
+        b = findRoot(labels, b);
+        if (a == b) {
+            return;
+        }
+        if (a < b) {
+            const std::uint32_t t = a;
+            a = b;
+            b = t;
+        }
+        if (atomicCAS(&labels[a], a, b) == a) {
+            return;
+        }
+    }
+}
+
+// Joins every non-cut leaf with its non-cut face neighbors. Each adjacent
+// pair is seen from its finer (or equal) side, so the six probes of
+// faceNeighbor cover the whole adjacency without requiring a balanced tree.
+__global__ void uniteFaceNeighbors(
+    GridGeometry grid,
+    const MortonCode* codes,
+    const Level* levels,
+    const std::uint8_t* flags,
+    std::uint32_t count,
+    std::uint32_t* labels
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count || (flags[i] & LeafSurface) != 0) {
+        return;
+    }
+    std::uint32_t u[3];
+    morton::decode(codes[i], u[0], u[1], u[2]);
+    const std::uint32_t size = cellUnits(grid, levels[i]);
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int side = 0; side < 2; ++side) {
+            std::uint32_t j = 0;
+            if (faceNeighbor(grid, codes, count, u, size, axis, side, j) &&
+                (flags[j] & LeafSurface) == 0) {
+                uniteSets(labels, i, j);
+            }
+        }
+    }
+}
+
+__global__ void flattenLabels(std::uint32_t count, std::uint32_t* labels) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        labels[i] = findRoot(labels, i);
+    }
+}
+
+__global__ void assignZones(
+    const std::uint8_t* flags,
+    const std::uint32_t* labels,
+    std::uint32_t count,
+    std::uint32_t fluidLabel,
+    std::uint8_t* zones
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    if ((flags[i] & LeafSurface) != 0) {
+        zones[i] = mesh::CUT_ZONE;
+    } else {
+        zones[i] = labels[i] == fluidLabel ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
     }
 }
 
@@ -272,6 +409,7 @@ void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& rootSize
     levels_.resizeDiscard(n);
     flags_.resizeDiscard(n);
     state_.resizeDiscard(n);
+    zonesValid_ = false;
     buildRootCells<<<blocksFor(n), kBlockSize>>>(grid_, n, codes_.data());
     checkLaunch("buildRootCells");
     thrust::sort(thrust::device, codes_.data(), codes_.data() + n);
@@ -354,6 +492,7 @@ std::size_t OcTreeData::splitMarked(const std::uint8_t* split, const std::uint8_
     levels_.swap(nextLevels_);
     flags_.swap(nextFlags_);
     state_.swap(nextState_);
+    zonesValid_ = false;
     return splits;
 }
 
@@ -449,11 +588,91 @@ BalanceStats OcTreeData::balance() {
     return stats;
 }
 
+ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
+    const std::size_t n = leafCount();
+    if (n == 0) {
+        throw std::logic_error("OcTreeData: classifyZones needs a base grid");
+    }
+    const auto count = static_cast<std::uint32_t>(n);
+
+    // Leaf holding the seed point.
+    const double point[3] = {seed.x, seed.y, seed.z};
+    const double units = static_cast<double>(1u << grid_.unitLevel);
+    std::uint32_t u[3];
+    for (int a = 0; a < 3; ++a) {
+        const double t = (point[a] - grid_.origin[a]) / (grid_.rootSize[a] / units);
+        if (!(t >= 0.0) || !(t <= static_cast<double>(grid_.unitCount[a]))) {
+            throw std::invalid_argument("OcTreeData: the seed point lies outside the domain");
+        }
+        const double cell = std::floor(t);
+        u[a] = cell >= static_cast<double>(grid_.unitCount[a])
+            ? grid_.unitCount[a] - 1
+            : static_cast<std::uint32_t>(cell);
+    }
+    const MortonCode seedCode = morton::encode(u[0], u[1], u[2]);
+    const MortonCode* upper = thrust::upper_bound(
+        thrust::device, codes_.data(), codes_.data() + n, seedCode
+    );
+    const auto seedLeaf = static_cast<std::size_t>(upper - codes_.data()) - 1;
+    std::uint8_t seedFlags = 0;
+    gpu::check(
+        cudaMemcpy(&seedFlags, flags_.data() + seedLeaf, sizeof(seedFlags), cudaMemcpyDeviceToHost),
+        "read seed flags"
+    );
+    if ((seedFlags & LeafSurface) != 0) {
+        throw std::invalid_argument(
+            "OcTreeData: the seed point lies in a cell cut by the surface; "
+            "move it at least one cell away from the surface"
+        );
+    }
+
+    labels_.resizeDiscard(n);
+    initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+    checkLaunch("initLabels");
+    uniteFaceNeighbors<<<blocksFor(n), kBlockSize>>>(
+        grid_, codes_.data(), levels_.data(), flags_.data(), count, labels_.data()
+    );
+    checkLaunch("uniteFaceNeighbors");
+    flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+    checkLaunch("flattenLabels");
+
+    std::uint32_t fluidLabel = 0;
+    gpu::check(
+        cudaMemcpy(&fluidLabel, labels_.data() + seedLeaf, sizeof(fluidLabel), cudaMemcpyDeviceToHost),
+        "read seed label"
+    );
+    zones_.resizeDiscard(n);
+    assignZones<<<blocksFor(n), kBlockSize>>>(
+        flags_.data(), labels_.data(), count, fluidLabel, zones_.data()
+    );
+    checkLaunch("assignZones");
+    zonesValid_ = true;
+
+    ZoneStats stats;
+    const std::uint8_t* zones = zones_.data();
+    stats.fluidCount = static_cast<std::size_t>(
+        thrust::count_if(thrust::device, zones, zones + n, IsZone{mesh::FLUID_ZONE})
+    );
+    stats.cutCount = static_cast<std::size_t>(
+        thrust::count_if(thrust::device, zones, zones + n, IsZone{mesh::CUT_ZONE})
+    );
+    stats.geomCount = n - stats.fluidCount - stats.cutCount;
+    stats.componentCount = static_cast<std::size_t>(thrust::count_if(
+        thrust::device,
+        thrust::counting_iterator<std::uint32_t>(0),
+        thrust::counting_iterator<std::uint32_t>(count),
+        IsOwnLabel{labels_.data(), flags_.data()}
+    ));
+    gpu::check(cudaDeviceSynchronize(), "OcTreeData::classifyZones");
+    return stats;
+}
+
 OcTreeDeviceView OcTreeData::deviceView() const noexcept {
     OcTreeDeviceView view;
     view.codes = codes_.data();
     view.levels = levels_.data();
     view.flags = flags_.data();
+    view.zones = zonesValid_ ? zones_.data() : nullptr;
     view.count = static_cast<std::uint32_t>(leafCount());
     view.grid = grid_;
     return view;
@@ -464,6 +683,9 @@ OcTreeHostData OcTreeData::download() const {
     host.codes = codes_.download();
     host.levels = levels_.download();
     host.flags = flags_.download();
+    if (zonesValid_) {
+        host.zones = zones_.download();
+    }
     return host;
 }
 

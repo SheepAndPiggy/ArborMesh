@@ -4,6 +4,7 @@
 #include "MeshIR.hpp"
 #include "Morton.hpp"
 #include "SurfaceData.hpp"
+#include "VolumeMesh.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -99,6 +100,7 @@ struct OcTreeDeviceView {
     const MortonCode* codes = nullptr;
     const Level* levels = nullptr;
     const std::uint8_t* flags = nullptr;
+    const std::uint8_t* zones = nullptr;  // mesh::Zone; null until classifyZones
     std::uint32_t count = 0;
     GridGeometry grid;
 };
@@ -108,6 +110,7 @@ struct OcTreeHostData {
     std::vector<MortonCode> codes;
     std::vector<Level> levels;
     std::vector<std::uint8_t> flags;
+    std::vector<std::uint8_t> zones;  // mesh::Zone; empty until classifyZones
 };
 
 struct RefineStats {
@@ -122,10 +125,18 @@ struct BalanceStats {
     std::size_t leafCount = 0;
 };
 
+struct ZoneStats {
+    std::size_t fluidCount = 0;
+    std::size_t cutCount = 0;
+    std::size_t geomCount = 0;
+    std::size_t componentCount = 0;  // face-connected groups of non-cut leaves
+};
+
 // Linear (leaf-only) Morton octree forest resident on the GPU.
 //
-// Pipeline: buildBaseGrid -> refineToSurface -> balance. Every pass runs on
-// the GPU; the host only reads back scalar counts to drive the loops.
+// Pipeline: buildBaseGrid -> refineToSurface -> balance -> classifyZones.
+// Every pass runs on the GPU; the host only reads back scalar counts to
+// drive the loops.
 class OcTreeData {
 public:
     OcTreeData() = default;
@@ -150,6 +161,18 @@ public:
     // Face 2:1 balance by wavefront propagation outward from the refined
     // surface band.
     BalanceStats balance();
+
+    // Classifies every leaf as mesh::CUT_ZONE (intersects the surface),
+    // mesh::FLUID_ZONE or mesh::GEOM_ZONE. The cut leaves act as walls: the
+    // non-cut leaves are grouped into face-connected components, the
+    // component holding the seed point is the fluid and all others are
+    // geometry. The seed must lie inside the domain, in a leaf that does
+    // not intersect the surface. Any later split invalidates the zones.
+    ZoneStats classifyZones(const mesh::Vec3d& seed);
+
+    bool hasZones() const noexcept {
+        return zonesValid_;
+    }
 
     std::size_t leafCount() const noexcept {
         return codes_.size();
@@ -177,6 +200,8 @@ private:
     gpu::DeviceArray<Level> levels_;
     gpu::DeviceArray<std::uint8_t> flags_;
     gpu::DeviceArray<std::uint8_t> state_;  // active-front membership
+    gpu::DeviceArray<std::uint8_t> zones_;  // mesh::Zone, valid when zonesValid_
+    bool zonesValid_ = false;
 
     // Scratch buffers reused between passes.
     gpu::DeviceArray<MortonCode> nextCodes_;
@@ -187,6 +212,7 @@ private:
     gpu::DeviceArray<std::uint32_t> front_;
     gpu::DeviceArray<std::uint8_t> split_;
     gpu::DeviceArray<std::uint8_t> keep_;
+    gpu::DeviceArray<std::uint32_t> labels_;  // union-find parents
 };
 
 }  // namespace octree

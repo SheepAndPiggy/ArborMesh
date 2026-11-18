@@ -1,6 +1,7 @@
 #pragma once
 
 #include "OcTreeData.hpp"
+#include "VolumeMesh.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -23,7 +24,8 @@ struct VtuWriteStats {
 // Writes the leaves as VTK_HEXAHEDRON cells to a binary (appended raw,
 // UInt64 headers) VTU file. Coincident corners are merged on the GPU;
 // hanging nodes on 2:1 faces are left unconnected.
-// Cell data: "level" and "surface" (1 when the leaf intersects the surface).
+// Cell data: "level", "surface" (1 when the leaf intersects the surface) and,
+// once the tree has been classified, "zone" (mesh::Zone).
 VtuWriteStats writeVtu(const std::string& path, const OcTreeData& tree);
 
 // Crinkle slice: writes only the leaves cut by the plane
@@ -35,5 +37,9 @@ VtuWriteStats writeVtuSlice(
     int axis,
     double value
 );
+
+// Builds the host-side volume mesh (hexahedra, level, zone, domain boundary
+// faces) from a classified tree. Corners are merged on the GPU.
+mesh::VolumeMesh toVolumeMesh(const OcTreeData& tree);
 
 }  // namespace octree

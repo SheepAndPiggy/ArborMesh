@@ -27,23 +27,51 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(CUDAToolkit REQUIRED)
 
-add_executable(
-    meshrefine_cuda_demo
-    src/main.cpp
-    src/cuda_demo.cu
+# Shared mesh library: every source under src/ (apps/ and tests/ hold the
+# entry points with main()).
+file(GLOB_RECURSE MESHREFINE_SOURCES CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
 )
-
-target_include_directories(meshrefine_cuda_demo PRIVATE src)
-target_link_libraries(meshrefine_cuda_demo PRIVATE CUDA::cudart)
-
+add_library(meshrefine STATIC ${MESHREFINE_SOURCES})
+target_include_directories(meshrefine PUBLIC include)
+target_link_libraries(meshrefine PUBLIC CUDA::cudart)
 target_compile_options(
-    meshrefine_cuda_demo
+    meshrefine
     PRIVATE
         "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>"
         "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>"
 )
 
+function(meshrefine_executable name source)
+    add_executable(${name} ${source})
+    target_link_libraries(${name} PRIVATE meshrefine)
+    target_compile_options(
+        ${name}
+        PRIVATE
+            "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>"
+            "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>"
+    )
+endfunction()
+
+meshrefine_executable(octree_to_vtu apps/OcTreeToVtu.cu)
+meshrefine_executable(octree_pipeline apps/OcTreePipeline.cu)
+
 include(CTest)
 if(BUILD_TESTING)
-    add_test(NAME meshrefine_cuda_smoke COMMAND meshrefine_cuda_demo)
+    foreach(test_name
+        vtu_reader_test:tests/VtuReaderTest.cpp
+        stl_reader_test:tests/StlReaderTest.cpp
+        surface_mesh_test:tests/SurfaceMeshTest.cpp
+        vtu_writer_test:tests/VtuWriterTest.cpp
+        stl_writer_test:tests/StlWriterTest.cpp
+        surface_data_test:tests/SurfaceDataTest.cu
+        octree_data_test:tests/OcTreeDataTest.cu
+    )
+        string(REPLACE ":" ";" pair ${test_name})
+        list(GET pair 0 name)
+        list(GET pair 1 source)
+        meshrefine_executable(${name} ${source})
+        add_test(NAME ${name} COMMAND ${name})
+    endforeach()
 endif()

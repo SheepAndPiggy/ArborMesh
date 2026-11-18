@@ -19,6 +19,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 static_assert(std::endian::native == std::endian::little, "VTU writer assumes little endian");
@@ -137,14 +138,30 @@ __global__ void gatherCellData(
     const std::uint32_t* selected,
     std::uint32_t cellCount,
     std::uint8_t* level,
-    std::uint8_t* surfaceFlag
+    std::uint8_t* surfaceFlag,
+    std::uint8_t* zone,
+    std::uint8_t* boundaryMask
 ) {
     const std::uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k < cellCount) {
-        const std::uint32_t i = selected != nullptr ? selected[k] : k;
-        level[k] = tree.levels[i];
-        surfaceFlag[k] = (tree.flags[i] & LeafSurface) != 0 ? 1 : 0;
+    if (k >= cellCount) {
+        return;
     }
+    const std::uint32_t i = selected != nullptr ? selected[k] : k;
+    level[k] = tree.levels[i];
+    surfaceFlag[k] = (tree.flags[i] & LeafSurface) != 0 ? 1 : 0;
+    if (tree.zones != nullptr) {
+        zone[k] = tree.zones[i];
+    }
+    // Bit 2a: face on the domain min of axis a; bit 2a + 1: on the max.
+    std::uint32_t u[3];
+    morton::decode(tree.codes[i], u[0], u[1], u[2]);
+    const std::uint32_t size = cellUnits(tree.grid, tree.levels[i]);
+    unsigned mask = 0;
+    for (int a = 0; a < 3; ++a) {
+        mask |= (u[a] == 0 ? 1u : 0u) << (2 * a);
+        mask |= (u[a] + size == tree.grid.unitCount[a] ? 1u : 0u) << (2 * a + 1);
+    }
+    boundaryMask[k] = static_cast<std::uint8_t>(mask);
 }
 
 struct CutByPlane {
@@ -171,19 +188,32 @@ void writeBlock(std::ofstream& out, const std::vector<T>& data) {
     out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(bytes));
 }
 
-VtuWriteStats writeLeaves(
-    const std::string& path,
+using Clock = std::chrono::steady_clock;
+
+double secondsBetween(Clock::time_point a, Clock::time_point b) {
+    return std::chrono::duration<double>(b - a).count();
+}
+
+// Host copy of the hexahedra built from the (selected) leaves.
+struct LeafArrays {
+    std::vector<double> points;
+    std::vector<std::int32_t> connectivity;
+    std::vector<std::uint8_t> level;
+    std::vector<std::uint8_t> surface;
+    std::vector<std::uint8_t> zone;  // empty when the tree has no zones
+    std::vector<std::uint8_t> boundaryMask;
+    double gpuSeconds = 0.0;
+    double downloadSeconds = 0.0;
+};
+
+LeafArrays extractLeaves(
     const OcTreeData& tree,
     const std::uint32_t* selected,
     std::size_t cellCount
 ) {
     if (cellCount == 0) {
-        throw std::invalid_argument("OcTreeVtuWriter: no cells to write to " + path);
+        throw std::invalid_argument("OcTreeVtuWriter: no cells to export");
     }
-    using Clock = std::chrono::steady_clock;
-    const auto seconds = [](Clock::time_point a, Clock::time_point b) {
-        return std::chrono::duration<double>(b - a).count();
-    };
     const OcTreeDeviceView view = tree.deviceView();
     const auto cells = static_cast<std::uint32_t>(cellCount);
     const auto tGpu = Clock::now();
@@ -214,15 +244,44 @@ VtuWriteStats writeLeaves(
 
     gpu::DeviceArray<std::uint8_t> level(cellCount);
     gpu::DeviceArray<std::uint8_t> surfaceFlag(cellCount);
-    gatherCellData<<<blocksFor(cellCount), kBlockSize>>>(view, selected, cells, level.data(), surfaceFlag.data());
+    gpu::DeviceArray<std::uint8_t> zone(view.zones != nullptr ? cellCount : 0);
+    gpu::DeviceArray<std::uint8_t> boundaryMask(cellCount);
+    gatherCellData<<<blocksFor(cellCount), kBlockSize>>>(
+        view, selected, cells, level.data(), surfaceFlag.data(), zone.data(), boundaryMask.data()
+    );
     gpu::check(cudaGetLastError(), "gatherCellData");
     gpu::check(cudaDeviceSynchronize(), "OcTreeVtuWriter");
     const auto tDownload = Clock::now();
 
-    const std::vector<double> hostPoints = points.download();
-    const std::vector<std::int32_t> hostConnectivity = connectivity.download();
-    const std::vector<std::uint8_t> hostLevel = level.download();
-    const std::vector<std::uint8_t> hostSurface = surfaceFlag.download();
+    LeafArrays host;
+    host.points = points.download();
+    host.connectivity = connectivity.download();
+    host.level = level.download();
+    host.surface = surfaceFlag.download();
+    host.zone = zone.download();
+    host.boundaryMask = boundaryMask.download();
+    host.gpuSeconds = secondsBetween(tGpu, tDownload);
+    host.downloadSeconds = secondsBetween(tDownload, Clock::now());
+    return host;
+}
+
+VtuWriteStats writeLeaves(
+    const std::string& path,
+    const OcTreeData& tree,
+    const std::uint32_t* selected,
+    std::size_t cellCount
+) {
+    if (cellCount == 0) {
+        throw std::invalid_argument("OcTreeVtuWriter: no cells to write to " + path);
+    }
+    const LeafArrays leaves = extractLeaves(tree, selected, cellCount);
+    const std::vector<double>& hostPoints = leaves.points;
+    const std::vector<std::int32_t>& hostConnectivity = leaves.connectivity;
+    const std::vector<std::uint8_t>& hostLevel = leaves.level;
+    const std::vector<std::uint8_t>& hostSurface = leaves.surface;
+    const std::vector<std::uint8_t>& hostZone = leaves.zone;
+    const bool hasZone = !hostZone.empty();
+    const std::size_t pointCount = hostPoints.size() / 3;
     const auto tWrite = Clock::now();
 
     std::vector<std::int64_t> offsets(cellCount);
@@ -232,17 +291,18 @@ VtuWriteStats writeLeaves(
     const std::vector<std::uint8_t> types(cellCount, kVtkHexahedron);
 
     // 3. XML header with the byte offsets of the appended blocks.
-    const std::uint64_t blockBytes[6] = {
+    const std::uint64_t blockBytes[7] = {
         hostPoints.size() * sizeof(double),
         hostConnectivity.size() * sizeof(std::int32_t),
         offsets.size() * sizeof(std::int64_t),
         types.size(),
         hostLevel.size(),
         hostSurface.size(),
+        hostZone.size(),
     };
-    std::uint64_t blockOffset[6];
+    std::uint64_t blockOffset[7];
     std::uint64_t running = 0;
-    for (int b = 0; b < 6; ++b) {
+    for (int b = 0; b < 7; ++b) {
         blockOffset[b] = running;
         running += sizeof(std::uint64_t) + blockBytes[b];
     }
@@ -269,8 +329,12 @@ VtuWriteStats writeLeaves(
            << "        <DataArray type=\"UInt8\" Name=\"level\" format=\"appended\" offset=\""
            << blockOffset[4] << "\"/>\n"
            << "        <DataArray type=\"UInt8\" Name=\"surface\" format=\"appended\" offset=\""
-           << blockOffset[5] << "\"/>\n"
-           << "      </CellData>\n"
+           << blockOffset[5] << "\"/>\n";
+    if (hasZone) {
+        header << "        <DataArray type=\"UInt8\" Name=\"zone\" format=\"appended\" offset=\""
+               << blockOffset[6] << "\"/>\n";
+    }
+    header << "      </CellData>\n"
            << "    </Piece>\n"
            << "  </UnstructuredGrid>\n"
            << "  <AppendedData encoding=\"raw\">\n_";
@@ -287,6 +351,9 @@ VtuWriteStats writeLeaves(
     writeBlock(out, types);
     writeBlock(out, hostLevel);
     writeBlock(out, hostSurface);
+    if (hasZone) {
+        writeBlock(out, hostZone);
+    }
     out << "\n  </AppendedData>\n</VTKFile>\n";
     out.flush();
     if (!out) {
@@ -312,14 +379,28 @@ VtuWriteStats writeLeaves(
     stats.cellCount = cellCount;
     stats.pointCount = pointCount;
     stats.fileBytes = fileBytes;
-    stats.gpuSeconds = seconds(tGpu, tDownload);
-    stats.downloadSeconds = seconds(tDownload, tWrite);
-    stats.writeSeconds = seconds(tWrite, tSync);
-    stats.syncSeconds = seconds(tSync, tEnd);
+    stats.gpuSeconds = leaves.gpuSeconds;
+    stats.downloadSeconds = leaves.downloadSeconds;
+    stats.writeSeconds = secondsBetween(tWrite, tSync);
+    stats.syncSeconds = secondsBetween(tSync, tEnd);
     return stats;
 }
 
 }  // namespace
+
+mesh::VolumeMesh toVolumeMesh(const OcTreeData& tree) {
+    if (!tree.hasZones()) {
+        throw std::logic_error("OcTreeVtuWriter: toVolumeMesh needs classifyZones first");
+    }
+    LeafArrays leaves = extractLeaves(tree, nullptr, tree.leafCount());
+    mesh::VolumeData data;
+    data.points = std::move(leaves.points);
+    data.connectivity = std::move(leaves.connectivity);
+    data.level = std::move(leaves.level);
+    data.zone = std::move(leaves.zone);
+    data.boundaryMask = std::move(leaves.boundaryMask);
+    return mesh::VolumeMesh(std::move(data));
+}
 
 VtuWriteStats writeVtu(const std::string& path, const OcTreeData& tree) {
     return writeLeaves(path, tree, nullptr, tree.leafCount());
