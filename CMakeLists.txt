@@ -67,6 +67,7 @@ if(BUILD_TESTING)
         stl_writer_test:tests/StlWriterTest.cpp
         surface_data_test:tests/SurfaceDataTest.cu
         octree_data_test:tests/OcTreeDataTest.cu
+        zone_classification_test:tests/ZoneClassificationTest.cu
     )
         string(REPLACE ":" ";" pair ${test_name})
         list(GET pair 0 name)
