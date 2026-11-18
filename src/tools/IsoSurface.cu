@@ -311,45 +311,53 @@ __device__ void minimalEdge(const TetContext& ctx, std::uint32_t& a, std::uint32
     }
 }
 
-struct IsoVertex {
-    std::uint64_t k0;  // smaller endpoint key (k0 == k1: the vertex itself)
-    std::uint64_t k1;
-};
+// Iso-surface vertex key: the minimal mesh edge holding the crossing, as
+// (smaller point index << 32) | larger point index; a crossing exactly on a
+// mesh point p is (p << 32) | p. Producers on both sides of a 2:1 interface
+// arrive at the same edge, so equal keys are the same vertex.
+using IsoKey = std::uint64_t;
 
-__host__ __device__ bool operator<(const IsoVertex& x, const IsoVertex& y) {
-    return x.k0 < y.k0 || (x.k0 == y.k0 && x.k1 < y.k1);
-}
-__host__ __device__ bool operator==(const IsoVertex& x, const IsoVertex& y) {
-    return x.k0 == y.k0 && x.k1 == y.k1;
+__host__ __device__ IsoKey edgeKey(std::uint32_t a, std::uint32_t b) {
+    return a < b ? (static_cast<IsoKey>(a) << 32) | b : (static_cast<IsoKey>(b) << 32) | a;
 }
 
-struct IsoVertexLess {
-    __host__ __device__ bool operator()(const IsoVertex& x, const IsoVertex& y) const {
-        return x < y;
-    }
-};
-
-// Crossing vertex on edge (a, b) with a inside (< iso) and b outside.
-__device__ void crossing(const TetContext& ctx, std::uint32_t a, std::uint32_t b, IsoVertex& key, double p[3]) {
-    minimalEdge(ctx, a, b);
-    const double fa = ctx.value[a] - ctx.iso;
-    const double fb = ctx.value[b] - ctx.iso;
-    const double t = fa / (fa - fb);  // fa < 0 <= fb, so t in (0, 1]
-    std::uint32_t ua[3];
-    std::uint32_t ub[3];
-    latticeCoords(ctx.lat, ctx.xyz + 3 * a, ua);
-    latticeCoords(ctx.lat, ctx.xyz + 3 * b, ub);
-    const std::uint64_t ka = pointKey(ua);
-    const std::uint64_t kb = pointKey(ub);
-    if (t >= 1.0) {
-        key = {kb, kb};
-        for (int k = 0; k < 3; ++k) p[k] = ctx.xyz[3 * b + k];
+// Crossing position on the edge (a, b): interpolated from the inside
+// endpoint so that every producer and the final pass agree bit for bit.
+__device__ void crossingPosition(
+    const double* xyz,
+    const double* value,
+    double iso,
+    std::uint32_t a,
+    std::uint32_t b,
+    double p[3]
+) {
+    if (a == b) {
+        for (int k = 0; k < 3; ++k) p[k] = xyz[3 * a + k];
         return;
     }
-    key = ka < kb ? IsoVertex{ka, kb} : IsoVertex{kb, ka};
-    for (int k = 0; k < 3; ++k) {
-        p[k] = ctx.xyz[3 * a + k] + t * (ctx.xyz[3 * b + k] - ctx.xyz[3 * a + k]);
+    if (!(value[a] < iso)) {  // make a the inside endpoint
+        const std::uint32_t t = a;
+        a = b;
+        b = t;
     }
+    const double fa = value[a] - iso;
+    const double fb = value[b] - iso;
+    const double t = fa / (fa - fb);
+    for (int k = 0; k < 3; ++k) {
+        p[k] = xyz[3 * a + k] + t * (xyz[3 * b + k] - xyz[3 * a + k]);
+    }
+}
+
+// Crossing vertex on edge (a, b) with a inside (< iso) and b outside.
+__device__ void crossing(const TetContext& ctx, std::uint32_t a, std::uint32_t b, IsoKey& key, double p[3]) {
+    minimalEdge(ctx, a, b);
+    if (ctx.value[b] - ctx.iso == 0.0) {
+        key = edgeKey(b, b);  // the crossing is the mesh point b itself
+        crossingPosition(ctx.xyz, ctx.value, ctx.iso, b, b, p);
+        return;
+    }
+    key = edgeKey(a, b);
+    crossingPosition(ctx.xyz, ctx.value, ctx.iso, a, b, p);
 }
 
 __device__ void tetVertices(const std::int32_t* conn, std::size_t cell, int tet, std::uint32_t v[4]) {
@@ -383,15 +391,14 @@ __global__ void countTrianglesKernel(TetContext ctx, const std::int32_t* conn, s
     counts[c] = total;
 }
 
-// Writes the triangle so that its normal points from the inside vertices
-// towards the outside vertices.
+// Stores the triangle's vertex keys so that its normal points from the
+// inside vertices towards the outside vertices.
 __device__ void emitTriangle(
-    const IsoVertex key[3],
+    const IsoKey key[3],
     const double p[3][3],
     const double towardOutside[3],
     std::uint64_t slot,
-    IsoVertex* keys,
-    double* positions
+    IsoKey* keys
 ) {
     const double e1[3] = {p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]};
     const double e2[3] = {p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]};
@@ -401,13 +408,9 @@ __device__ void emitTriangle(
         e1[0] * e2[1] - e1[1] * e2[0],
     };
     const bool flip = n[0] * towardOutside[0] + n[1] * towardOutside[1] + n[2] * towardOutside[2] < 0.0;
-    const int order[3] = {0, flip ? 2 : 1, flip ? 1 : 2};
-    for (int k = 0; k < 3; ++k) {
-        keys[3 * slot + k] = key[order[k]];
-        for (int m = 0; m < 3; ++m) {
-            positions[3 * (3 * slot + k) + m] = p[order[k]][m];
-        }
-    }
+    keys[3 * slot + 0] = key[0];
+    keys[3 * slot + 1] = key[flip ? 2 : 1];
+    keys[3 * slot + 2] = key[flip ? 1 : 2];
 }
 
 __global__ void emitTrianglesKernel(
@@ -415,8 +418,7 @@ __global__ void emitTrianglesKernel(
     const std::int32_t* conn,
     std::size_t cells,
     const std::uint64_t* offsets,
-    IsoVertex* keys,
-    double* positions
+    IsoKey* keys
 ) {
     const std::size_t c = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
     if (c >= cells) {
@@ -450,7 +452,7 @@ __global__ void emitTrianglesKernel(
 
         if (nIn == 1 || nOut == 1) {
             // One vertex separated from the other three: one triangle.
-            IsoVertex key[3];
+            IsoKey key[3];
             double p[3][3];
             for (int k = 0; k < 3; ++k) {
                 if (nIn == 1) {
@@ -459,65 +461,68 @@ __global__ void emitTrianglesKernel(
                     crossing(ctx, in[k], out[0], key[k], p[k]);
                 }
             }
-            emitTriangle(key, p, toward, slot++, keys, positions);
+            emitTriangle(key, p, toward, slot++, keys);
         } else {
             // Two and two: quad in cyclic order (i0o0, i0o1, i1o1, i1o0).
-            IsoVertex key[4];
+            IsoKey key[4];
             double p[4][3];
             crossing(ctx, in[0], out[0], key[0], p[0]);
             crossing(ctx, in[0], out[1], key[1], p[1]);
             crossing(ctx, in[1], out[1], key[2], p[2]);
             crossing(ctx, in[1], out[0], key[3], p[3]);
-            const IsoVertex k1[3] = {key[0], key[1], key[2]};
+            const IsoKey k1[3] = {key[0], key[1], key[2]};
             const double p1[3][3] = {
                 {p[0][0], p[0][1], p[0][2]}, {p[1][0], p[1][1], p[1][2]}, {p[2][0], p[2][1], p[2][2]},
             };
-            emitTriangle(k1, p1, toward, slot++, keys, positions);
-            const IsoVertex k2[3] = {key[0], key[2], key[3]};
+            emitTriangle(k1, p1, toward, slot++, keys);
+            const IsoKey k2[3] = {key[0], key[2], key[3]};
             const double p2[3][3] = {
                 {p[0][0], p[0][1], p[0][2]}, {p[2][0], p[2][1], p[2][2]}, {p[3][0], p[3][1], p[3][2]},
             };
-            emitTriangle(k2, p2, toward, slot++, keys, positions);
+            emitTriangle(k2, p2, toward, slot++, keys);
         }
     }
 }
 
+// Replaces every corner key by the index of its unique vertex, in place
+// (the 64-bit slot holds the 32-bit id afterwards).
 __global__ void lookupVerticesKernel(
-    const IsoVertex* unique,
+    const IsoKey* unique,
     std::size_t uniqueCount,
-    const IsoVertex* keys,
-    std::size_t count,
-    std::uint32_t* ids
+    IsoKey* keys,
+    std::size_t count
 ) {
     const std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
     if (i >= count) {
         return;
     }
+    const IsoKey key = keys[i];
     std::size_t lo = 0;
     std::size_t hi = uniqueCount;
     while (lo < hi) {
         const std::size_t mid = lo + (hi - lo) / 2;
-        if (unique[mid] < keys[i]) {
+        if (unique[mid] < key) {
             lo = mid + 1;
         } else {
             hi = mid;
         }
     }
-    ids[i] = static_cast<std::uint32_t>(lo);
+    keys[i] = lo;
 }
 
-__global__ void scatterPositionsKernel(
-    const std::uint32_t* ids,
-    const double* positions,
+__global__ void vertexPositionsKernel(
+    const IsoKey* unique,
     std::size_t count,
-    double* vertexPositions
+    const double* xyz,
+    const double* value,
+    double iso,
+    double* positions
 ) {
-    const std::size_t i = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
-    if (i < count) {
-        // Duplicates carry bit-identical positions, so any writer wins.
-        for (int m = 0; m < 3; ++m) {
-            vertexPositions[3 * static_cast<std::size_t>(ids[i]) + m] = positions[3 * i + m];
-        }
+    const std::size_t v = blockIdx.x * static_cast<std::size_t>(blockDim.x) + threadIdx.x;
+    if (v < count) {
+        const auto a = static_cast<std::uint32_t>(unique[v] >> 32);
+        const auto b = static_cast<std::uint32_t>(unique[v] & 0xffffffffu);
+        crossingPosition(xyz, value, iso, a, b, positions + 3 * v);
     }
 }
 
@@ -676,30 +681,40 @@ mesh::MeshIR extractIsoSurface(const mesh::VolumeMesh& volume, double iso, IsoSu
         throw std::length_error("extractIsoSurface: too many triangles");
     }
     const std::size_t corners = 3 * rawTriangles;
-    gpu::DeviceArray<IsoVertex> keys(corners);
-    gpu::DeviceArray<double> positions(3 * corners);
-    emitTrianglesKernel<<<blocksFor(cells), kBlockSize>>>(
-        ctx, conn.data(), cells, offsets.data(), keys.data(), positions.data()
-    );
+    gpu::DeviceArray<IsoKey> keys(corners);
+    emitTrianglesKernel<<<blocksFor(cells), kBlockSize>>>(ctx, conn.data(), cells, offsets.data(), keys.data());
     checkLaunch("emitTrianglesKernel");
+    gpu::check(cudaDeviceSynchronize(), "emitTrianglesKernel");
+    // Free everything the weld does not need before the large sort.
     offsets.reset();
+    conn.reset();
+    pointKeys.reset();
+    pointOrder.reset();
+    leafCodes.reset();
+    leafSizes.reset();
+    leafCells.reset();
 
     // Weld: sorted unique vertex keys.
-    gpu::DeviceArray<IsoVertex> unique(corners);
-    gpu::check(cudaMemcpy(unique.data(), keys.data(), corners * sizeof(IsoVertex), cudaMemcpyDeviceToDevice), "copy keys");
-    thrust::sort(thrust::device, unique.data(), unique.data() + corners, IsoVertexLess{});
-    const std::size_t vertexCount = static_cast<std::size_t>(
-        thrust::unique(thrust::device, unique.data(), unique.data() + corners) - unique.data()
-    );
-    gpu::DeviceArray<std::uint32_t> ids(corners);
-    lookupVerticesKernel<<<blocksFor(corners), kBlockSize>>>(unique.data(), vertexCount, keys.data(), corners, ids.data());
-    checkLaunch("lookupVerticesKernel");
-    gpu::DeviceArray<double> vertexPositions(3 * vertexCount);
-    scatterPositionsKernel<<<blocksFor(corners), kBlockSize>>>(ids.data(), positions.data(), corners, vertexPositions.data());
-    checkLaunch("scatterPositionsKernel");
-    gpu::check(cudaDeviceSynchronize(), "extractIsoSurface");
+    std::size_t vertexCount = 0;
+    gpu::DeviceArray<double> vertexPositions;
+    {
+        gpu::DeviceArray<IsoKey> unique(corners);
+        gpu::check(cudaMemcpy(unique.data(), keys.data(), corners * sizeof(IsoKey), cudaMemcpyDeviceToDevice), "copy keys");
+        thrust::sort(thrust::device, unique.data(), unique.data() + corners);
+        vertexCount = static_cast<std::size_t>(
+            thrust::unique(thrust::device, unique.data(), unique.data() + corners) - unique.data()
+        );
+        lookupVerticesKernel<<<blocksFor(corners), kBlockSize>>>(unique.data(), vertexCount, keys.data(), corners);
+        checkLaunch("lookupVerticesKernel");
+        vertexPositions.resizeDiscard(3 * vertexCount);
+        vertexPositionsKernel<<<blocksFor(vertexCount), kBlockSize>>>(
+            unique.data(), vertexCount, xyz.data(), current.data(), iso, vertexPositions.data()
+        );
+        checkLaunch("vertexPositionsKernel");
+        gpu::check(cudaDeviceSynchronize(), "extractIsoSurface");
+    }
 
-    const std::vector<std::uint32_t> hostIds = ids.download();
+    const std::vector<IsoKey> hostIds = keys.download();
     const std::vector<double> hostPositions = vertexPositions.download();
     result.geometry.positions.resize(vertexCount);
     for (std::size_t v = 0; v < vertexCount; ++v) {
@@ -708,9 +723,9 @@ mesh::MeshIR extractIsoSurface(const mesh::VolumeMesh& volume, double iso, IsoSu
     result.geometry.triangles.reserve(rawTriangles);
     result.attributes.corner_normals.reserve(corners);
     for (std::size_t t = 0; t < rawTriangles; ++t) {
-        const std::uint32_t a = hostIds[3 * t];
-        const std::uint32_t b = hostIds[3 * t + 1];
-        const std::uint32_t c = hostIds[3 * t + 2];
+        const auto a = static_cast<std::uint32_t>(hostIds[3 * t]);
+        const auto b = static_cast<std::uint32_t>(hostIds[3 * t + 1]);
+        const auto c = static_cast<std::uint32_t>(hostIds[3 * t + 2]);
         if (a == b || b == c || a == c) {
             ++local.degenerateDropped;  // crossing exactly on a mesh point
             continue;
