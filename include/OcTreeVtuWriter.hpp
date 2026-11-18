@@ -1,0 +1,39 @@
+#pragma once
+
+#include "OcTreeData.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+
+namespace octree {
+
+struct VtuWriteStats {
+    std::size_t cellCount = 0;
+    std::size_t pointCount = 0;
+    std::uint64_t fileBytes = 0;
+
+    // Phase times in seconds.
+    double gpuSeconds = 0.0;       // corner merge, connectivity, points (GPU)
+    double downloadSeconds = 0.0;  // device -> host copies
+    double writeSeconds = 0.0;     // serialization into the OS page cache
+    double syncSeconds = 0.0;      // fsync to the storage device
+};
+
+// Writes the leaves as VTK_HEXAHEDRON cells to a binary (appended raw,
+// UInt64 headers) VTU file. Coincident corners are merged on the GPU;
+// hanging nodes on 2:1 faces are left unconnected.
+// Cell data: "level" and "surface" (1 when the leaf intersects the surface).
+VtuWriteStats writeVtu(const std::string& path, const OcTreeData& tree);
+
+// Crinkle slice: writes only the leaves cut by the plane
+// coordinate[axis] == value, i.e. lo <= value < hi along that axis (on the
+// domain max face the last layer is written). axis: 0 = x, 1 = y, 2 = z.
+VtuWriteStats writeVtuSlice(
+    const std::string& path,
+    const OcTreeData& tree,
+    int axis,
+    double value
+);
+
+}  // namespace octree
