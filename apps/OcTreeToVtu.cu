@@ -1,5 +1,6 @@
 // STL -> GPU LBVH -> base grid -> surface refinement -> 2:1 balance
-// -> zone classification -> VTU export, with a wall-clock time per stage.
+// -> refinement regions -> zone classification -> VTU export, with a
+// wall-clock time per stage.
 //
 // Usage:
 //   octree_to_vtu --stl <surface.stl> --level <L>
@@ -9,9 +10,15 @@
 //                 [--parts]                 write <prefix>_{fluid,cut,geom,xmin..zmax}.vtu
 //                 [--no-full]               skip <prefix>.vtu (whole mesh)
 //                 [--slice <axis> <value>]  write <prefix>_slice.vtu
+//                 [--box <xmin> <ymin> <zmin> <xmax> <ymax> <zmax> <level> <surface|volume>]
+//                 [--sphere <cx> <cy> <cz> <r> <level> <surface|volume>]
+//                 [--cylinder <x0> <y0> <z0> <x1> <y1> <z1> <r> <level> <surface|volume>]
+//                 [--region-mesh <file.stl|file.vtu> <level> <surface|volume>]
+//                 refinement regions (repeatable), applied after the 2:1 balance
 
 #include "OcTreeData.hpp"
 #include "OcTreeVtuWriter.hpp"
+#include "RefineRegion.hpp"
 #include "StlReader.hpp"
 #include "SurfaceData.hpp"
 #include "VolumeMesh.hpp"
@@ -54,6 +61,7 @@ struct Options {
     bool parts = false;
     bool full = true;
     std::optional<std::pair<int, double>> slice;
+    std::vector<refine::RefineRegion> regions;
 };
 
 [[noreturn]] void usage(const char* program) {
@@ -62,7 +70,10 @@ struct Options {
         "usage: %s --stl <surface.stl> --level <L>\n"
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          --root <dx> <dy> <dz> --out <prefix>\n"
-        "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n",
+        "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
+        "          [--box x0 y0 z0 x1 y1 z1 L surface|volume] [--sphere cx cy cz r L surface|volume]\n"
+        "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
+        "          [--region-mesh <file> L surface|volume]\n",
         program
     );
     std::exit(2);
@@ -80,6 +91,19 @@ Options parse(int argc, char** argv) {
             }
         };
         auto number = [&]() { return std::stod(argv[++i]); };
+        auto levelArg = [&]() {
+            const int level = std::stoi(argv[++i]);
+            if (level < 0 || level > 255) {
+                throw std::invalid_argument("region level must be in [0, 255]");
+            }
+            return static_cast<octree::Level>(level);
+        };
+        auto modeArg = [&]() {
+            const std::string mode = argv[++i];
+            if (mode == "surface") return refine::RefineMode::Surface;
+            if (mode == "volume") return refine::RefineMode::Volume;
+            throw std::invalid_argument("refine mode must be 'surface' or 'volume', got " + mode);
+        };
         if (key == "--stl") {
             need(1);
             o.stl = argv[++i];
@@ -112,6 +136,33 @@ Options parse(int argc, char** argv) {
             need(2);
             const int axis = std::stoi(argv[++i]);
             o.slice = std::make_pair(axis, number());
+        } else if (key == "--box") {
+            need(8);
+            refine::BoxShape b;
+            b.min.x = number(); b.min.y = number(); b.min.z = number();
+            b.max.x = number(); b.max.y = number(); b.max.z = number();
+            const octree::Level level = levelArg();
+            o.regions.push_back(refine::RefineRegion::box(b, level, modeArg()));
+        } else if (key == "--sphere") {
+            need(6);
+            refine::SphereShape sp;
+            sp.center.x = number(); sp.center.y = number(); sp.center.z = number();
+            sp.radius = number();
+            const octree::Level level = levelArg();
+            o.regions.push_back(refine::RefineRegion::sphere(sp, level, modeArg()));
+        } else if (key == "--cylinder") {
+            need(9);
+            refine::CylinderShape c;
+            c.p0.x = number(); c.p0.y = number(); c.p0.z = number();
+            c.p1.x = number(); c.p1.y = number(); c.p1.z = number();
+            c.radius = number();
+            const octree::Level level = levelArg();
+            o.regions.push_back(refine::RefineRegion::cylinder(c, level, modeArg()));
+        } else if (key == "--region-mesh") {
+            need(3);
+            const std::string path = argv[++i];
+            const octree::Level level = levelArg();
+            o.regions.push_back(refine::RefineRegion::meshFile(path, level, modeArg()));
         } else {
             throw std::invalid_argument("unknown option " + key);
         }
@@ -147,7 +198,7 @@ int main(int argc, char** argv) {
         const mesh::MeshIR surfaceMesh = mesh::readStl(o.stl);
         const double tRead = lap(mark);
 
-        const surface::SurfaceData surfaceData(surfaceMesh.geometry);
+        const surface::SurfaceData surfaceData(surfaceMesh);
         const double tLbvh = lap(mark);
 
         octree::OcTreeData tree(domain, rootSize);
@@ -160,6 +211,13 @@ int main(int argc, char** argv) {
 
         const octree::BalanceStats balance = tree.balance();
         const double tBalance = lap(mark);
+
+        refine::RegionRefineStats regionStats;
+        double tRegions = 0.0;
+        if (!o.regions.empty()) {
+            regionStats = refine::applyRefineRegions(tree, surfaceData, o.regions);
+            tRegions = lap(mark);
+        }
 
         octree::ZoneStats zones;
         double tZones = 0.0;
@@ -221,6 +279,15 @@ int main(int argc, char** argv) {
             std::to_string(balance.rounds) + " rounds, " +
             std::to_string(balance.splitCount) + " splits, " +
             std::to_string(balance.leafCount) + " leaves");
+        if (!o.regions.empty()) {
+            row("refinement regions (GPU)", tRegions,
+                std::to_string(o.regions.size()) + " regions, " +
+                std::to_string(regionStats.iterations) + " iterations, " +
+                std::to_string(regionStats.regionSplits) + " splits; balance " +
+                std::to_string(regionStats.balanceRounds) + " rounds, " +
+                std::to_string(regionStats.balanceSplits) + " splits; " +
+                std::to_string(regionStats.leafCount) + " leaves");
+        }
         if (o.seed) {
             row("zone classification (GPU)", tZones,
                 "fluid " + std::to_string(zones.fluidCount) + ", cut " +
@@ -244,7 +311,7 @@ int main(int argc, char** argv) {
             row("write zone/boundary parts", tParts, std::to_string(partFiles.size()) + " files");
         }
         row("TOTAL", tTotal);
-        row("  octree only (LBVH..zones)", tLbvh + tBase + tRefine + tBalance + tZones);
+        row("  octree only (LBVH..zones)", tLbvh + tBase + tRefine + tBalance + tRegions + tZones);
         std::printf("\nGPU memory in use after balance: %.0f MiB of %.0f MiB (whole device)\n",
                     (totalBytes - freeBytes) / 1048576.0, totalBytes / 1048576.0);
         for (const std::string& path : partFiles) {

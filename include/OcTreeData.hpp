@@ -25,6 +25,12 @@ enum LeafFlags : std::uint8_t {
     LeafNone = 0,
     // The closed leaf box shares at least one point with the surface.
     LeafSurface = 1u << 0,
+    // Bookkeeping for incremental passes, set on every child created by a
+    // split: LeafFresh = created since the last clearFlags, LeafPending =
+    // not evaluated yet. A child also inherits LeafSurface from its parent
+    // as "maybe cut" until updateSurfaceFlags re-tests it.
+    LeafFresh = 1u << 1,
+    LeafPending = 1u << 2,
 };
 
 // Axis-aligned computational domain given by the user. It is independent
@@ -174,6 +180,31 @@ public:
         return zonesValid_;
     }
 
+    // --- Building blocks for incremental passes (e.g. refinement regions).
+
+    // Splits every leaf with split[i] != 0 (device array of leafCount()
+    // bytes). Children get LeafFresh | LeafPending (see LeafFlags).
+    // Returns the split count.
+    std::size_t splitLeaves(const std::uint8_t* split);
+
+    // 2:1 wavefront that starts from the leaves carrying any bit of
+    // flagMask and stops when no violation is left. Assumes the tree was
+    // balanced before those leaves were created.
+    BalanceStats balanceFrom(std::uint8_t flagMask);
+
+    // Re-tests LeafSurface on the leaves that carry any bit of flagMask and
+    // an (inherited) LeafSurface.
+    void updateSurfaceFlags(const surface::SurfaceData& surface, std::uint8_t flagMask);
+
+    // Sets / clears the given bits on every leaf.
+    void setFlags(std::uint8_t mask);
+    void clearFlags(std::uint8_t mask);
+
+    // Device pointer to the per-leaf flags (leafCount() bytes).
+    std::uint8_t* deviceFlags() noexcept {
+        return flags_.data();
+    }
+
     std::size_t leafCount() const noexcept {
         return codes_.size();
     }
@@ -193,6 +224,9 @@ private:
 
     // Fills front_ with the indices of leaves whose state is non-zero.
     std::size_t collectFront();
+
+    // Runs balance rounds from the leaves whose state is non-zero.
+    BalanceStats propagateBalance();
 
     GridGeometry grid_;
 

@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #if defined(__CUDACC__)
 #define SURFACE_HD __host__ __device__ __forceinline__
@@ -32,6 +33,11 @@ struct TriangleD {
     double v[3][3];
 };
 
+// Unit normal of a triangle (the side it points to is "outside").
+struct NormalD {
+    double v[3];
+};
+
 // Device-side, non-owning view of the LBVH (Karras 2012 layout).
 //
 // Nodes [0, triangleCount - 1) are internal, nodes
@@ -43,6 +49,7 @@ struct LbvhView {
     const std::int32_t* left = nullptr;
     const std::int32_t* right = nullptr;
     const TriangleD* triangles = nullptr;
+    const NormalD* normals = nullptr;  // per triangle, same order as triangles
     std::int32_t triangleCount = 0;
 };
 
@@ -51,6 +58,9 @@ class SurfaceData {
 public:
     SurfaceData() = default;
     explicit SurfaceData(const mesh::Geometry& geometry);
+    // Uses attributes.corner_normals (three per triangle) as the outward
+    // normals; falls back to the winding when they are missing.
+    explicit SurfaceData(const mesh::MeshIR& mesh);
 
     SurfaceData(const SurfaceData&) = delete;
     SurfaceData& operator=(const SurfaceData&) = delete;
@@ -58,7 +68,13 @@ public:
     SurfaceData& operator=(SurfaceData&&) noexcept = default;
 
     // Uploads the triangles and builds the LBVH entirely on the GPU.
-    void build(const mesh::Geometry& geometry);
+    // Triangle normals are the normalized sum of their three corner normals
+    // (cornerNormals, three per triangle); with no corner normals, or when
+    // they cancel out, the normal follows the vertex winding (right hand).
+    void build(
+        const mesh::Geometry& geometry,
+        const std::vector<mesh::Vec3d>& cornerNormals = {}
+    );
 
     bool empty() const noexcept {
         return triangleCount_ == 0;
@@ -87,6 +103,7 @@ private:
     BoxD bounds_{};
 
     gpu::DeviceArray<TriangleD> triangles_;
+    gpu::DeviceArray<NormalD> normals_;
     gpu::DeviceArray<std::uint32_t> sortedIds_;
     gpu::DeviceArray<BoxF> boxes_;
     gpu::DeviceArray<std::int32_t> left_;
@@ -221,6 +238,167 @@ __device__ inline bool boxIntersectsSurface(const LbvhView& bvh, const BoxD& box
         stack[top++] = bvh.right[node];
     }
     return false;
+}
+
+#endif  // __CUDACC__
+
+// ---------------------------------------------------------------------------
+// Closest point and signed distance.
+
+// Closest point on a triangle to p (Ericson, Real-Time Collision Detection,
+// section 5.1.5). Works for degenerate triangles as well.
+SURFACE_HD void closestPointOnTriangle(
+    const TriangleD& tri,
+    const double p[3],
+    double q[3]
+) {
+    const double* a = tri.v[0];
+    const double* b = tri.v[1];
+    const double* c = tri.v[2];
+    double ab[3], ac[3], ap[3];
+    for (int k = 0; k < 3; ++k) {
+        ab[k] = b[k] - a[k];
+        ac[k] = c[k] - a[k];
+        ap[k] = p[k] - a[k];
+    }
+    const double d1 = ab[0] * ap[0] + ab[1] * ap[1] + ab[2] * ap[2];
+    const double d2 = ac[0] * ap[0] + ac[1] * ap[1] + ac[2] * ap[2];
+    if (d1 <= 0.0 && d2 <= 0.0) {
+        for (int k = 0; k < 3; ++k) q[k] = a[k];
+        return;
+    }
+    double bp[3];
+    for (int k = 0; k < 3; ++k) bp[k] = p[k] - b[k];
+    const double d3 = ab[0] * bp[0] + ab[1] * bp[1] + ab[2] * bp[2];
+    const double d4 = ac[0] * bp[0] + ac[1] * bp[1] + ac[2] * bp[2];
+    if (d3 >= 0.0 && d4 <= d3) {
+        for (int k = 0; k < 3; ++k) q[k] = b[k];
+        return;
+    }
+    const double vc = d1 * d4 - d3 * d2;
+    if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
+        const double t = d1 / (d1 - d3);
+        for (int k = 0; k < 3; ++k) q[k] = a[k] + t * ab[k];
+        return;
+    }
+    double cp[3];
+    for (int k = 0; k < 3; ++k) cp[k] = p[k] - c[k];
+    const double d5 = ab[0] * cp[0] + ab[1] * cp[1] + ab[2] * cp[2];
+    const double d6 = ac[0] * cp[0] + ac[1] * cp[1] + ac[2] * cp[2];
+    if (d6 >= 0.0 && d5 <= d6) {
+        for (int k = 0; k < 3; ++k) q[k] = c[k];
+        return;
+    }
+    const double vb = d5 * d2 - d1 * d6;
+    if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
+        const double t = d2 / (d2 - d6);
+        for (int k = 0; k < 3; ++k) q[k] = a[k] + t * ac[k];
+        return;
+    }
+    const double va = d3 * d6 - d5 * d4;
+    if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
+        const double t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        for (int k = 0; k < 3; ++k) q[k] = b[k] + t * (c[k] - b[k]);
+        return;
+    }
+    const double sum = va + vb + vc;
+    if (!(sum > 0.0)) {  // degenerate triangle: fall back to vertex a
+        for (int k = 0; k < 3; ++k) q[k] = a[k];
+        return;
+    }
+    const double v = vb / sum;
+    const double w = vc / sum;
+    for (int k = 0; k < 3; ++k) q[k] = a[k] + ab[k] * v + ac[k] * w;
+}
+
+// Nearest surface point of a query.
+//
+// distance >= 0. sign is +1 on the side the normals point to (outside) and
+// -1 on the other side; 0 when p lies on the surface. When several
+// triangles are (numerically) equally close - p is nearest to an edge or a
+// vertex - the triangle whose normal is most aligned with p - q decides the
+// sign, which is exact on a closed, consistently oriented surface.
+struct NearestResult {
+    double distance = 0.0;
+    double point[3] = {0.0, 0.0, 0.0};
+    int sign = 0;
+    std::int32_t triangle = -1;  // index in the Morton-sorted order
+};
+
+#if defined(__CUDACC__)
+
+// Squared distance from p to the box (0 inside).
+__device__ __forceinline__ double boxDistanceSq(const BoxF& box, const double p[3]) {
+    double d2 = 0.0;
+    for (int a = 0; a < 3; ++a) {
+        const double lo = static_cast<double>(box.lo[a]);
+        const double hi = static_cast<double>(box.hi[a]);
+        const double d = p[a] < lo ? lo - p[a] : (p[a] > hi ? p[a] - hi : 0.0);
+        d2 += d * d;
+    }
+    return d2;
+}
+
+// Exact nearest-triangle search; best-first descent with box pruning.
+__device__ inline NearestResult nearestSurfacePoint(const LbvhView& bvh, const double p[3]) {
+    NearestResult result;
+    const std::int32_t n = bvh.triangleCount;
+    if (n == 0) {
+        return result;
+    }
+    const std::int32_t leafBase = n - 1;
+    double best = 1.0e300;    // squared distance
+    double bestCos = 0.0;     // |cos| of the deciding triangle
+    double bestDot = 0.0;     // signed dot used for the sign
+
+    std::int32_t stack[kLbvhStackSize];
+    int top = 0;
+    stack[top++] = 0;
+    while (top > 0) {
+        const std::int32_t node = stack[--top];
+        if (boxDistanceSq(bvh.boxes[node], p) > best) {
+            continue;
+        }
+        if (node >= leafBase) {
+            const std::int32_t t = node - leafBase;
+            double q[3];
+            closestPointOnTriangle(bvh.triangles[t], p, q);
+            const double d[3] = {p[0] - q[0], p[1] - q[1], p[2] - q[2]};
+            const double d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            const double* nrm = bvh.normals[t].v;
+            const double dot = d[0] * nrm[0] + d[1] * nrm[1] + d[2] * nrm[2];
+            const double cosine = d2 > 0.0 ? fabs(dot) / sqrt(d2) : 1.0;
+            const double tolerance = 1.0e-12 * best + 1.0e-300;
+            if (d2 < best - tolerance) {
+                best = d2;
+                bestCos = cosine;
+                bestDot = dot;
+                result.triangle = t;
+                for (int k = 0; k < 3; ++k) result.point[k] = q[k];
+            } else if (d2 <= best + tolerance && cosine > bestCos) {
+                bestCos = cosine;
+                bestDot = dot;
+                result.triangle = t;
+                for (int k = 0; k < 3; ++k) result.point[k] = q[k];
+            }
+            continue;
+        }
+        const std::int32_t l = bvh.left[node];
+        const std::int32_t r = bvh.right[node];
+        const double dl = boxDistanceSq(bvh.boxes[l], p);
+        const double dr = boxDistanceSq(bvh.boxes[r], p);
+        // Push the farther child first so the nearer one is visited first.
+        if (dl <= dr) {
+            if (dr <= best) stack[top++] = r;
+            if (dl <= best) stack[top++] = l;
+        } else {
+            if (dl <= best) stack[top++] = l;
+            if (dr <= best) stack[top++] = r;
+        }
+    }
+    result.distance = sqrt(best);
+    result.sign = best == 0.0 ? 0 : (bestDot >= 0.0 ? 1 : -1);
+    return result;
 }
 
 #endif  // __CUDACC__

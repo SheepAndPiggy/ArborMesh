@@ -68,6 +68,7 @@ if(BUILD_TESTING)
         surface_data_test:tests/SurfaceDataTest.cu
         octree_data_test:tests/OcTreeDataTest.cu
         zone_classification_test:tests/ZoneClassificationTest.cu
+        refine_region_test:tests/RefineRegionTest.cu
     )
         string(REPLACE ":" ";" pair ${test_name})
         list(GET pair 0 name)

@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -75,11 +76,12 @@ __global__ void computeMortonKeys(
     ids[i] = i;
 }
 
-__global__ void gatherTriangles(
-    const TriangleD* input,
+template <typename T>
+__global__ void gatherByIds(
+    const T* input,
     const std::uint32_t* ids,
     std::uint32_t count,
-    TriangleD* output
+    T* output
 ) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
@@ -213,6 +215,45 @@ __global__ void refitInternalBoxes(
     }
 }
 
+// Unit normal per triangle: normalized sum of the corner normals, or the
+// winding normal when no usable corner normals are given.
+std::vector<NormalD> toNormals(
+    const std::vector<TriangleD>& triangles,
+    const std::vector<mesh::Vec3d>& cornerNormals
+) {
+    if (!cornerNormals.empty() && cornerNormals.size() != 3 * triangles.size()) {
+        throw std::invalid_argument("SurfaceData: expected three corner normals per triangle");
+    }
+    std::vector<NormalD> normals(triangles.size());
+    for (std::size_t t = 0; t < triangles.size(); ++t) {
+        double n[3] = {0.0, 0.0, 0.0};
+        if (!cornerNormals.empty()) {
+            for (int k = 0; k < 3; ++k) {
+                const mesh::Vec3d& c = cornerNormals[3 * t + k];
+                n[0] += c.x;
+                n[1] += c.y;
+                n[2] += c.z;
+            }
+        }
+        double length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(length > 0.0) || !std::isfinite(length)) {
+            const double* a = triangles[t].v[0];
+            const double* b = triangles[t].v[1];
+            const double* c = triangles[t].v[2];
+            const double u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+            const double v[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+            n[0] = u[1] * v[2] - u[2] * v[1];
+            n[1] = u[2] * v[0] - u[0] * v[2];
+            n[2] = u[0] * v[1] - u[1] * v[0];
+            length = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        }
+        for (int k = 0; k < 3; ++k) {
+            normals[t].v[k] = length > 0.0 ? n[k] / length : 0.0;
+        }
+    }
+    return normals;
+}
+
 std::vector<TriangleD> toTriangles(const mesh::Geometry& geometry) {
     const std::size_t vertexCount = geometry.positions.size();
     std::vector<TriangleD> triangles(geometry.triangles.size());
@@ -241,8 +282,16 @@ SurfaceData::SurfaceData(const mesh::Geometry& geometry) {
     build(geometry);
 }
 
-void SurfaceData::build(const mesh::Geometry& geometry) {
+SurfaceData::SurfaceData(const mesh::MeshIR& mesh) {
+    build(mesh.geometry, mesh.attributes.corner_normals);
+}
+
+void SurfaceData::build(
+    const mesh::Geometry& geometry,
+    const std::vector<mesh::Vec3d>& cornerNormals
+) {
     const std::vector<TriangleD> hostTriangles = toTriangles(geometry);
+    const std::vector<NormalD> hostNormals = toNormals(hostTriangles, cornerNormals);
     if (hostTriangles.size() >
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() / 2)) {
         throw std::length_error("SurfaceData: too many triangles for the LBVH");
@@ -252,6 +301,7 @@ void SurfaceData::build(const mesh::Geometry& geometry) {
     bounds_ = BoxD{};
     sortedIds_.resizeDiscard(0);
     triangles_.resizeDiscard(0);
+    normals_.resizeDiscard(0);
     boxes_.resizeDiscard(0);
     left_.resizeDiscard(0);
     right_.resizeDiscard(0);
@@ -290,10 +340,20 @@ void SurfaceData::build(const mesh::Geometry& geometry) {
     );
 
     triangles_.resizeDiscard(n);
-    gatherTriangles<<<blocksFor(n), kBlockSize>>>(
+    gatherByIds<<<blocksFor(n), kBlockSize>>>(
         unsorted.data(), sortedIds_.data(), n, triangles_.data()
     );
-    checkLaunch("gatherTriangles");
+    checkLaunch("gather triangles");
+    {
+        gpu::DeviceArray<NormalD> unsortedNormals;
+        unsortedNormals.upload(hostNormals);
+        normals_.resizeDiscard(n);
+        gatherByIds<<<blocksFor(n), kBlockSize>>>(
+            unsortedNormals.data(), sortedIds_.data(), n, normals_.data()
+        );
+        checkLaunch("gather normals");
+        gpu::check(cudaDeviceSynchronize(), "gather normals");
+    }
 
     // 3. Hierarchy (Karras 2012): internal nodes [0, n-1), leaves after.
     const std::size_t nodes = nodeCount();
@@ -335,6 +395,7 @@ LbvhView SurfaceData::view() const noexcept {
     result.left = left_.data();
     result.right = right_.data();
     result.triangles = triangles_.data();
+    result.normals = normals_.data();
     result.triangleCount = static_cast<std::int32_t>(triangleCount_);
     return result;
 }

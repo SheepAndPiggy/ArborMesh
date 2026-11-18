@@ -144,16 +144,54 @@ __global__ void classifySurfaceFront(
     }
 }
 
+// Seeds the balance front. Only a leaf of level >= 2 can have a face
+// neighbor two levels coarser than itself. flagMask == 0 selects every
+// leaf; otherwise only leaves carrying one of its bits.
 __global__ void initBalanceFront(
     const Level* levels,
+    const std::uint8_t* flags,
+    std::uint8_t flagMask,
     std::uint32_t count,
     std::uint8_t* state
 ) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
-        // Only a leaf of level >= 2 can have a face neighbor two levels
-        // coarser than itself.
-        state[i] = levels[i] >= 2 ? 1 : 0;
+        const bool selected = flagMask == 0 || (flags[i] & flagMask) != 0;
+        state[i] = selected && levels[i] >= 2 ? 1 : 0;
+    }
+}
+
+__global__ void updateSurfaceFlagsKernel(
+    surface::LbvhView bvh,
+    GridGeometry grid,
+    const MortonCode* codes,
+    const Level* levels,
+    std::uint32_t count,
+    std::uint8_t flagMask,
+    std::uint8_t* flags
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count || (flags[i] & flagMask) == 0 || (flags[i] & LeafSurface) == 0) {
+        return;
+    }
+    if (surface::boxIntersectsSurface(bvh, cellBox(grid, codes[i], levels[i]))) {
+        flags[i] |= LeafSurface;
+    } else {
+        flags[i] &= static_cast<std::uint8_t>(~LeafSurface);
+    }
+}
+
+__global__ void clearFlagsKernel(std::uint32_t count, std::uint8_t mask, std::uint8_t* flags) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        flags[i] &= static_cast<std::uint8_t>(~mask);
+    }
+}
+
+__global__ void setFlagsKernel(std::uint32_t count, std::uint8_t mask, std::uint8_t* flags) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        flags[i] |= mask;
     }
 }
 
@@ -220,7 +258,11 @@ __global__ void scatterSplit(
         for (unsigned c = 0; c < 8; ++c) {
             outCodes[o + c] = childCode(grid, codes[i], level, c);
             outLevels[o + c] = static_cast<Level>(level + 1);
-            outFlags[o + c] = LeafNone;
+            // Children inherit the surface flag as "maybe cut": a child of
+            // a leaf that misses the surface misses it as well.
+            outFlags[o + c] = static_cast<std::uint8_t>(
+                LeafFresh | LeafPending | (flags[i] & LeafSurface)
+            );
             outState[o + c] = 1;
         }
     } else {
@@ -535,6 +577,7 @@ RefineStats OcTreeData::refineToSurface(
         }
     }
     state_.fillBytes(0);
+    clearFlags(LeafFresh | LeafPending);
     stats.leafCount = leafCount();
     stats.surfaceLeafCount = static_cast<std::size_t>(thrust::count_if(
         thrust::device, flags_.data(), flags_.data() + leafCount(), HasFlag{LeafSurface}
@@ -544,16 +587,33 @@ RefineStats OcTreeData::refineToSurface(
 }
 
 BalanceStats OcTreeData::balance() {
-    BalanceStats stats;
     const std::size_t n = leafCount();
     if (n == 0) {
-        return stats;
+        return {};
     }
     initBalanceFront<<<blocksFor(n), kBlockSize>>>(
-        levels_.data(), static_cast<std::uint32_t>(n), state_.data()
+        levels_.data(), flags_.data(), 0, static_cast<std::uint32_t>(n), state_.data()
     );
     checkLaunch("initBalanceFront");
+    BalanceStats stats = propagateBalance();
+    clearFlags(LeafFresh | LeafPending);
+    return stats;
+}
 
+BalanceStats OcTreeData::balanceFrom(std::uint8_t flagMask) {
+    const std::size_t n = leafCount();
+    if (n == 0 || flagMask == 0) {
+        return {};
+    }
+    initBalanceFront<<<blocksFor(n), kBlockSize>>>(
+        levels_.data(), flags_.data(), flagMask, static_cast<std::uint32_t>(n), state_.data()
+    );
+    checkLaunch("initBalanceFront");
+    return propagateBalance();
+}
+
+BalanceStats OcTreeData::propagateBalance() {
+    BalanceStats stats;
     while (true) {
         const std::size_t frontCount = collectFront();
         if (frontCount == 0) {
@@ -586,6 +646,42 @@ BalanceStats OcTreeData::balance() {
     stats.leafCount = leafCount();
     gpu::check(cudaDeviceSynchronize(), "OcTreeData::balance");
     return stats;
+}
+
+std::size_t OcTreeData::splitLeaves(const std::uint8_t* split) {
+    const std::size_t splits = splitMarked(split, nullptr);
+    state_.fillBytes(0);
+    return splits;
+}
+
+void OcTreeData::updateSurfaceFlags(const surface::SurfaceData& surface, std::uint8_t flagMask) {
+    const std::size_t n = leafCount();
+    if (n == 0) {
+        return;
+    }
+    updateSurfaceFlagsKernel<<<blocksFor(n), kBlockSize>>>(
+        surface.view(), grid_, codes_.data(), levels_.data(),
+        static_cast<std::uint32_t>(n), flagMask, flags_.data()
+    );
+    checkLaunch("updateSurfaceFlags");
+}
+
+void OcTreeData::setFlags(std::uint8_t mask) {
+    const std::size_t n = leafCount();
+    if (n == 0) {
+        return;
+    }
+    setFlagsKernel<<<blocksFor(n), kBlockSize>>>(static_cast<std::uint32_t>(n), mask, flags_.data());
+    checkLaunch("setFlags");
+}
+
+void OcTreeData::clearFlags(std::uint8_t mask) {
+    const std::size_t n = leafCount();
+    if (n == 0) {
+        return;
+    }
+    clearFlagsKernel<<<blocksFor(n), kBlockSize>>>(static_cast<std::uint32_t>(n), mask, flags_.data());
+    checkLaunch("clearFlags");
 }
 
 ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
