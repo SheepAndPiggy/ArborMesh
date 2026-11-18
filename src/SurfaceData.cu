@@ -1,0 +1,342 @@
+#include "SurfaceData.hpp"
+
+#include "Morton.hpp"
+
+#include <thrust/execution_policy.h>
+#include <thrust/sort.h>
+#include <thrust/transform_reduce.h>
+
+#include <cuda_runtime.h>
+
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace surface {
+namespace {
+
+constexpr unsigned kBlockSize = 256;
+
+unsigned blocksFor(std::size_t count) {
+    return static_cast<unsigned>((count + kBlockSize - 1) / kBlockSize);
+}
+
+void checkLaunch(const char* kernel) {
+    gpu::check(cudaGetLastError(), kernel);
+}
+
+struct TriangleBounds {
+    __host__ __device__ BoxD operator()(const TriangleD& tri) const {
+        BoxD box;
+        for (int a = 0; a < 3; ++a) {
+            box.lo[a] = fmin(tri.v[0][a], fmin(tri.v[1][a], tri.v[2][a]));
+            box.hi[a] = fmax(tri.v[0][a], fmax(tri.v[1][a], tri.v[2][a]));
+        }
+        return box;
+    }
+};
+
+struct BoxUnion {
+    __host__ __device__ BoxD operator()(const BoxD& a, const BoxD& b) const {
+        BoxD box;
+        for (int k = 0; k < 3; ++k) {
+            box.lo[k] = fmin(a.lo[k], b.lo[k]);
+            box.hi[k] = fmax(a.hi[k], b.hi[k]);
+        }
+        return box;
+    }
+};
+
+__global__ void computeMortonKeys(
+    const TriangleD* triangles,
+    std::uint32_t count,
+    BoxD scene,
+    std::uint64_t* keys,
+    std::uint32_t* ids
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    const TriangleD& tri = triangles[i];
+    constexpr double kCells = static_cast<double>(1u << morton::kBitsPerAxis);
+    std::uint32_t q[3];
+    for (int a = 0; a < 3; ++a) {
+        const double centroid = (tri.v[0][a] + tri.v[1][a] + tri.v[2][a]) / 3.0;
+        const double extent = scene.hi[a] - scene.lo[a];
+        double t = extent > 0.0 ? (centroid - scene.lo[a]) / extent : 0.5;
+        t = fmin(fmax(t, 0.0), 1.0);
+        q[a] = static_cast<std::uint32_t>(
+            fmin(t * kCells, kCells - 1.0)
+        );
+    }
+    keys[i] = morton::encode(q[0], q[1], q[2]);
+    ids[i] = i;
+}
+
+__global__ void gatherTriangles(
+    const TriangleD* input,
+    const std::uint32_t* ids,
+    std::uint32_t count,
+    TriangleD* output
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        output[i] = input[ids[i]];
+    }
+}
+
+// Length of the common prefix of keys i and j; equal keys are
+// disambiguated by their indices (Karras 2012, section 4).
+__device__ __forceinline__ int commonPrefix(
+    const std::uint64_t* keys,
+    int count,
+    int i,
+    int j
+) {
+    if (j < 0 || j >= count) {
+        return -1;
+    }
+    const std::uint64_t a = keys[i];
+    const std::uint64_t b = keys[j];
+    if (a != b) {
+        return __clzll(static_cast<long long>(a ^ b));
+    }
+    return 64 + __clz(static_cast<int>(static_cast<unsigned>(i) ^ static_cast<unsigned>(j)));
+}
+
+__global__ void buildInternalNodes(
+    const std::uint64_t* keys,
+    int count,
+    std::int32_t* left,
+    std::int32_t* right,
+    std::int32_t* parent
+) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= count - 1) {
+        return;
+    }
+    const int leafBase = count - 1;
+
+    // Direction of the range covered by node i.
+    const int d =
+        commonPrefix(keys, count, i, i + 1) - commonPrefix(keys, count, i, i - 1) > 0
+            ? 1
+            : -1;
+    const int minPrefix = commonPrefix(keys, count, i, i - d);
+
+    // Upper bound for the range length, then binary search for the end.
+    int maxLength = 2;
+    while (commonPrefix(keys, count, i, i + maxLength * d) > minPrefix) {
+        maxLength *= 2;
+    }
+    int length = 0;
+    for (int step = maxLength / 2; step >= 1; step /= 2) {
+        if (commonPrefix(keys, count, i, i + (length + step) * d) > minPrefix) {
+            length += step;
+        }
+    }
+    const int j = i + length * d;
+
+    // Binary search for the split position.
+    const int nodePrefix = commonPrefix(keys, count, i, j);
+    int split = 0;
+    int step = length;
+    do {
+        step = (step + 1) >> 1;
+        if (commonPrefix(keys, count, i, i + (split + step) * d) > nodePrefix) {
+            split += step;
+        }
+    } while (step > 1);
+    const int gamma = i + split * d + (d < 0 ? d : 0);
+
+    const int first = i < j ? i : j;
+    const int last = i < j ? j : i;
+    const std::int32_t leftChild = first == gamma ? leafBase + gamma : gamma;
+    const std::int32_t rightChild = last == gamma + 1 ? leafBase + gamma + 1 : gamma + 1;
+
+    left[i] = leftChild;
+    right[i] = rightChild;
+    parent[leftChild] = i;
+    parent[rightChild] = i;
+}
+
+__global__ void computeLeafBoxes(
+    const TriangleD* triangles,
+    std::uint32_t count,
+    BoxF* boxes
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        boxes[count - 1 + i] = toBoxF(TriangleBounds{}(triangles[i]));
+    }
+}
+
+__device__ __forceinline__ BoxF loadBoxCoherent(const BoxF* box) {
+    BoxF out;
+    for (int a = 0; a < 3; ++a) {
+        out.lo[a] = __ldcg(&box->lo[a]);
+        out.hi[a] = __ldcg(&box->hi[a]);
+    }
+    return out;
+}
+
+// Bottom-up refit: the second child to arrive at a node merges both boxes.
+__global__ void refitInternalBoxes(
+    const std::int32_t* parent,
+    const std::int32_t* left,
+    const std::int32_t* right,
+    std::int32_t* arrivals,
+    std::uint32_t count,
+    BoxF* boxes
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    std::int32_t node = parent[count - 1 + i];
+    while (node >= 0) {
+        __threadfence();
+        if (atomicAdd(&arrivals[node], 1) == 0) {
+            return;
+        }
+        const BoxF a = loadBoxCoherent(&boxes[left[node]]);
+        const BoxF b = loadBoxCoherent(&boxes[right[node]]);
+        BoxF merged;
+        for (int k = 0; k < 3; ++k) {
+            merged.lo[k] = fminf(a.lo[k], b.lo[k]);
+            merged.hi[k] = fmaxf(a.hi[k], b.hi[k]);
+        }
+        boxes[node] = merged;
+        node = parent[node];
+    }
+}
+
+std::vector<TriangleD> toTriangles(const mesh::Geometry& geometry) {
+    const std::size_t vertexCount = geometry.positions.size();
+    std::vector<TriangleD> triangles(geometry.triangles.size());
+    for (std::size_t t = 0; t < geometry.triangles.size(); ++t) {
+        const mesh::Triangle& source = geometry.triangles[t];
+        const mesh::VertexID ids[3] = {source.v0, source.v1, source.v2};
+        for (int k = 0; k < 3; ++k) {
+            if (ids[k] >= vertexCount) {
+                throw std::out_of_range(
+                    "SurfaceData: triangle " + std::to_string(t) +
+                    " references a missing vertex"
+                );
+            }
+            const mesh::Vec3d& p = geometry.positions[ids[k]];
+            triangles[t].v[k][0] = p.x;
+            triangles[t].v[k][1] = p.y;
+            triangles[t].v[k][2] = p.z;
+        }
+    }
+    return triangles;
+}
+
+}  // namespace
+
+SurfaceData::SurfaceData(const mesh::Geometry& geometry) {
+    build(geometry);
+}
+
+void SurfaceData::build(const mesh::Geometry& geometry) {
+    const std::vector<TriangleD> hostTriangles = toTriangles(geometry);
+    if (hostTriangles.size() >
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() / 2)) {
+        throw std::length_error("SurfaceData: too many triangles for the LBVH");
+    }
+
+    triangleCount_ = hostTriangles.size();
+    bounds_ = BoxD{};
+    sortedIds_.resizeDiscard(0);
+    triangles_.resizeDiscard(0);
+    boxes_.resizeDiscard(0);
+    left_.resizeDiscard(0);
+    right_.resizeDiscard(0);
+    if (triangleCount_ == 0) {
+        return;
+    }
+
+    const auto n = static_cast<std::uint32_t>(triangleCount_);
+    gpu::DeviceArray<TriangleD> unsorted;
+    unsorted.upload(hostTriangles);
+
+    // 1. Scene bounds (parallel reduction).
+    BoxD empty;
+    for (int a = 0; a < 3; ++a) {
+        empty.lo[a] = std::numeric_limits<double>::infinity();
+        empty.hi[a] = -std::numeric_limits<double>::infinity();
+    }
+    bounds_ = thrust::transform_reduce(
+        thrust::device,
+        unsorted.data(),
+        unsorted.data() + n,
+        TriangleBounds{},
+        empty,
+        BoxUnion{}
+    );
+
+    // 2. Morton keys of triangle centroids, sorted with their ids.
+    gpu::DeviceArray<std::uint64_t> keys(n);
+    sortedIds_.resizeDiscard(n);
+    computeMortonKeys<<<blocksFor(n), kBlockSize>>>(
+        unsorted.data(), n, bounds_, keys.data(), sortedIds_.data()
+    );
+    checkLaunch("computeMortonKeys");
+    thrust::sort_by_key(
+        thrust::device, keys.data(), keys.data() + n, sortedIds_.data()
+    );
+
+    triangles_.resizeDiscard(n);
+    gatherTriangles<<<blocksFor(n), kBlockSize>>>(
+        unsorted.data(), sortedIds_.data(), n, triangles_.data()
+    );
+    checkLaunch("gatherTriangles");
+
+    // 3. Hierarchy (Karras 2012): internal nodes [0, n-1), leaves after.
+    const std::size_t nodes = nodeCount();
+    boxes_.resizeDiscard(nodes);
+    left_.resizeDiscard(n - 1);
+    right_.resizeDiscard(n - 1);
+    gpu::DeviceArray<std::int32_t> parent(nodes);
+    parent.fillBytes(0xff);  // -1: the root has no parent.
+    if (n > 1) {
+        buildInternalNodes<<<blocksFor(n - 1), kBlockSize>>>(
+            keys.data(),
+            static_cast<int>(n),
+            left_.data(),
+            right_.data(),
+            parent.data()
+        );
+        checkLaunch("buildInternalNodes");
+    }
+
+    // 4. Conservative float boxes, refitted bottom-up.
+    computeLeafBoxes<<<blocksFor(n), kBlockSize>>>(
+        triangles_.data(), n, boxes_.data()
+    );
+    checkLaunch("computeLeafBoxes");
+    if (n > 1) {
+        gpu::DeviceArray<std::int32_t> arrivals(n - 1);
+        arrivals.fillBytes(0);
+        refitInternalBoxes<<<blocksFor(n), kBlockSize>>>(
+            parent.data(), left_.data(), right_.data(), arrivals.data(), n, boxes_.data()
+        );
+        checkLaunch("refitInternalBoxes");
+    }
+    gpu::check(cudaDeviceSynchronize(), "SurfaceData::build");
+}
+
+LbvhView SurfaceData::view() const noexcept {
+    LbvhView result;
+    result.boxes = boxes_.data();
+    result.left = left_.data();
+    result.right = right_.data();
+    result.triangles = triangles_.data();
+    result.triangleCount = static_cast<std::int32_t>(triangleCount_);
+    return result;
+}
+
+}  // namespace surface
