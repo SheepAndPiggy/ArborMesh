@@ -1,0 +1,230 @@
+#include "OcTreeData.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using octree::GridGeometry;
+using octree::Level;
+using octree::MortonCode;
+
+void check(bool condition, const std::string& message) {
+    if (!condition) {
+        throw std::runtime_error(message);
+    }
+}
+
+// Closed box surface made of 12 triangles.
+mesh::Geometry boxSurface(const double lo[3], const double hi[3]) {
+    mesh::Geometry g;
+    for (int k = 0; k < 8; ++k) {
+        g.positions.push_back({
+            (k & 1) ? hi[0] : lo[0],
+            (k & 2) ? hi[1] : lo[1],
+            (k & 4) ? hi[2] : lo[2],
+        });
+    }
+    const mesh::VertexID quads[6][4] = {
+        {0, 2, 6, 4}, {1, 5, 7, 3}, {0, 4, 5, 1},
+        {2, 3, 7, 6}, {0, 1, 3, 2}, {4, 6, 7, 5},
+    };
+    for (const auto& q : quads) {
+        g.triangles.push_back({q[0], q[1], q[2]});
+        g.triangles.push_back({q[0], q[2], q[3]});
+    }
+    return g;
+}
+
+std::vector<surface::TriangleD> hostTriangles(const mesh::Geometry& g) {
+    std::vector<surface::TriangleD> out;
+    for (const mesh::Triangle& t : g.triangles) {
+        surface::TriangleD tri;
+        const mesh::VertexID ids[3] = {t.v0, t.v1, t.v2};
+        for (int k = 0; k < 3; ++k) {
+            tri.v[k][0] = g.positions[ids[k]].x;
+            tri.v[k][1] = g.positions[ids[k]].y;
+            tri.v[k][2] = g.positions[ids[k]].z;
+        }
+        out.push_back(tri);
+    }
+    return out;
+}
+
+// Leaves are aligned, strictly ordered, inside the domain, non-overlapping
+// and their volumes add up to the domain: together a complete partition.
+void checkPartition(const GridGeometry& grid, const octree::OcTreeHostData& h) {
+    const std::size_t n = h.codes.size();
+    check(n == h.levels.size() && n == h.flags.size(), "leaf arrays differ in size");
+    long double volume = 0.0L;
+    for (std::size_t i = 0; i < n; ++i) {
+        const Level level = h.levels[i];
+        check(level <= grid.unitLevel, "leaf level exceeds unit level");
+        const MortonCode last = octree::lastDescendant(grid, h.codes[i], level);
+        check((h.codes[i] & (last - h.codes[i])) == 0, "leaf code is not aligned");
+        if (i + 1 < n) {
+            check(h.codes[i + 1] > last, "leaves overlap or are unsorted");
+        }
+        std::uint32_t u[3];
+        morton::decode(h.codes[i], u[0], u[1], u[2]);
+        const std::uint32_t size = octree::cellUnits(grid, level);
+        for (int a = 0; a < 3; ++a) {
+            check(u[a] + size <= grid.unitCount[a], "leaf lies outside the domain");
+        }
+        volume += static_cast<long double>(size) * size * size;
+    }
+    const long double expected = static_cast<long double>(grid.unitCount[0]) *
+                                 grid.unitCount[1] * grid.unitCount[2];
+    check(volume == expected, "leaves do not cover the domain");
+}
+
+std::size_t findLeaf(const std::vector<MortonCode>& codes, MortonCode p) {
+    return static_cast<std::size_t>(
+        std::upper_bound(codes.begin(), codes.end(), p) - codes.begin()
+    ) - 1;
+}
+
+// Independent face 2:1 audit: probes the face centers instead of the min
+// corner used by the GPU kernel.
+std::size_t countBalanceViolations(const GridGeometry& grid, const octree::OcTreeHostData& h) {
+    std::size_t violations = 0;
+    for (std::size_t i = 0; i < h.codes.size(); ++i) {
+        std::uint32_t u[3];
+        morton::decode(h.codes[i], u[0], u[1], u[2]);
+        const std::uint32_t size = octree::cellUnits(grid, h.levels[i]);
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int side = 0; side < 2; ++side) {
+                std::uint32_t p[3];
+                for (int a = 0; a < 3; ++a) {
+                    p[a] = u[a] + size / 2;
+                }
+                if (side == 0) {
+                    if (u[axis] == 0) continue;
+                    p[axis] = u[axis] - 1;
+                } else {
+                    if (u[axis] + size >= grid.unitCount[axis]) continue;
+                    p[axis] = u[axis] + size;
+                }
+                const std::size_t j = findLeaf(h.codes, morton::encode(p[0], p[1], p[2]));
+                const int diff = static_cast<int>(h.levels[i]) - static_cast<int>(h.levels[j]);
+                if (diff > 1 || diff < -1) {
+                    ++violations;
+                }
+            }
+        }
+    }
+    return violations;
+}
+
+void testBaseGrid() {
+    // Anisotropic roots: 3 x 4 x 4 roots of size 1 x 0.5 x 0.25.
+    const octree::Domain domain{{-1.0, 0.0, 2.0}, {2.0, 2.0, 3.0}};
+    octree::OcTreeData tree(domain, {1.0, 0.5, 0.25});
+    const GridGeometry& grid = tree.grid();
+    check(grid.rootCount[0] == 3 && grid.rootCount[1] == 4 && grid.rootCount[2] == 4,
+          "root counts are wrong");
+    check(grid.unitLevel == morton::kBitsPerAxis - 2, "unit level is wrong");
+    check(tree.leafCount() == 48, "base grid leaf count is wrong");
+    const octree::OcTreeHostData h = tree.download();
+    checkPartition(grid, h);
+
+    const surface::BoxD last = octree::cellBox(grid, h.codes.back(), 0);
+    check(std::abs(last.hi[0] - 2.0) < 1e-12 && std::abs(last.hi[1] - 2.0) < 1e-12 &&
+              std::abs(last.hi[2] - 3.0) < 1e-12,
+          "base grid does not end on the domain max corner");
+    const surface::BoxD first = octree::cellBox(grid, h.codes.front(), 0);
+    check(std::abs((first.hi[0] - first.lo[0]) - 1.0) < 1e-12 &&
+              std::abs((first.hi[1] - first.lo[1]) - 0.5) < 1e-12 &&
+              std::abs((first.hi[2] - first.lo[2]) - 0.25) < 1e-12,
+          "root cell size is wrong");
+
+    bool threw = false;
+    try {
+        octree::OcTreeData bad(domain, {0.7, 0.5, 0.25});
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    check(threw, "non-integer root tiling must be rejected");
+}
+
+void testRefineAndBalance(Level target) {
+    const octree::Domain domain{{0.0, 0.0, 0.0}, {4.0, 3.0, 2.0}};
+    const mesh::Vec3d rootSize{2.0, 1.0, 0.5};  // 2 x 3 x 4 anisotropic roots
+    const double lo[3] = {1.1371, 0.8123, 0.4317};
+    const double hi[3] = {2.6519, 2.1377, 1.3911};
+    const mesh::Geometry geometry = boxSurface(lo, hi);
+
+    surface::SurfaceData surfaceData(geometry);
+    octree::OcTreeData tree(domain, rootSize);
+    const octree::RefineStats refine = tree.refineToSurface(surfaceData, target);
+    const GridGeometry& grid = tree.grid();
+
+    octree::OcTreeHostData h = tree.download();
+    checkPartition(grid, h);
+    check(refine.leafCount == h.codes.size(), "refine leaf count is wrong");
+
+    const std::vector<surface::TriangleD> triangles = hostTriangles(geometry);
+    std::size_t surfaceLeaves = 0;
+    for (std::size_t i = 0; i < h.codes.size(); ++i) {
+        const surface::BoxD box = octree::cellBox(grid, h.codes[i], h.levels[i]);
+        bool hit = false;
+        for (const surface::TriangleD& tri : triangles) {
+            hit = hit || surface::triangleIntersectsBox(tri, box);
+        }
+        const bool flagged = (h.flags[i] & octree::LeafSurface) != 0;
+        check(hit == flagged, "surface flag disagrees with brute force at leaf " + std::to_string(i));
+        check(h.levels[i] <= target, "leaf refined beyond the target level");
+        if (hit) {
+            check(h.levels[i] == target, "surface leaf has not reached the target level");
+            ++surfaceLeaves;
+        }
+    }
+    check(surfaceLeaves == refine.surfaceLeafCount && surfaceLeaves > 0, "surface leaf count is wrong");
+    const std::size_t before = countBalanceViolations(grid, h);
+
+    const octree::BalanceStats balance = tree.balance();
+    const octree::OcTreeHostData b = tree.download();
+    checkPartition(grid, b);
+    check(countBalanceViolations(grid, b) == 0, "tree is not face 2:1 balanced");
+    check(balance.leafCount == b.codes.size(), "balance leaf count is wrong");
+    check(b.codes.size() == h.codes.size() + 7 * balance.splitCount, "balance split count is wrong");
+
+    // Balancing only splits: surface leaves and their flags are untouched.
+    std::size_t kept = 0;
+    for (std::size_t i = 0; i < b.codes.size(); ++i) {
+        check(b.levels[i] <= target, "balance refined beyond the target level");
+        if (b.flags[i] & octree::LeafSurface) {
+            ++kept;
+        }
+    }
+    check(kept == surfaceLeaves, "balance changed the surface leaves");
+    // A second pass must be a no-op.
+    check(tree.balance().splitCount == 0, "second balance pass split leaves");
+
+    std::cout << "  level " << int(target) << ": refine " << refine.iterations
+              << " iterations, " << h.codes.size() << " leaves (" << surfaceLeaves
+              << " surface, " << before << " face violations); balance "
+              << balance.rounds << " rounds, " << balance.splitCount << " splits, "
+              << b.codes.size() << " leaves\n";
+}
+
+}  // namespace
+
+int main() {
+    try {
+        testBaseGrid();
+        for (const Level target : {Level{0}, Level{1}, Level{3}, Level{6}}) {
+            testRefineAndBalance(target);
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "octree_data_test failed: " << error.what() << '\n';
+        return 1;
+    }
+    std::cout << "octree_data_test passed\n";
+    return 0;
+}

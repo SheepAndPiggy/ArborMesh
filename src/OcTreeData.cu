@@ -1,0 +1,470 @@
+#include "OcTreeData.hpp"
+
+#include <thrust/copy.h>
+#include <thrust/count.h>
+#include <thrust/execution_policy.h>
+#include <thrust/functional.h>
+#include <thrust/iterator/counting_iterator.h>
+#include <thrust/transform_scan.h>
+#include <thrust/sort.h>
+
+#include <cuda_runtime.h>
+
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace octree {
+namespace {
+
+constexpr unsigned kBlockSize = 256;
+
+unsigned blocksFor(std::size_t count) {
+    return static_cast<unsigned>((count + kBlockSize - 1) / kBlockSize);
+}
+
+void checkLaunch(const char* kernel) {
+    gpu::check(cudaGetLastError(), kernel);
+}
+
+struct IsNonZero {
+    __host__ __device__ bool operator()(std::uint8_t value) const {
+        return value != 0;
+    }
+};
+
+struct HasFlag {
+    std::uint8_t flag;
+    __host__ __device__ bool operator()(std::uint8_t value) const {
+        return (value & flag) != 0;
+    }
+};
+
+struct ChildCount {
+    __host__ __device__ std::uint64_t operator()(std::uint8_t split) const {
+        return split != 0 ? 8u : 1u;
+    }
+};
+
+// Index of the leaf containing finest-unit code p: the last leaf whose code
+// is <= p. Valid because the leaves partition the domain and p lies in it.
+__device__ std::uint32_t findLeaf(
+    const MortonCode* codes,
+    std::uint32_t count,
+    MortonCode p
+) {
+    std::uint32_t lo = 0;
+    std::uint32_t hi = count;
+    while (lo < hi) {
+        const std::uint32_t mid = lo + (hi - lo) / 2;
+        if (codes[mid] <= p) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo - 1;
+}
+
+__global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCode* codes) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    const std::uint32_t nx = grid.rootCount[0];
+    const std::uint32_t ny = grid.rootCount[1];
+    const std::uint32_t rx = i % nx;
+    const std::uint32_t ry = (i / nx) % ny;
+    const std::uint32_t rz = i / (nx * ny);
+    codes[i] = morton::encode(
+        rx << grid.unitLevel,
+        ry << grid.unitLevel,
+        rz << grid.unitLevel
+    );
+}
+
+// Tests the front leaves against the surface; marks surface leaves and
+// requests a split for those still below the target level.
+__global__ void classifySurfaceFront(
+    surface::LbvhView bvh,
+    GridGeometry grid,
+    const std::uint32_t* front,
+    std::uint32_t frontCount,
+    const MortonCode* codes,
+    const Level* levels,
+    Level targetLevel,
+    std::uint8_t* flags,
+    std::uint8_t* split
+) {
+    const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= frontCount) {
+        return;
+    }
+    const std::uint32_t i = front[t];
+    const Level level = levels[i];
+    if (surface::boxIntersectsSurface(bvh, cellBox(grid, codes[i], level))) {
+        flags[i] |= LeafSurface;
+        split[i] = level < targetLevel ? 1 : 0;
+    } else {
+        flags[i] &= static_cast<std::uint8_t>(~LeafSurface);
+    }
+}
+
+__global__ void initBalanceFront(
+    const Level* levels,
+    std::uint32_t count,
+    std::uint8_t* state
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        // Only a leaf of level >= 2 can have a face neighbor two levels
+        // coarser than itself.
+        state[i] = levels[i] >= 2 ? 1 : 0;
+    }
+}
+
+// One wavefront round: every front leaf probes its six face neighbors and
+// requests a split of each neighbor more than one level coarser. A leaf
+// that found a violation stays in the front for the next round.
+__global__ void balanceFront(
+    GridGeometry grid,
+    const std::uint32_t* front,
+    std::uint32_t frontCount,
+    const MortonCode* codes,
+    const Level* levels,
+    std::uint32_t count,
+    std::uint8_t* split,
+    std::uint8_t* keep
+) {
+    const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= frontCount) {
+        return;
+    }
+    const std::uint32_t i = front[t];
+    const Level level = levels[i];
+    std::uint32_t u[3];
+    morton::decode(codes[i], u[0], u[1], u[2]);
+    const std::uint32_t size = cellUnits(grid, level);
+
+    bool violated = false;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int side = 0; side < 2; ++side) {
+            std::uint32_t p[3] = {u[0], u[1], u[2]};
+            if (side == 0) {
+                if (u[axis] == 0) {
+                    continue;
+                }
+                p[axis] = u[axis] - 1;
+            } else {
+                if (u[axis] + size >= grid.unitCount[axis]) {
+                    continue;
+                }
+                p[axis] = u[axis] + size;
+            }
+            const std::uint32_t j =
+                findLeaf(codes, count, morton::encode(p[0], p[1], p[2]));
+            if (levels[j] + 1 < level) {
+                split[j] = 1;  // idempotent concurrent store
+                violated = true;
+            }
+        }
+    }
+    keep[i] = violated ? 1 : 0;
+}
+
+__global__ void scatterSplit(
+    GridGeometry grid,
+    std::uint32_t count,
+    const MortonCode* codes,
+    const Level* levels,
+    const std::uint8_t* flags,
+    const std::uint8_t* split,
+    const std::uint8_t* keep,
+    const std::uint64_t* offsets,
+    MortonCode* outCodes,
+    Level* outLevels,
+    std::uint8_t* outFlags,
+    std::uint8_t* outState
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) {
+        return;
+    }
+    const std::uint64_t o = offsets[i];
+    const Level level = levels[i];
+    if (split[i] != 0) {
+        for (unsigned c = 0; c < 8; ++c) {
+            outCodes[o + c] = childCode(grid, codes[i], level, c);
+            outLevels[o + c] = static_cast<Level>(level + 1);
+            outFlags[o + c] = LeafNone;
+            outState[o + c] = 1;
+        }
+    } else {
+        outCodes[o] = codes[i];
+        outLevels[o] = level;
+        outFlags[o] = flags[i];
+        outState[o] = keep != nullptr ? keep[i] : 0;
+    }
+}
+
+std::uint32_t ceilLog2(std::uint32_t value) {
+    std::uint32_t bits = 0;
+    while ((1u << bits) < value) {
+        ++bits;
+    }
+    return bits;
+}
+
+}  // namespace
+
+OcTreeData::OcTreeData(const Domain& domain, const mesh::Vec3d& rootSize) {
+    buildBaseGrid(domain, rootSize);
+}
+
+void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& rootSize) {
+    const double lo[3] = {domain.min.x, domain.min.y, domain.min.z};
+    const double hi[3] = {domain.max.x, domain.max.y, domain.max.z};
+    const double size[3] = {rootSize.x, rootSize.y, rootSize.z};
+    const char* axisName = "xyz";
+
+    GridGeometry grid;
+    std::uint32_t maxCount = 1;
+    std::uint64_t rootTotal = 1;
+    for (int a = 0; a < 3; ++a) {
+        const double extent = hi[a] - lo[a];
+        if (!(extent > 0.0) || !(size[a] > 0.0) || !std::isfinite(extent) ||
+            !std::isfinite(size[a])) {
+            throw std::invalid_argument(
+                std::string("OcTreeData: invalid domain or root size along ") + axisName[a]
+            );
+        }
+        const double ratio = extent / size[a];
+        const double count = std::round(ratio);
+        if (count < 1.0 || std::abs(ratio - count) > 1.0e-9 * count) {
+            throw std::invalid_argument(
+                std::string("OcTreeData: domain extent along ") + axisName[a] +
+                " is not an integer multiple of the root size"
+            );
+        }
+        if (count > static_cast<double>(1u << morton::kBitsPerAxis)) {
+            throw std::invalid_argument("OcTreeData: too many root cells along one axis");
+        }
+        grid.origin[a] = lo[a];
+        grid.rootCount[a] = static_cast<std::uint32_t>(count);
+        // Use the exact tiling size so the forest ends on domain.max.
+        grid.rootSize[a] = extent / count;
+        maxCount = grid.rootCount[a] > maxCount ? grid.rootCount[a] : maxCount;
+        rootTotal *= grid.rootCount[a];
+    }
+    if (rootTotal > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::invalid_argument("OcTreeData: too many root cells");
+    }
+    grid.unitLevel = morton::kBitsPerAxis - ceilLog2(maxCount);
+    for (int a = 0; a < 3; ++a) {
+        grid.unitCount[a] = grid.rootCount[a] << grid.unitLevel;
+    }
+    grid_ = grid;
+
+    const auto n = static_cast<std::uint32_t>(rootTotal);
+    codes_.resizeDiscard(n);
+    levels_.resizeDiscard(n);
+    flags_.resizeDiscard(n);
+    state_.resizeDiscard(n);
+    buildRootCells<<<blocksFor(n), kBlockSize>>>(grid_, n, codes_.data());
+    checkLaunch("buildRootCells");
+    thrust::sort(thrust::device, codes_.data(), codes_.data() + n);
+    levels_.fillBytes(0);
+    flags_.fillBytes(0);
+    state_.fillBytes(0);
+    gpu::check(cudaDeviceSynchronize(), "OcTreeData::buildBaseGrid");
+}
+
+std::size_t OcTreeData::collectFront() {
+    const std::size_t n = leafCount();
+    front_.resizeDiscard(n);
+    std::uint32_t* end = thrust::copy_if(
+        thrust::device,
+        thrust::counting_iterator<std::uint32_t>(0),
+        thrust::counting_iterator<std::uint32_t>(static_cast<std::uint32_t>(n)),
+        state_.data(),
+        front_.data(),
+        IsNonZero{}
+    );
+    const auto count = static_cast<std::size_t>(end - front_.data());
+    front_.resizeDiscard(count);
+    return count;
+}
+
+std::size_t OcTreeData::splitMarked(const std::uint8_t* split, const std::uint8_t* keep) {
+    const std::size_t n = leafCount();
+    if (n == 0) {
+        return 0;
+    }
+    offsets_.resizeDiscard(n);
+    thrust::transform_exclusive_scan(
+        thrust::device,
+        split,
+        split + n,
+        offsets_.data(),
+        ChildCount{},
+        std::uint64_t{0},
+        thrust::plus<std::uint64_t>{}
+    );
+    std::uint64_t lastOffset = 0;
+    std::uint8_t lastSplit = 0;
+    gpu::check(
+        cudaMemcpy(&lastOffset, offsets_.data() + n - 1, sizeof(lastOffset), cudaMemcpyDeviceToHost),
+        "read split offsets"
+    );
+    gpu::check(
+        cudaMemcpy(&lastSplit, split + n - 1, sizeof(lastSplit), cudaMemcpyDeviceToHost),
+        "read split flag"
+    );
+    const std::uint64_t total = lastOffset + (lastSplit != 0 ? 8u : 1u);
+    const std::size_t splits = static_cast<std::size_t>((total - n) / 7u);
+    if (splits == 0) {
+        return 0;
+    }
+    if (total > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::length_error("OcTreeData: leaf count exceeds 2^32 - 1");
+    }
+
+    nextCodes_.resizeDiscard(total);
+    nextLevels_.resizeDiscard(total);
+    nextFlags_.resizeDiscard(total);
+    nextState_.resizeDiscard(total);
+    scatterSplit<<<blocksFor(n), kBlockSize>>>(
+        grid_,
+        static_cast<std::uint32_t>(n),
+        codes_.data(),
+        levels_.data(),
+        flags_.data(),
+        split,
+        keep,
+        offsets_.data(),
+        nextCodes_.data(),
+        nextLevels_.data(),
+        nextFlags_.data(),
+        nextState_.data()
+    );
+    checkLaunch("scatterSplit");
+    codes_.swap(nextCodes_);
+    levels_.swap(nextLevels_);
+    flags_.swap(nextFlags_);
+    state_.swap(nextState_);
+    return splits;
+}
+
+RefineStats OcTreeData::refineToSurface(
+    const surface::SurfaceData& surface,
+    Level targetLevel
+) {
+    if (targetLevel > grid_.unitLevel) {
+        throw std::invalid_argument(
+            "OcTreeData: target level " + std::to_string(targetLevel) +
+            " exceeds the deepest representable level " +
+            std::to_string(grid_.unitLevel)
+        );
+    }
+    RefineStats stats;
+    state_.fillBytes(1);  // every leaf is tested once
+    while (true) {
+        const std::size_t frontCount = collectFront();
+        if (frontCount == 0) {
+            break;
+        }
+        split_.resizeDiscard(leafCount());
+        split_.fillBytes(0);
+        classifySurfaceFront<<<blocksFor(frontCount), kBlockSize>>>(
+            surface.view(),
+            grid_,
+            front_.data(),
+            static_cast<std::uint32_t>(frontCount),
+            codes_.data(),
+            levels_.data(),
+            targetLevel,
+            flags_.data(),
+            split_.data()
+        );
+        checkLaunch("classifySurfaceFront");
+        ++stats.iterations;
+        // Only the new children are tested in the next iteration.
+        if (splitMarked(split_.data(), nullptr) == 0) {
+            break;
+        }
+    }
+    state_.fillBytes(0);
+    stats.leafCount = leafCount();
+    stats.surfaceLeafCount = static_cast<std::size_t>(thrust::count_if(
+        thrust::device, flags_.data(), flags_.data() + leafCount(), HasFlag{LeafSurface}
+    ));
+    gpu::check(cudaDeviceSynchronize(), "OcTreeData::refineToSurface");
+    return stats;
+}
+
+BalanceStats OcTreeData::balance() {
+    BalanceStats stats;
+    const std::size_t n = leafCount();
+    if (n == 0) {
+        return stats;
+    }
+    initBalanceFront<<<blocksFor(n), kBlockSize>>>(
+        levels_.data(), static_cast<std::uint32_t>(n), state_.data()
+    );
+    checkLaunch("initBalanceFront");
+
+    while (true) {
+        const std::size_t frontCount = collectFront();
+        if (frontCount == 0) {
+            break;
+        }
+        const std::size_t count = leafCount();
+        split_.resizeDiscard(count);
+        split_.fillBytes(0);
+        keep_.resizeDiscard(count);
+        keep_.fillBytes(0);
+        balanceFront<<<blocksFor(frontCount), kBlockSize>>>(
+            grid_,
+            front_.data(),
+            static_cast<std::uint32_t>(frontCount),
+            codes_.data(),
+            levels_.data(),
+            static_cast<std::uint32_t>(count),
+            split_.data(),
+            keep_.data()
+        );
+        checkLaunch("balanceFront");
+        ++stats.rounds;
+        const std::size_t splits = splitMarked(split_.data(), keep_.data());
+        if (splits == 0) {
+            break;
+        }
+        stats.splitCount += splits;
+    }
+    state_.fillBytes(0);
+    stats.leafCount = leafCount();
+    gpu::check(cudaDeviceSynchronize(), "OcTreeData::balance");
+    return stats;
+}
+
+OcTreeDeviceView OcTreeData::deviceView() const noexcept {
+    OcTreeDeviceView view;
+    view.codes = codes_.data();
+    view.levels = levels_.data();
+    view.flags = flags_.data();
+    view.count = static_cast<std::uint32_t>(leafCount());
+    view.grid = grid_;
+    return view;
+}
+
+OcTreeHostData OcTreeData::download() const {
+    OcTreeHostData host;
+    host.codes = codes_.download();
+    host.levels = levels_.download();
+    host.flags = flags_.download();
+    return host;
+}
+
+}  // namespace octree

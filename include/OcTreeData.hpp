@@ -1,0 +1,192 @@
+#pragma once
+
+#include "DeviceArray.hpp"
+#include "MeshIR.hpp"
+#include "Morton.hpp"
+#include "SurfaceData.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+#if defined(__CUDACC__)
+#define OCTREE_HD __host__ __device__ __forceinline__
+#else
+#define OCTREE_HD inline
+#endif
+
+namespace octree {
+
+using MortonCode = std::uint64_t;
+using Level = std::uint8_t;
+
+enum LeafFlags : std::uint8_t {
+    LeafNone = 0,
+    // The closed leaf box shares at least one point with the surface.
+    LeafSurface = 1u << 0,
+};
+
+// Axis-aligned computational domain given by the user. It is independent
+// of the surface bounding box.
+struct Domain {
+    mesh::Vec3d min;
+    mesh::Vec3d max;
+};
+
+// Integer layout of the anisotropic octree forest.
+//
+// The domain is tiled by rootCount[0] x rootCount[1] x rootCount[2] root
+// cells of world size rootSize = (dx, dy, dz); the three sizes may differ.
+// A level-L cell spans 2^(unitLevel - L) integer units on every axis, so its
+// world size along axis a is rootSize[a] / 2^L. All roots share one 63-bit
+// Morton space over the integer unit coordinates; every root and every
+// subtree therefore occupies one contiguous Morton range.
+struct GridGeometry {
+    double origin[3] = {0.0, 0.0, 0.0};
+    double rootSize[3] = {1.0, 1.0, 1.0};
+    std::uint32_t rootCount[3] = {1, 1, 1};
+    std::uint32_t unitCount[3] = {1, 1, 1};  // rootCount << unitLevel
+    std::uint32_t unitLevel = 0;              // deepest representable level
+};
+
+OCTREE_HD std::uint32_t cellUnits(const GridGeometry& grid, Level level) {
+    return 1u << (grid.unitLevel - level);
+}
+
+// Last finest-unit Morton code covered by the cell.
+OCTREE_HD MortonCode lastDescendant(
+    const GridGeometry& grid,
+    MortonCode code,
+    Level level
+) {
+    const unsigned bits = 3u * (grid.unitLevel - level);
+    return bits == 0 ? code : (code | ((MortonCode{1} << bits) - 1u));
+}
+
+// Child c in [0, 8): bit 0 selects +x, bit 1 +y, bit 2 +z. Children are
+// returned in ascending Morton order.
+OCTREE_HD MortonCode childCode(
+    const GridGeometry& grid,
+    MortonCode code,
+    Level level,
+    unsigned child
+) {
+    return code | (MortonCode{child} << (3u * (grid.unitLevel - level - 1u)));
+}
+
+// Closed world-space box of a cell.
+OCTREE_HD surface::BoxD cellBox(
+    const GridGeometry& grid,
+    MortonCode code,
+    Level level
+) {
+    std::uint32_t u[3];
+    morton::decode(code, u[0], u[1], u[2]);
+    const std::uint32_t size = cellUnits(grid, level);
+    const double units = static_cast<double>(1u << grid.unitLevel);
+    surface::BoxD box;
+    for (int a = 0; a < 3; ++a) {
+        const double scale = grid.rootSize[a] / units;
+        box.lo[a] = grid.origin[a] + static_cast<double>(u[a]) * scale;
+        box.hi[a] = grid.origin[a] + static_cast<double>(u[a] + size) * scale;
+    }
+    return box;
+}
+
+// Non-owning view of the leaves for kernels. Leaves are sorted ascending by
+// Morton code and form a complete, non-overlapping partition of the domain.
+struct OcTreeDeviceView {
+    const MortonCode* codes = nullptr;
+    const Level* levels = nullptr;
+    const std::uint8_t* flags = nullptr;
+    std::uint32_t count = 0;
+    GridGeometry grid;
+};
+
+// Host copy of the leaves (structure of arrays).
+struct OcTreeHostData {
+    std::vector<MortonCode> codes;
+    std::vector<Level> levels;
+    std::vector<std::uint8_t> flags;
+};
+
+struct RefineStats {
+    std::uint32_t iterations = 0;
+    std::size_t leafCount = 0;
+    std::size_t surfaceLeafCount = 0;
+};
+
+struct BalanceStats {
+    std::uint32_t rounds = 0;
+    std::size_t splitCount = 0;
+    std::size_t leafCount = 0;
+};
+
+// Linear (leaf-only) Morton octree forest resident on the GPU.
+//
+// Pipeline: buildBaseGrid -> refineToSurface -> balance. Every pass runs on
+// the GPU; the host only reads back scalar counts to drive the loops.
+class OcTreeData {
+public:
+    OcTreeData() = default;
+    OcTreeData(const Domain& domain, const mesh::Vec3d& rootSize);
+
+    OcTreeData(const OcTreeData&) = delete;
+    OcTreeData& operator=(const OcTreeData&) = delete;
+    OcTreeData(OcTreeData&&) noexcept = default;
+    OcTreeData& operator=(OcTreeData&&) noexcept = default;
+
+    // Tiles the domain with level-0 root cells of size rootSize. Each domain
+    // extent must be an integer multiple of the matching root size.
+    void buildBaseGrid(const Domain& domain, const mesh::Vec3d& rootSize);
+
+    // Repeatedly finds leaves that intersect the surface and splits those
+    // below targetLevel, until every intersecting leaf has targetLevel.
+    RefineStats refineToSurface(
+        const surface::SurfaceData& surface,
+        Level targetLevel
+    );
+
+    // Face 2:1 balance by wavefront propagation outward from the refined
+    // surface band.
+    BalanceStats balance();
+
+    std::size_t leafCount() const noexcept {
+        return codes_.size();
+    }
+    const GridGeometry& grid() const noexcept {
+        return grid_;
+    }
+
+    OcTreeDeviceView deviceView() const noexcept;
+    OcTreeHostData download() const;
+
+private:
+    // Splits every leaf with split[i] != 0 into its eight children, keeping
+    // Morton order. Children get state 1 and flags 0; unsplit leaves keep
+    // their flags and get state keep[i] (0 when keep is null). Returns the
+    // number of split leaves.
+    std::size_t splitMarked(const std::uint8_t* split, const std::uint8_t* keep);
+
+    // Fills front_ with the indices of leaves whose state is non-zero.
+    std::size_t collectFront();
+
+    GridGeometry grid_;
+
+    gpu::DeviceArray<MortonCode> codes_;
+    gpu::DeviceArray<Level> levels_;
+    gpu::DeviceArray<std::uint8_t> flags_;
+    gpu::DeviceArray<std::uint8_t> state_;  // active-front membership
+
+    // Scratch buffers reused between passes.
+    gpu::DeviceArray<MortonCode> nextCodes_;
+    gpu::DeviceArray<Level> nextLevels_;
+    gpu::DeviceArray<std::uint8_t> nextFlags_;
+    gpu::DeviceArray<std::uint8_t> nextState_;
+    gpu::DeviceArray<std::uint64_t> offsets_;
+    gpu::DeviceArray<std::uint32_t> front_;
+    gpu::DeviceArray<std::uint8_t> split_;
+    gpu::DeviceArray<std::uint8_t> keep_;
+};
+
+}  // namespace octree
