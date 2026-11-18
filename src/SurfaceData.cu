@@ -8,7 +8,10 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cmath>
+#include <unordered_map>
+#include <utility>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -254,6 +257,68 @@ std::vector<NormalD> toNormals(
     return normals;
 }
 
+// Angle-weighted pseudonormals of every vertex and edge, gathered per
+// triangle. Vertices are shared by index (the STL reader welds them); the
+// face normals are the outward normals.
+std::vector<PseudoNormalsD> toPseudoNormals(
+    const mesh::Geometry& geometry,
+    const std::vector<NormalD>& faceNormals
+) {
+    const std::size_t triangles = geometry.triangles.size();
+    std::vector<double> vertex(3 * geometry.positions.size(), 0.0);
+    std::unordered_map<std::uint64_t, std::array<double, 3>> edge;
+    edge.reserve(3 * triangles);
+    const auto edgeKey = [](mesh::VertexID a, mesh::VertexID b) {
+        if (a > b) std::swap(a, b);
+        return (static_cast<std::uint64_t>(a) << 32) | b;
+    };
+    for (std::size_t t = 0; t < triangles; ++t) {
+        const mesh::Triangle& tri = geometry.triangles[t];
+        const mesh::VertexID ids[3] = {tri.v0, tri.v1, tri.v2};
+        const double* n = faceNormals[t].v;
+        for (int k = 0; k < 3; ++k) {
+            const mesh::Vec3d& p = geometry.positions[ids[k]];
+            const mesh::Vec3d& q = geometry.positions[ids[(k + 1) % 3]];
+            const mesh::Vec3d& r = geometry.positions[ids[(k + 2) % 3]];
+            double u[3] = {q.x - p.x, q.y - p.y, q.z - p.z};
+            double v[3] = {r.x - p.x, r.y - p.y, r.z - p.z};
+            const double lu = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+            const double lv = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            double angle = 0.0;
+            if (lu > 0.0 && lv > 0.0) {
+                const double c = (u[0] * v[0] + u[1] * v[1] + u[2] * v[2]) / (lu * lv);
+                angle = std::acos(std::max(-1.0, std::min(1.0, c)));
+            }
+            for (int a = 0; a < 3; ++a) {
+                vertex[3 * ids[k] + a] += angle * n[a];
+            }
+            std::array<double, 3>& e = edge[edgeKey(ids[k], ids[(k + 1) % 3])];
+            for (int a = 0; a < 3; ++a) {
+                e[a] += n[a];
+            }
+        }
+    }
+    std::vector<PseudoNormalsD> out(triangles);
+    for (std::size_t t = 0; t < triangles; ++t) {
+        const mesh::Triangle& tri = geometry.triangles[t];
+        const mesh::VertexID ids[3] = {tri.v0, tri.v1, tri.v2};
+        for (int k = 0; k < 3; ++k) {
+            for (int a = 0; a < 3; ++a) {
+                out[t].n[k][a] = vertex[3 * ids[k] + a];
+            }
+        }
+        const std::array<double, 3>& ab = edge[edgeKey(ids[0], ids[1])];
+        const std::array<double, 3>& ac = edge[edgeKey(ids[0], ids[2])];
+        const std::array<double, 3>& bc = edge[edgeKey(ids[1], ids[2])];
+        for (int a = 0; a < 3; ++a) {
+            out[t].n[FeatureEdgeAB][a] = ab[a];
+            out[t].n[FeatureEdgeAC][a] = ac[a];
+            out[t].n[FeatureEdgeBC][a] = bc[a];
+        }
+    }
+    return out;
+}
+
 std::vector<TriangleD> toTriangles(const mesh::Geometry& geometry) {
     const std::size_t vertexCount = geometry.positions.size();
     std::vector<TriangleD> triangles(geometry.triangles.size());
@@ -292,6 +357,7 @@ void SurfaceData::build(
 ) {
     const std::vector<TriangleD> hostTriangles = toTriangles(geometry);
     const std::vector<NormalD> hostNormals = toNormals(hostTriangles, cornerNormals);
+    const std::vector<PseudoNormalsD> hostPseudo = toPseudoNormals(geometry, hostNormals);
     if (hostTriangles.size() >
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() / 2)) {
         throw std::length_error("SurfaceData: too many triangles for the LBVH");
@@ -302,6 +368,7 @@ void SurfaceData::build(
     sortedIds_.resizeDiscard(0);
     triangles_.resizeDiscard(0);
     normals_.resizeDiscard(0);
+    pseudoNormals_.resizeDiscard(0);
     boxes_.resizeDiscard(0);
     left_.resizeDiscard(0);
     right_.resizeDiscard(0);
@@ -352,6 +419,13 @@ void SurfaceData::build(
             unsortedNormals.data(), sortedIds_.data(), n, normals_.data()
         );
         checkLaunch("gather normals");
+        gpu::DeviceArray<PseudoNormalsD> unsortedPseudo;
+        unsortedPseudo.upload(hostPseudo);
+        pseudoNormals_.resizeDiscard(n);
+        gatherByIds<<<blocksFor(n), kBlockSize>>>(
+            unsortedPseudo.data(), sortedIds_.data(), n, pseudoNormals_.data()
+        );
+        checkLaunch("gather pseudonormals");
         gpu::check(cudaDeviceSynchronize(), "gather normals");
     }
 
@@ -396,6 +470,7 @@ LbvhView SurfaceData::view() const noexcept {
     result.right = right_.data();
     result.triangles = triangles_.data();
     result.normals = normals_.data();
+    result.pseudoNormals = pseudoNormals_.data();
     result.triangleCount = static_cast<std::int32_t>(triangleCount_);
     return result;
 }

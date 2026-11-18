@@ -38,6 +38,27 @@ struct NormalD {
     double v[3];
 };
 
+// Angle-weighted pseudonormals (Baerentzen & Aanaes 2005) of the features of
+// one triangle: n[0..2] vertices a, b, c; n[3] edge ab, n[4] edge ac,
+// n[5] edge bc. On a closed, consistently oriented manifold the sign of
+// (p - q) . n(feature of q) is the exact inside/outside test for the
+// nearest point q, also when q lies on an edge or a vertex.
+struct PseudoNormalsD {
+    double n[6][3];
+};
+
+// Feature of a triangle that holds its closest point (same numbering as
+// PseudoNormalsD; 6 = interior of the face).
+enum TriangleFeature : int {
+    FeatureVertexA = 0,
+    FeatureVertexB = 1,
+    FeatureVertexC = 2,
+    FeatureEdgeAB = 3,
+    FeatureEdgeAC = 4,
+    FeatureEdgeBC = 5,
+    FeatureFace = 6,
+};
+
 // Device-side, non-owning view of the LBVH (Karras 2012 layout).
 //
 // Nodes [0, triangleCount - 1) are internal, nodes
@@ -50,6 +71,7 @@ struct LbvhView {
     const std::int32_t* right = nullptr;
     const TriangleD* triangles = nullptr;
     const NormalD* normals = nullptr;  // per triangle, same order as triangles
+    const PseudoNormalsD* pseudoNormals = nullptr;  // per triangle
     std::int32_t triangleCount = 0;
 };
 
@@ -104,6 +126,7 @@ private:
 
     gpu::DeviceArray<TriangleD> triangles_;
     gpu::DeviceArray<NormalD> normals_;
+    gpu::DeviceArray<PseudoNormalsD> pseudoNormals_;
     gpu::DeviceArray<std::uint32_t> sortedIds_;
     gpu::DeviceArray<BoxF> boxes_;
     gpu::DeviceArray<std::int32_t> left_;
@@ -246,8 +269,9 @@ __device__ inline bool boxIntersectsSurface(const LbvhView& bvh, const BoxD& box
 // Closest point and signed distance.
 
 // Closest point on a triangle to p (Ericson, Real-Time Collision Detection,
-// section 5.1.5). Works for degenerate triangles as well.
-SURFACE_HD void closestPointOnTriangle(
+// section 5.1.5) and the feature (TriangleFeature) that holds it. Works for
+// degenerate triangles as well.
+SURFACE_HD int closestPointOnTriangle(
     const TriangleD& tri,
     const double p[3],
     double q[3]
@@ -265,7 +289,7 @@ SURFACE_HD void closestPointOnTriangle(
     const double d2 = ac[0] * ap[0] + ac[1] * ap[1] + ac[2] * ap[2];
     if (d1 <= 0.0 && d2 <= 0.0) {
         for (int k = 0; k < 3; ++k) q[k] = a[k];
-        return;
+        return FeatureVertexA;
     }
     double bp[3];
     for (int k = 0; k < 3; ++k) bp[k] = p[k] - b[k];
@@ -273,13 +297,13 @@ SURFACE_HD void closestPointOnTriangle(
     const double d4 = ac[0] * bp[0] + ac[1] * bp[1] + ac[2] * bp[2];
     if (d3 >= 0.0 && d4 <= d3) {
         for (int k = 0; k < 3; ++k) q[k] = b[k];
-        return;
+        return FeatureVertexB;
     }
     const double vc = d1 * d4 - d3 * d2;
     if (vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0) {
         const double t = d1 / (d1 - d3);
         for (int k = 0; k < 3; ++k) q[k] = a[k] + t * ab[k];
-        return;
+        return FeatureEdgeAB;
     }
     double cp[3];
     for (int k = 0; k < 3; ++k) cp[k] = p[k] - c[k];
@@ -287,37 +311,38 @@ SURFACE_HD void closestPointOnTriangle(
     const double d6 = ac[0] * cp[0] + ac[1] * cp[1] + ac[2] * cp[2];
     if (d6 >= 0.0 && d5 <= d6) {
         for (int k = 0; k < 3; ++k) q[k] = c[k];
-        return;
+        return FeatureVertexC;
     }
     const double vb = d5 * d2 - d1 * d6;
     if (vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0) {
         const double t = d2 / (d2 - d6);
         for (int k = 0; k < 3; ++k) q[k] = a[k] + t * ac[k];
-        return;
+        return FeatureEdgeAC;
     }
     const double va = d3 * d6 - d5 * d4;
     if (va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0) {
         const double t = (d4 - d3) / ((d4 - d3) + (d5 - d6));
         for (int k = 0; k < 3; ++k) q[k] = b[k] + t * (c[k] - b[k]);
-        return;
+        return FeatureEdgeBC;
     }
     const double sum = va + vb + vc;
     if (!(sum > 0.0)) {  // degenerate triangle: fall back to vertex a
         for (int k = 0; k < 3; ++k) q[k] = a[k];
-        return;
+        return FeatureVertexA;
     }
     const double v = vb / sum;
     const double w = vc / sum;
     for (int k = 0; k < 3; ++k) q[k] = a[k] + ab[k] * v + ac[k] * w;
+    return FeatureFace;
 }
 
 // Nearest surface point of a query.
 //
 // distance >= 0. sign is +1 on the side the normals point to (outside) and
-// -1 on the other side; 0 when p lies on the surface. When several
-// triangles are (numerically) equally close - p is nearest to an edge or a
-// vertex - the triangle whose normal is most aligned with p - q decides the
-// sign, which is exact on a closed, consistently oriented surface.
+// -1 on the other side; 0 when p lies on the surface. The sign uses the
+// angle-weighted pseudonormal of the feature (face, edge or vertex) holding
+// the nearest point, which is exact on a closed, consistently oriented
+// manifold surface.
 struct NearestResult {
     double distance = 0.0;
     double point[3] = {0.0, 0.0, 0.0};
@@ -347,9 +372,8 @@ __device__ inline NearestResult nearestSurfacePoint(const LbvhView& bvh, const d
         return result;
     }
     const std::int32_t leafBase = n - 1;
-    double best = 1.0e300;    // squared distance
-    double bestCos = 0.0;     // |cos| of the deciding triangle
-    double bestDot = 0.0;     // signed dot used for the sign
+    double best = 1.0e300;  // squared distance
+    double bestDot = 0.0;   // (p - q) . pseudonormal of the nearest feature
 
     std::int32_t stack[kLbvhStackSize];
     int top = 0;
@@ -362,22 +386,15 @@ __device__ inline NearestResult nearestSurfacePoint(const LbvhView& bvh, const d
         if (node >= leafBase) {
             const std::int32_t t = node - leafBase;
             double q[3];
-            closestPointOnTriangle(bvh.triangles[t], p, q);
+            const int feature = closestPointOnTriangle(bvh.triangles[t], p, q);
             const double d[3] = {p[0] - q[0], p[1] - q[1], p[2] - q[2]};
             const double d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-            const double* nrm = bvh.normals[t].v;
-            const double dot = d[0] * nrm[0] + d[1] * nrm[1] + d[2] * nrm[2];
-            const double cosine = d2 > 0.0 ? fabs(dot) / sqrt(d2) : 1.0;
-            const double tolerance = 1.0e-12 * best + 1.0e-300;
-            if (d2 < best - tolerance) {
+            if (d2 < best) {
+                const double* nrm = feature == FeatureFace
+                    ? bvh.normals[t].v
+                    : bvh.pseudoNormals[t].n[feature];
                 best = d2;
-                bestCos = cosine;
-                bestDot = dot;
-                result.triangle = t;
-                for (int k = 0; k < 3; ++k) result.point[k] = q[k];
-            } else if (d2 <= best + tolerance && cosine > bestCos) {
-                bestCos = cosine;
-                bestDot = dot;
+                bestDot = d[0] * nrm[0] + d[1] * nrm[1] + d[2] * nrm[2];
                 result.triangle = t;
                 for (int k = 0; k < 3; ++k) result.point[k] = q[k];
             }

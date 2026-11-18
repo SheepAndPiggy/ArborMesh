@@ -41,6 +41,9 @@ struct VolumeData {
     std::vector<std::uint8_t> level;         // octree level per cell
     std::vector<std::uint8_t> zone;          // mesh::Zone per cell
     std::vector<std::uint8_t> boundaryMask;  // bit b set: the cell has a face on DomainBoundary b
+    // Optional point field: signed wall distance per point (empty when not
+    // computed). + on the fluid side, - inside the geometry.
+    std::vector<double> pointDistance;
 };
 
 // Quadrilateral faces of the cells lying on one domain boundary. The quads
@@ -85,6 +88,12 @@ public:
         return data_;
     }
 
+    // Attaches a per-point signed wall distance (pointCount() values).
+    void setPointDistance(std::vector<double> distance);
+    bool hasPointDistance() const noexcept {
+        return !data_.pointDistance.empty();
+    }
+
     // Cells of one zone with their points renumbered compactly.
     VolumeMesh extractZone(Zone zone) const;
 
@@ -107,6 +116,17 @@ public:
 private:
     VolumeData data_;
 };
+
+struct TecplotZone;
+
+// Tecplot FEBRICK zone of a volume mesh: point variable "wall_distance"
+// (when present) and cell variables "level" and "zone".
+TecplotZone toTecplotZone(const VolumeMesh& volume, const std::string& zoneName = "volume");
+
+// Volume mesh back from a Tecplot zone written by toTecplotZone. Missing
+// level / zone variables default to 0 / FLUID_ZONE; boundaryMask is not
+// stored in the file and is left at 0.
+VolumeMesh fromTecplotZone(const TecplotZone& zone);
 
 // Writes a boundary patch as VTK_QUAD cells. Returns the file size in bytes.
 std::uint64_t writeBoundaryPatchVtu(const std::string& path, const BoundaryPatch& patch);

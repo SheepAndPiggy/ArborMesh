@@ -301,13 +301,16 @@ __global__ void initLabels(std::uint32_t count, std::uint32_t* labels) {
 
 // Root of the set holding x, halving the path on the way. A parent is only
 // ever replaced by one of its ancestors, so concurrent updates are benign.
+// Labels are read with __ldcg (L2, bypassing the non-coherent L1): other
+// threads keep hooking roots while this one walks the forest, and a stale
+// L1 line could report a hooked node as a root.
 __device__ std::uint32_t findRoot(std::uint32_t* labels, std::uint32_t x) {
     while (true) {
-        const std::uint32_t parent = labels[x];
+        const std::uint32_t parent = __ldcg(&labels[x]);
         if (parent == x) {
             return x;
         }
-        const std::uint32_t grand = labels[parent];
+        const std::uint32_t grand = __ldcg(&labels[parent]);
         if (grand != parent) {
             labels[x] = grand;
         }
@@ -358,6 +361,35 @@ __global__ void uniteFaceNeighbors(
             if (faceNeighbor(grid, codes, count, u, size, axis, side, j) &&
                 (flags[j] & LeafSurface) == 0) {
                 uniteSets(labels, i, j);
+            }
+        }
+    }
+}
+
+// Counts face-adjacent non-cut pairs that still carry different (flattened)
+// labels; zero means the components are final.
+__global__ void countSplitPairs(
+    GridGeometry grid,
+    const MortonCode* codes,
+    const Level* levels,
+    const std::uint8_t* flags,
+    std::uint32_t count,
+    const std::uint32_t* labels,
+    std::uint32_t* mismatches
+) {
+    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count || (flags[i] & LeafSurface) != 0) {
+        return;
+    }
+    std::uint32_t u[3];
+    morton::decode(codes[i], u[0], u[1], u[2]);
+    const std::uint32_t size = cellUnits(grid, levels[i]);
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int side = 0; side < 2; ++side) {
+            std::uint32_t j = 0;
+            if (faceNeighbor(grid, codes, count, u, size, axis, side, j) &&
+                (flags[j] & LeafSurface) == 0 && labels[i] != labels[j]) {
+                atomicAdd(mismatches, 1u);
             }
         }
     }
@@ -725,12 +757,30 @@ ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
     labels_.resizeDiscard(n);
     initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
     checkLaunch("initLabels");
-    uniteFaceNeighbors<<<blocksFor(n), kBlockSize>>>(
-        grid_, codes_.data(), levels_.data(), flags_.data(), count, labels_.data()
-    );
-    checkLaunch("uniteFaceNeighbors");
-    flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
-    checkLaunch("flattenLabels");
+    // Union passes until no adjacent non-cut pair has different labels.
+    // One pass normally suffices; the check makes the result independent of
+    // how concurrent hooks interleave.
+    gpu::DeviceArray<std::uint32_t> mismatches(1);
+    for (int pass = 0;; ++pass) {
+        uniteFaceNeighbors<<<blocksFor(n), kBlockSize>>>(
+            grid_, codes_.data(), levels_.data(), flags_.data(), count, labels_.data()
+        );
+        checkLaunch("uniteFaceNeighbors");
+        flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+        checkLaunch("flattenLabels");
+        mismatches.fillBytes(0);
+        countSplitPairs<<<blocksFor(n), kBlockSize>>>(
+            grid_, codes_.data(), levels_.data(), flags_.data(), count, labels_.data(),
+            mismatches.data()
+        );
+        checkLaunch("countSplitPairs");
+        if (mismatches.download()[0] == 0) {
+            break;
+        }
+        if (pass == 32) {
+            throw std::runtime_error("OcTreeData: zone union-find did not converge");
+        }
+    }
 
     std::uint32_t fluidLabel = 0;
     gpu::check(

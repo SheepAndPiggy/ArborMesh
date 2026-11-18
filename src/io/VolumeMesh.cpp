@@ -1,5 +1,7 @@
 #include "VolumeMesh.hpp"
 
+#include "TecplotDat.hpp"
+
 #include <bit>
 #include <cstdint>
 #include <fstream>
@@ -49,7 +51,8 @@ std::uint64_t writeUniformCellsVtu(
     const std::vector<std::int32_t>& connectivity,
     std::size_t nodesPerCell,
     std::uint8_t vtkType,
-    const std::vector<CellArray>& cellArrays
+    const std::vector<CellArray>& cellArrays,
+    const std::vector<double>* pointDistance = nullptr
 ) {
     const std::size_t cellCount = connectivity.size() / nodesPerCell;
     const std::size_t pointCount = points.size() / 3;
@@ -94,6 +97,16 @@ std::uint64_t writeUniformCellsVtu(
            << "        <DataArray type=\"UInt8\" Name=\"types\" format=\"appended\" offset=\""
            << typesOffset << "\"/>\n"
            << "      </Cells>\n";
+    const bool hasDistance = pointDistance != nullptr && !pointDistance->empty();
+    if (hasDistance) {
+        if (pointDistance->size() != pointCount) {
+            throw std::invalid_argument("VolumeMesh: wall distance has the wrong size");
+        }
+        header << "      <PointData Scalars=\"wall_distance\">\n"
+               << "        <DataArray type=\"Float64\" Name=\"wall_distance\" format=\"appended\" offset=\""
+               << reserve(pointDistance->size() * sizeof(double)) << "\"/>\n"
+               << "      </PointData>\n";
+    }
     if (!cellArrays.empty()) {
         header << "      <CellData Scalars=\"" << cellArrays.front().name << "\">\n";
         for (const CellArray& array : cellArrays) {
@@ -121,6 +134,9 @@ std::uint64_t writeUniformCellsVtu(
     writeBlock(out, connectivity);
     writeBlock(out, offsets);
     writeBlock(out, types);
+    if (hasDistance) {
+        writeBlock(out, *pointDistance);
+    }
     for (const CellArray& array : cellArrays) {
         writeBlock(out, *array.values);
     }
@@ -133,11 +149,14 @@ std::uint64_t writeUniformCellsVtu(
 }
 
 // Renumbers the points referenced by `connectivity` compactly, in order of
-// first use, and appends their coordinates to `outPoints`.
+// first use, and appends their coordinates to `outPoints` (and their
+// distances to `outDistance` when `distance` is not empty).
 void compactPoints(
     const std::vector<double>& points,
+    const std::vector<double>& distance,
     std::vector<std::int32_t>& connectivity,
-    std::vector<double>& outPoints
+    std::vector<double>& outPoints,
+    std::vector<double>* outDistance
 ) {
     std::vector<std::int32_t> remap(points.size() / 3, kUnmapped);
     std::int32_t next = 0;
@@ -147,6 +166,9 @@ void compactPoints(
             mapped = next++;
             const std::size_t source = 3 * static_cast<std::size_t>(id);
             outPoints.insert(outPoints.end(), points.begin() + source, points.begin() + source + 3);
+            if (outDistance != nullptr && !distance.empty()) {
+                outDistance->push_back(distance[static_cast<std::size_t>(id)]);
+            }
         }
         id = mapped;
     }
@@ -190,6 +212,9 @@ VolumeMesh::VolumeMesh(VolumeData data) : data_(std::move(data)) {
         data_.zone.size() != cells || data_.boundaryMask.size() != cells) {
         throw std::invalid_argument("VolumeMesh: inconsistent array sizes");
     }
+    if (!data_.pointDistance.empty() && data_.pointDistance.size() != data_.points.size() / 3) {
+        throw std::invalid_argument("VolumeMesh: point distance count does not match the points");
+    }
     if (data_.points.size() / 3 >
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::length_error("VolumeMesh: too many points for Int32 connectivity");
@@ -205,6 +230,13 @@ VolumeMesh::VolumeMesh(VolumeData data) : data_(std::move(data)) {
             throw std::invalid_argument("VolumeMesh: unknown zone id");
         }
     }
+}
+
+void VolumeMesh::setPointDistance(std::vector<double> distance) {
+    if (!distance.empty() && distance.size() != pointCount()) {
+        throw std::invalid_argument("VolumeMesh: point distance count does not match the points");
+    }
+    data_.pointDistance = std::move(distance);
 }
 
 std::size_t VolumeMesh::zoneCellCount(Zone zone) const noexcept {
@@ -235,7 +267,7 @@ VolumeMesh VolumeMesh::extractZone(Zone zone) const {
         out.zone.push_back(data_.zone[cell]);
         out.boundaryMask.push_back(data_.boundaryMask[cell]);
     }
-    compactPoints(data_.points, out.connectivity, out.points);
+    compactPoints(data_.points, data_.pointDistance, out.connectivity, out.points, &out.pointDistance);
     return VolumeMesh(std::move(out));
 }
 
@@ -255,7 +287,7 @@ BoundaryPatch VolumeMesh::extractBoundary(DomainBoundary boundary) const {
         patch.level.push_back(data_.level[cell]);
         patch.zone.push_back(data_.zone[cell]);
     }
-    compactPoints(data_.points, patch.quads, patch.points);
+    compactPoints(data_.points, data_.pointDistance, patch.quads, patch.points, nullptr);
     return patch;
 }
 
@@ -266,7 +298,8 @@ std::uint64_t VolumeMesh::writeVtu(const std::string& path) const {
         data_.connectivity,
         8,
         kVtkHexahedron,
-        {{"level", &data_.level}, {"zone", &data_.zone}}
+        {{"level", &data_.level}, {"zone", &data_.zone}},
+        &data_.pointDistance
     );
 }
 
@@ -303,6 +336,51 @@ std::vector<std::string> VolumeMesh::writeParts(const std::string& prefix) const
         written.push_back(path);
     }
     return written;
+}
+
+TecplotZone toTecplotZone(const VolumeMesh& volume, const std::string& zoneName) {
+    const VolumeData& d = volume.data();
+    TecplotZone zone;
+    zone.title = "MeshRefineCUDA octree";
+    zone.zoneName = zoneName;
+    zone.points = d.points;
+    zone.connectivity = d.connectivity;
+    if (!d.pointDistance.empty()) {
+        zone.pointVariableNames.push_back("wall_distance");
+        zone.pointVariables.push_back(d.pointDistance);
+    }
+    zone.cellVariableNames = {"level", "zone"};
+    zone.cellVariables.emplace_back(d.level.begin(), d.level.end());
+    zone.cellVariables.emplace_back(d.zone.begin(), d.zone.end());
+    return zone;
+}
+
+VolumeMesh fromTecplotZone(const TecplotZone& zone) {
+    VolumeData d;
+    d.points = zone.points;
+    d.connectivity = zone.connectivity;
+    const std::size_t cells = zone.elementCount();
+    d.level.assign(cells, 0);
+    d.zone.assign(cells, FLUID_ZONE);
+    d.boundaryMask.assign(cells, 0);
+    auto toBytes = [&](int index, std::vector<std::uint8_t>& out, int limit) {
+        if (index < 0) return;
+        const std::vector<double>& values = zone.cellVariables[static_cast<std::size_t>(index)];
+        for (std::size_t i = 0; i < cells; ++i) {
+            const double v = values[i];
+            if (!(v >= 0.0 && v <= limit) || v != static_cast<double>(static_cast<int>(v))) {
+                throw std::invalid_argument("fromTecplotZone: invalid level/zone value");
+            }
+            out[i] = static_cast<std::uint8_t>(v);
+        }
+    };
+    toBytes(zone.cellVariable("level"), d.level, 255);
+    toBytes(zone.cellVariable("zone"), d.zone, kZoneCount - 1);
+    const int distance = zone.pointVariable("wall_distance");
+    if (distance >= 0) {
+        d.pointDistance = zone.pointVariables[static_cast<std::size_t>(distance)];
+    }
+    return VolumeMesh(std::move(d));
 }
 
 std::uint64_t writeBoundaryPatchVtu(const std::string& path, const BoundaryPatch& patch) {

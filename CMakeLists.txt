@@ -56,6 +56,7 @@ endfunction()
 
 meshrefine_executable(octree_to_vtu apps/OcTreeToVtu.cu)
 meshrefine_executable(octree_pipeline apps/OcTreePipeline.cu)
+meshrefine_executable(dat_isosurface apps/DatIsoSurface.cu)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -69,6 +70,7 @@ if(BUILD_TESTING)
         octree_data_test:tests/OcTreeDataTest.cu
         zone_classification_test:tests/ZoneClassificationTest.cu
         refine_region_test:tests/RefineRegionTest.cu
+        wall_distance_test:tests/WallDistanceTest.cu
     )
         string(REPLACE ":" ";" pair ${test_name})
         list(GET pair 0 name)

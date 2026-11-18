@@ -15,6 +15,10 @@
 //                 [--cylinder <x0> <y0> <z0> <x1> <y1> <z1> <r> <level> <surface|volume>]
 //                 [--region-mesh <file.stl|file.vtu> <level> <surface|volume>]
 //                 refinement regions (repeatable), applied after the 2:1 balance
+//                 [--wall-distance]         signed wall distance at every corner (needs --seed)
+//                 [--dat]                   write <prefix>.dat (Tecplot ASCII FEBRICK)
+//                 [--iso <value>]           also extract that iso-surface to <prefix>_iso.stl
+//                                           (off by default; needs --wall-distance)
 
 #include "OcTreeData.hpp"
 #include "OcTreeVtuWriter.hpp"
@@ -22,6 +26,10 @@
 #include "StlReader.hpp"
 #include "SurfaceData.hpp"
 #include "VolumeMesh.hpp"
+#include "IsoSurface.hpp"
+#include "StlWriter.hpp"
+#include "TecplotDat.hpp"
+#include "WallDistance.hpp"
 
 #include <cuda_runtime.h>
 
@@ -62,6 +70,9 @@ struct Options {
     bool full = true;
     std::optional<std::pair<int, double>> slice;
     std::vector<refine::RefineRegion> regions;
+    bool wallDistance = false;
+    bool dat = false;
+    std::optional<double> iso;
 };
 
 [[noreturn]] void usage(const char* program) {
@@ -73,7 +84,8 @@ struct Options {
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
         "          [--box x0 y0 z0 x1 y1 z1 L surface|volume] [--sphere cx cy cz r L surface|volume]\n"
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
-        "          [--region-mesh <file> L surface|volume]\n",
+        "          [--region-mesh <file> L surface|volume]\n"
+        "          [--wall-distance] [--dat] [--iso <value>]\n",
         program
     );
     std::exit(2);
@@ -136,6 +148,13 @@ Options parse(int argc, char** argv) {
             need(2);
             const int axis = std::stoi(argv[++i]);
             o.slice = std::make_pair(axis, number());
+        } else if (key == "--wall-distance") {
+            o.wallDistance = true;
+        } else if (key == "--dat") {
+            o.dat = true;
+        } else if (key == "--iso") {
+            need(1);
+            o.iso = number();
         } else if (key == "--box") {
             need(8);
             refine::BoxShape b;
@@ -173,8 +192,11 @@ Options parse(int argc, char** argv) {
     if (o.level > 255) {
         throw std::invalid_argument("level must be in [0, 255]");
     }
-    if (o.parts && !o.seed) {
-        throw std::invalid_argument("--parts needs --seed");
+    if ((o.parts || o.wallDistance || o.dat) && !o.seed) {
+        throw std::invalid_argument("--parts, --wall-distance and --dat need --seed");
+    }
+    if (o.iso && !o.wallDistance) {
+        throw std::invalid_argument("--iso needs --wall-distance");
     }
     return o;
 }
@@ -244,12 +266,35 @@ int main(int argc, char** argv) {
         }
         std::vector<std::string> partFiles;
         double tVolume = 0.0;
+        double tWall = 0.0;
         double tParts = 0.0;
-        if (o.parts) {
-            const mesh::VolumeMesh volume = octree::toVolumeMesh(tree);
+        double tDat = 0.0;
+        double tIso = 0.0;
+        walldist::WallDistanceStats wallStats;
+        std::uint64_t datBytes = 0;
+        iso::IsoSurfaceStats isoStats;
+        if (o.parts || o.wallDistance || o.dat) {
+            mesh::VolumeMesh volume = octree::toVolumeMesh(tree);
             tVolume = lap(mark);
-            partFiles = volume.writeParts(o.out);
-            tParts = lap(mark);
+            if (o.wallDistance) {
+                wallStats = walldist::computeCornerWallDistance(surfaceData, volume);
+                tWall = lap(mark);
+            }
+            if (o.parts) {
+                partFiles = volume.writeParts(o.out);
+                tParts = lap(mark);
+            }
+            if (o.dat) {
+                datBytes = mesh::writeTecplotDat(o.out + ".dat", mesh::toTecplotZone(volume));
+                tDat = lap(mark);
+            }
+            if (o.iso) {
+                const mesh::MeshIR isoMesh = iso::extractIsoSurface(volume, *o.iso, &isoStats);
+                if (!isoMesh.geometry.triangles.empty()) {
+                    mesh::writeBinaryStl(o.out + "_iso.stl", isoMesh);
+                }
+                tIso = lap(mark);
+            }
         }
         const double tTotal = std::chrono::duration<double>(mark - start).count();
 
@@ -306,9 +351,26 @@ int main(int argc, char** argv) {
         if (o.slice) {
             row("write slice VTU", tSlice, std::to_string(slice.cellCount) + " cells");
         }
-        if (o.parts) {
+        if (o.parts || o.wallDistance || o.dat) {
             row("build volume mesh", tVolume);
+        }
+        if (o.wallDistance) {
+            row("corner wall distance (GPU)", tWall,
+                std::to_string(wallStats.pointCount) + " points, kernel " +
+                std::to_string(wallStats.seconds) + " s, " + std::to_string(wallStats.negativeCount) +
+                " negative, range [" + std::to_string(wallStats.minDistance) + ", " +
+                std::to_string(wallStats.maxDistance) + "]");
+        }
+        if (o.parts) {
             row("write zone/boundary parts", tParts, std::to_string(partFiles.size()) + " files");
+        }
+        if (o.dat) {
+            row("write Tecplot DAT", tDat, std::to_string(datBytes) + " bytes");
+        }
+        if (o.iso) {
+            row("iso-surface (GPU)", tIso,
+                std::to_string(isoStats.triangleCount) + " triangles, " +
+                std::to_string(isoStats.hangingPointCount) + " hanging points");
         }
         row("TOTAL", tTotal);
         row("  octree only (LBVH..zones)", tLbvh + tBase + tRefine + tBalance + tRegions + tZones);
