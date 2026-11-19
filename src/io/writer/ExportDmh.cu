@@ -200,7 +200,7 @@ void assembleDmh(const std::filesystem::path& file, const octree::OcTreeData& tr
 }  // namespace
 
 void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData& tree,
-               const mesh::Geometry& geometry) {
+               const mesh::Geometry& geometry, bool writeNative) {
     if (tree.leafCount() == 0 || !tree.hasZones()) {
         throw std::invalid_argument("DMH export requires a classified octree");
     }
@@ -223,7 +223,7 @@ void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData&
     }
     try {
         const auto volume = octree::toVolumeMesh(tree);
-        assembleDmh(fs::path(staging) / "mesh.dmh", tree, volume.data());
+        if (writeNative) assembleDmh(fs::path(staging) / "mesh.dmh", tree, volume.data());
         writeAsciiParts(staging, volume, geometry);
         fs::rename(staging, destination);
     } catch (const std::exception& error) {

@@ -33,6 +33,7 @@
 #include "OcTreeVtuWriter.hpp"
 #include "RefineRegion.hpp"
 #include "StlReader.hpp"
+#include "VtuReader.hpp"
 #include "SurfaceData.hpp"
 #include "VolumeMesh.hpp"
 #include "IsoSurface.hpp"
@@ -71,7 +72,9 @@ void row(const char* name, double seconds, const std::string& detail = "") {
 }
 
 struct Options {
-    std::string stl;
+    std::string surfacePath;
+    bool surfaceVtu = false;
+    bool foundationVtu = false;
     int level = -1;
     double domain[6] = {};
     double root[3] = {};
@@ -94,7 +97,7 @@ struct Options {
 [[noreturn]] void usage(const char* program) {
     std::fprintf(
         stderr,
-        "usage: %s --stl <surface.stl> --level <L>\n"
+        "usage: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          --root <dx> <dy> <dz> --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
@@ -102,7 +105,7 @@ struct Options {
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
         "          [--region-mesh <file> L surface|volume]\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
-        "          [--dmh --seed x y z --out <new-or-empty-directory>]\n",
+        "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n",
         program
     );
     std::exit(2);
@@ -150,9 +153,11 @@ Options parse(int argc, char** argv) {
             if (mode == "volume") return refine::RefineMode::Volume;
             throw std::invalid_argument("refine mode must be 'surface' or 'volume', got " + mode);
         };
-        if (key == "--stl") {
+        if (key == "--stl" || key == "--surface") {
             need(1);
-            o.stl = argv[++i];
+            if (!o.surfacePath.empty()) throw std::invalid_argument("specify only one surface input");
+            o.surfacePath = argv[++i];
+            o.surfaceVtu = key == "--surface";
         } else if (key == "--level") {
             need(1);
             o.level = integer();
@@ -186,6 +191,8 @@ Options parse(int argc, char** argv) {
             o.wallDistance = true;
         } else if (key == "--dmh") {
             o.dmh = true;
+        } else if (key == "--foundation-vtu") {
+            o.foundationVtu = true;
         } else if (key == "--dat") {
             o.dat = true;
         } else if (key == "--iso") {
@@ -222,19 +229,20 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option " + key);
         }
     }
-    if (o.stl.empty() || o.out.empty() || !hasDomain || !hasRoot) {
+    if (o.surfacePath.empty() || o.out.empty() || !hasDomain || !hasRoot) {
         usage(argv[0]);
     }
     if (o.level < octree::kBaseLevel || o.level > 255) {
         throw std::invalid_argument("level must be in [1, 255] (1 = base grid, Foundation numbering)");
     }
-    if (o.dmh) {
+    if (o.dmh && o.foundationVtu) throw std::invalid_argument("select --dmh or --foundation-vtu");
+    if (o.dmh || o.foundationVtu) {
 #if !defined(MESHREFINE_FOUNDATION_EXPORT)
-        throw std::invalid_argument("--dmh requires the Foundation SDK at build time");
+        throw std::invalid_argument("Foundation output mode requires the Foundation SDK at build time");
 #endif
-        if (!o.seed) throw std::invalid_argument("DMH export requires --seed");
+        if (!o.seed) throw std::invalid_argument("Foundation output requires --seed");
         if (o.parts || o.slice || o.wallDistance || o.dat || o.iso) {
-            throw std::invalid_argument("DMH export fixes the output layout; --parts, --slice, "
+            throw std::invalid_argument("Foundation export fixes the output layout; --parts, --slice, "
                                         "--wall-distance, --dat and --iso cannot be combined with it");
         }
         namespace fs = std::filesystem;
@@ -274,7 +282,8 @@ int main(int argc, char** argv) {
         gpu::check(cudaFree(nullptr), "CUDA context");
         const double tContext = lap(mark);
 
-        const mesh::MeshIR surfaceMesh = mesh::readStl(o.stl);
+        const mesh::MeshIR surfaceMesh = o.surfaceVtu
+            ? mesh::readVtu(o.surfacePath) : mesh::readStl(o.surfacePath);
         const double tRead = lap(mark);
 
         const surface::SurfaceData surfaceData(surfaceMesh);
@@ -307,8 +316,8 @@ int main(int argc, char** argv) {
 
         double tDmh = 0.0;
 #if defined(MESHREFINE_FOUNDATION_EXPORT)
-        if (o.dmh) {
-            foundation::exportDmh(o.out, tree, surfaceMesh.geometry);
+        if (o.dmh || o.foundationVtu) {
+            foundation::exportDmh(o.out, tree, surfaceMesh.geometry, o.dmh);
             tDmh = lap(mark);
         }
 #endif
@@ -363,7 +372,7 @@ int main(int argc, char** argv) {
         const double tTotal = std::chrono::duration<double>(mark - start).count();
 
         const surface::BoxD& b = surfaceData.bounds();
-        std::printf("input:  %s\n", o.stl.c_str());
+        std::printf("input:  %s\n", o.surfacePath.c_str());
         std::printf("        %zu triangles, bounds [%g, %g, %g] - [%g, %g, %g]\n",
                     surfaceData.triangleCount(), b.lo[0], b.lo[1], b.lo[2],
                     b.hi[0], b.hi[1], b.hi[2]);
@@ -379,7 +388,7 @@ int main(int argc, char** argv) {
         }
         std::printf("\nstage timings (wall clock, GPU synchronized after each stage)\n");
         row("CUDA context init", tContext);
-        row("read STL", tRead);
+        row(o.surfaceVtu ? "read surface VTU" : "read STL", tRead);
         row("build LBVH (GPU)", tLbvh, std::to_string(surfaceData.nodeCount()) + " nodes");
         row("base grid (GPU)", tBase, std::to_string(roots) + " roots");
         row("surface refine (GPU)", tRefine,
@@ -438,7 +447,8 @@ int main(int argc, char** argv) {
                 std::to_string(isoStats.triangleCount) + " triangles, " +
                 std::to_string(isoStats.hangingPointCount) + " hanging points");
         }
-        if (o.dmh) row("Foundation ASCII VTU + DMH", tDmh, o.out);
+        if (o.dmh || o.foundationVtu) row(
+            o.dmh ? "Foundation ASCII VTU + DMH" : "Foundation ASCII VTU", tDmh, o.out);
         row("TOTAL", tTotal);
         row("  octree only (LBVH..zones)", tLbvh + tBase + tRefine + tBalance + tRegions + tZones);
         std::printf("\nGPU memory in use after balance: %.0f MiB of %.0f MiB (whole device)\n",
