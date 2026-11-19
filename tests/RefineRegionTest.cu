@@ -240,6 +240,30 @@ void checkPartitionAndBalance(const GridGeometry& grid, const octree::OcTreeHost
                 check(d <= 1 && d >= -1, "face 2:1 violation");
             }
         }
+        if ((h.flags[i] & octree::LeafSurface) != 0) {
+            // Probe the midpoint of each incident face/edge in lattice units.
+            for (int x = -1; x <= 1; ++x) {
+                for (int y = -1; y <= 1; ++y) {
+                    for (int z = -1; z <= 1; ++z) {
+                        const int n = (x != 0) + (y != 0) + (z != 0);
+                        if (n == 0 || n == 3) continue;
+                        const int direction[3] = {x, y, z};
+                        std::uint32_t p[3];
+                        bool inside = true;
+                        for (int a = 0; a < 3; ++a) {
+                            const auto q = std::int64_t{u[a]} +
+                                (direction[a] < 0 ? -1 : std::int64_t{direction[a] > 0 ? s : s / 2});
+                            inside = inside && q >= 0 && q < grid.unitCount[a];
+                            p[a] = static_cast<std::uint32_t>(q);
+                        }
+                        if (!inside) continue;
+                        const auto j = findLeaf(h.codes, morton::encode(p[0], p[1], p[2]));
+                        check((h.flags[j] & octree::LeafSurface) != 0 || h.levels[j] >= h.levels[i],
+                              "coarser non-CUT face/edge neighbor after region refinement");
+                    }
+                }
+            }
+        }
     }
     const long double expected =
         static_cast<long double>(grid.unitCount[0]) * grid.unitCount[1] * grid.unitCount[2];
@@ -307,19 +331,14 @@ void testVolumeRegions() {
         check(level >= required, "leaf " + std::to_string(i) + " is below its required level");
         check(level <= 8, "leaf refined beyond the deepest region");
         if (level == 8) {
-            // Only the cylinder produces level 7: the parent overlapped it.
-            // The eight siblings share a parent, so test each parent once.
+            // CUT-neighbor repair may also create level-8 cells outside the cylinder.
             const MortonCode parentCode = h.codes[i] & ~((MortonCode{1} << (3u * (grid.unitLevel - level + 1))) - 1u);
             if (parentCode == lastParent) {
-                ++topLevel;
                 continue;
             }
             lastParent = parentCode;
             const double d = cyl.radialDistance(parentBox(grid, h.codes[i], level));
-            check(d <= cyl.radius * (1.0 + 1e-9),
-                  "level-8 leaf whose parent misses the cylinder (radial distance " +
-                  std::to_string(d) + ")");
-            ++topLevel;
+            if (d <= cyl.radius * (1.0 + 1e-9)) ++topLevel;
         }
     }
     check(topLevel > 0, "the cylinder refined nothing");
@@ -364,9 +383,7 @@ void testSurfaceRegion() {
         check(level >= required, "surface-region leaf below its required level");
         if (level == 8) {
             const surface::BoxD parent = parentBox(grid, h.codes[i], level);
-            check(boxOverlapsBox(parent, lo, hi) && hitsTriangles(tris, parent),
-                  "level-8 leaf whose parent is not a cut leaf inside the region");
-            ++top;
+            if (cut && boxOverlapsBox(parent, lo, hi) && hitsTriangles(tris, parent)) ++top;
         }
     }
     check(top > 0, "the surface region refined nothing");

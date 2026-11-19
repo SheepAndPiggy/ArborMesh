@@ -173,6 +173,29 @@ void testBaseGrid() {
     check(threw, "a non-positive base size must be rejected");
 }
 
+void testCutNeighborBalance() {
+    const octree::Domain domain{{0.0, 0.0, 0.0}, {2.0, 2.0, 2.0}};
+    const double lo[3] = {0.8, 0.8, 0.8};
+    const double hi[3] = {0.9, 0.9, 0.9};
+    const surface::SurfaceData surface(boxSurface(lo, hi));
+    octree::OcTreeData tree(domain, {1.0, 1.0, 1.0});
+    check(tree.refineToSurface(surface, 2).surfaceLeafCount == 1,
+          "fixture must have one level-2 CUT leaf");
+    const auto stats = tree.balance();
+    const auto h = tree.download();
+    const auto& grid = tree.grid();
+    const auto unit = octree::unitsPerRoot(grid);
+    const auto levelAtRoot = [&](unsigned x, unsigned y, unsigned z) {
+        return h.levels[findLeaf(h.codes, morton::encode(x * unit, y * unit, z * unit))];
+    };
+    check(levelAtRoot(1, 0, 0) == 2, "coarser face neighbor of a CUT leaf was not split");
+    check(levelAtRoot(1, 1, 0) == 2, "coarser edge-only neighbor of a CUT leaf was not split");
+    check(levelAtRoot(1, 1, 1) == 1, "corner-only neighbor of a CUT leaf was split");
+    check(stats.splitCount == 6 && h.codes.size() == 57, "unexpected level-2 CUT balance splits");
+    checkPartition(grid, h);
+    check(tree.balance().splitCount == 0, "CUT balance is not idempotent");
+}
+
 void testRefineAndBalance(Level target) {
     const octree::Domain domain{{0.0, 0.0, 0.0}, {4.0, 3.0, 2.0}};
     const mesh::Vec3d rootSize{2.0, 1.0, 0.5};  // 2 x 3 x 4 anisotropic roots
@@ -239,6 +262,7 @@ void testRefineAndBalance(Level target) {
 int main() {
     try {
         testBaseGrid();
+        testCutNeighborBalance();
         for (const Level target : {Level{1}, Level{2}, Level{4}, Level{7}}) {
             testRefineAndBalance(target);
         }

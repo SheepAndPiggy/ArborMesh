@@ -142,9 +142,9 @@ __global__ void classifySurfaceFront(
     }
 }
 
-// Seeds the balance front. Only a leaf at least two levels below the base
-// grid can have a face neighbor two levels coarser than itself. flagMask == 0 selects every
-// leaf; otherwise only leaves carrying one of its bits.
+// Ordinary 2:1 violations start at level 3; CUT violations can start at 2.
+// For a local repair, also seed existing CUT leaves: subdividing their CUT
+// neighbors may have exposed new, coarser non-CUT leaves.
 __global__ void initBalanceFront(
     const Level* levels,
     const std::uint8_t* flags,
@@ -154,8 +154,10 @@ __global__ void initBalanceFront(
 ) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
+        const bool cut = (flags[i] & LeafSurface) != 0;
         const bool selected = flagMask == 0 || (flags[i] & flagMask) != 0;
-        state[i] = selected && levels[i] >= kBaseLevel + 2 ? 1 : 0;
+        state[i] = (cut && levels[i] > kBaseLevel) ||
+                   (selected && levels[i] >= kBaseLevel + 2) ? 1 : 0;
     }
 }
 
@@ -193,15 +195,17 @@ __global__ void setFlagsKernel(std::uint32_t count, std::uint8_t mask, std::uint
     }
 }
 
-// One wavefront round: every front leaf probes its six face neighbors and
-// requests a split of each neighbor more than one level coarser. A leaf
-// that found a violation stays in the front for the next round.
+// One wavefront round: ordinary 2:1 on faces, and a stricter lower bound
+// on non-CUT neighbors of CUT leaves, across faces and the 12 edges.
+// Only coarser neighbors can violate either rule; dyadic alignment means
+// one probe per face/edge suffices to find them.
 __global__ void balanceFront(
     GridGeometry grid,
     const std::uint32_t* front,
     std::uint32_t frontCount,
     const MortonCode* codes,
     const Level* levels,
+    const std::uint8_t* flags,
     std::uint32_t count,
     std::uint8_t* split,
     std::uint8_t* keep
@@ -215,6 +219,7 @@ __global__ void balanceFront(
     std::uint32_t u[3];
     morton::decode(codes[i], u[0], u[1], u[2]);
     const std::uint32_t size = cellUnits(grid, level);
+    const bool cut = (flags[i] & LeafSurface) != 0;
 
     bool violated = false;
     for (int axis = 0; axis < 3; ++axis) {
@@ -223,9 +228,33 @@ __global__ void balanceFront(
             if (!faceNeighbor(grid, codes, count, u, size, axis, side, j)) {
                 continue;
             }
-            if (levels[j] + 1 < level) {
+            if (levels[j] + 1 < level ||
+                (cut && levels[j] < level && (flags[j] & LeafSurface) == 0)) {
                 split[j] = 1;  // idempotent concurrent store
                 violated = true;
+            }
+        }
+    }
+    if (cut) {
+        for (int a = 0; a < 3; ++a) {
+            const int b = (a + 1) % 3;
+            for (int sa = 0; sa < 2; ++sa) {
+                if (sa == 0 ? u[a] == 0 : u[a] + size >= grid.unitCount[a]) {
+                    continue;
+                }
+                for (int sb = 0; sb < 2; ++sb) {
+                    if (sb == 0 ? u[b] == 0 : u[b] + size >= grid.unitCount[b]) {
+                        continue;
+                    }
+                    std::uint32_t p[3] = {u[0], u[1], u[2]};
+                    p[a] = sa == 0 ? u[a] - 1 : u[a] + size;
+                    p[b] = sb == 0 ? u[b] - 1 : u[b] + size;
+                    const auto j = findLeaf(codes, count, morton::encode(p[0], p[1], p[2]));
+                    if (levels[j] < level && (flags[j] & LeafSurface) == 0) {
+                        split[j] = 1;
+                        violated = true;
+                    }
+                }
             }
         }
     }
@@ -234,6 +263,7 @@ __global__ void balanceFront(
 
 __global__ void scatterSplit(
     GridGeometry grid,
+    surface::LbvhView bvh,
     std::uint32_t count,
     const MortonCode* codes,
     const Level* levels,
@@ -256,10 +286,13 @@ __global__ void scatterSplit(
         for (unsigned c = 0; c < 8; ++c) {
             outCodes[o + c] = childCode(grid, codes[i], level, c);
             outLevels[o + c] = static_cast<Level>(level + 1);
-            // Children inherit the surface flag as "maybe cut": a child of
-            // a leaf that misses the surface misses it as well.
+            // Outside balance, preserve the inherited "maybe cut" bit for
+            // the caller. Local balance needs exact child flags immediately.
+            const bool cut = (flags[i] & LeafSurface) != 0 &&
+                (bvh.triangleCount == 0 || surface::boxIntersectsSurface(
+                    bvh, cellBox(grid, outCodes[o + c], outLevels[o + c])));
             outFlags[o + c] = static_cast<std::uint8_t>(
-                LeafFresh | LeafPending | (flags[i] & LeafSurface)
+                LeafFresh | LeafPending | (cut ? LeafSurface : LeafNone)
             );
             outState[o + c] = 1;
         }
@@ -267,7 +300,8 @@ __global__ void scatterSplit(
         outCodes[o] = codes[i];
         outLevels[o] = level;
         outFlags[o] = flags[i];
-        outState[o] = keep != nullptr ? keep[i] : 0;
+        outState[o] = keep != nullptr && (keep[i] != 0 ||
+            (bvh.triangleCount != 0 && (flags[i] & LeafSurface) != 0 && level > kBaseLevel));
     }
 }
 
@@ -503,7 +537,9 @@ std::size_t OcTreeData::collectFront() {
     return count;
 }
 
-std::size_t OcTreeData::splitMarked(const std::uint8_t* split, const std::uint8_t* keep) {
+std::size_t OcTreeData::splitMarked(
+    const std::uint8_t* split, const std::uint8_t* keep, surface::LbvhView bvh
+) {
     const std::size_t n = leafCount();
     if (n == 0) {
         return 0;
@@ -543,6 +579,7 @@ std::size_t OcTreeData::splitMarked(const std::uint8_t* split, const std::uint8_
     nextState_.resizeDiscard(total);
     scatterSplit<<<blocksFor(n), kBlockSize>>>(
         grid_,
+        bvh,
         static_cast<std::uint32_t>(n),
         codes_.data(),
         levels_.data(),
@@ -632,7 +669,7 @@ BalanceStats OcTreeData::balance() {
     return stats;
 }
 
-BalanceStats OcTreeData::balanceFrom(std::uint8_t flagMask) {
+BalanceStats OcTreeData::balanceFrom(std::uint8_t flagMask, const surface::SurfaceData& surface) {
     const std::size_t n = leafCount();
     if (n == 0 || flagMask == 0) {
         return {};
@@ -641,10 +678,10 @@ BalanceStats OcTreeData::balanceFrom(std::uint8_t flagMask) {
         levels_.data(), flags_.data(), flagMask, static_cast<std::uint32_t>(n), state_.data()
     );
     checkLaunch("initBalanceFront");
-    return propagateBalance();
+    return propagateBalance(surface.view());
 }
 
-BalanceStats OcTreeData::propagateBalance() {
+BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh) {
     BalanceStats stats;
     while (true) {
         const std::size_t frontCount = collectFront();
@@ -662,13 +699,14 @@ BalanceStats OcTreeData::propagateBalance() {
             static_cast<std::uint32_t>(frontCount),
             codes_.data(),
             levels_.data(),
+            flags_.data(),
             static_cast<std::uint32_t>(count),
             split_.data(),
             keep_.data()
         );
         checkLaunch("balanceFront");
         ++stats.rounds;
-        const std::size_t splits = splitMarked(split_.data(), keep_.data());
+        const std::size_t splits = splitMarked(split_.data(), keep_.data(), bvh);
         if (splits == 0) {
             break;
         }

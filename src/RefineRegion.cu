@@ -492,11 +492,10 @@ RegionRefineStats applyRefineRegions(
         stats.regionSplits += splits;
     }
 
-    // 2. Local 2:1 repair spreading out from the new leaves only.
-    const octree::BalanceStats balance = tree.balanceFrom(octree::LeafFresh);
+    // 2. Repair face 2:1 and the CUT neighbor constraint after region splits.
+    const octree::BalanceStats balance = tree.balanceFrom(octree::LeafFresh, object);
     stats.balanceRounds = balance.rounds;
     stats.balanceSplits = balance.splitCount;
-    tree.updateSurfaceFlags(object, octree::LeafPending);
     tree.clearFlags(octree::LeafFresh | octree::LeafPending);
     gpu::check(cudaDeviceSynchronize(), "applyRefineRegions");
     stats.leafCount = tree.leafCount();

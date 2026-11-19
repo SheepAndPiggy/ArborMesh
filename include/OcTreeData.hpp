@@ -179,8 +179,8 @@ public:
         Level targetLevel
     );
 
-    // Face 2:1 balance by wavefront propagation outward from the refined
-    // surface band.
+    // Wavefront face 2:1 and CUT face/edge balance after fixed-level surface
+    // refinement. Non-CUT neighbors must be at least as fine as the CUT leaf.
     BalanceStats balance();
 
     // Classifies every leaf as mesh::CUT_ZONE (intersects the surface),
@@ -202,10 +202,11 @@ public:
     // Returns the split count.
     std::size_t splitLeaves(const std::uint8_t* split);
 
-    // 2:1 wavefront that starts from the leaves carrying any bit of
-    // flagMask and stops when no violation is left. Assumes the tree was
-    // balanced before those leaves were created.
-    BalanceStats balanceFrom(std::uint8_t flagMask);
+    // Repair both balance rules starting from the new leaves carrying any
+    // bit of flagMask and the CUT leaves. Requires exact input surface flags
+    // and a tree that was balanced before the flagged leaves were created.
+    // Re-tests children of any CUT leaf split by the repair.
+    BalanceStats balanceFrom(std::uint8_t flagMask, const surface::SurfaceData& surface);
 
     // Re-tests LeafSurface on the leaves that carry any bit of flagMask and
     // an (inherited) LeafSurface.
@@ -232,16 +233,16 @@ public:
 
 private:
     // Splits every leaf with split[i] != 0 into its eight children, keeping
-    // Morton order. Children get state 1 and flags 0; unsplit leaves keep
-    // their flags and get state keep[i] (0 when keep is null). Returns the
-    // number of split leaves.
-    std::size_t splitMarked(const std::uint8_t* split, const std::uint8_t* keep);
+    // Morton order. In local balance, bvh re-tests children of CUT leaves
+    // and existing CUT leaves are revisited in the next round.
+    std::size_t splitMarked(const std::uint8_t* split, const std::uint8_t* keep,
+                            surface::LbvhView bvh = {});
 
     // Fills front_ with the indices of leaves whose state is non-zero.
     std::size_t collectFront();
 
     // Runs balance rounds from the leaves whose state is non-zero.
-    BalanceStats propagateBalance();
+    BalanceStats propagateBalance(surface::LbvhView bvh = {});
 
     GridGeometry grid_;
 
