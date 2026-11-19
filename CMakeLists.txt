@@ -33,6 +33,7 @@ file(GLOB_RECURSE MESHREFINE_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
 )
+list(FILTER MESHREFINE_SOURCES EXCLUDE REGEX "/ExportDmh[.]cu$")
 add_library(meshrefine STATIC ${MESHREFINE_SOURCES})
 target_include_directories(meshrefine PUBLIC include)
 target_link_libraries(meshrefine PUBLIC CUDA::cudart)
@@ -58,8 +59,36 @@ meshrefine_executable(octree_to_vtu apps/OcTreeToVtu.cu)
 meshrefine_executable(octree_pipeline apps/OcTreePipeline.cu)
 meshrefine_executable(dat_isosurface apps/DatIsoSurface.cu)
 
+set(DMX_MESH_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dmxMeshAPI"
+    CACHE PATH "Directory containing dmx_mesh_api.h and libDmxMeshAPI.so")
+if(EXISTS "${DMX_MESH_API_DIR}/dmx_mesh_api.h" AND EXISTS "${DMX_MESH_API_DIR}/libDmxMeshAPI.so")
+    add_library(DmxMeshAPI SHARED IMPORTED)
+    set_target_properties(DmxMeshAPI PROPERTIES
+        IMPORTED_LOCATION "${DMX_MESH_API_DIR}/libDmxMeshAPI.so"
+        INTERFACE_INCLUDE_DIRECTORIES "${DMX_MESH_API_DIR}"
+    )
+    add_library(meshrefine_foundation STATIC src/io/writer/ExportDmh.cu)
+    target_link_libraries(meshrefine_foundation PUBLIC meshrefine DmxMeshAPI)
+    target_compile_options(meshrefine_foundation PRIVATE -Xcompiler=-Wall,-Wextra)
+
+    target_compile_definitions(octree_to_vtu PRIVATE MESHREFINE_FOUNDATION_EXPORT)
+    target_link_libraries(octree_to_vtu PRIVATE meshrefine_foundation)
+
+    meshrefine_executable(octree_export_dmh apps/OcTreeToVtu.cu)
+    target_compile_definitions(octree_export_dmh PRIVATE MESHREFINE_FOUNDATION_EXPORT MESHREFINE_DMH_DEFAULT)
+    target_link_libraries(octree_export_dmh PRIVATE meshrefine_foundation)
+
+    meshrefine_executable(octree_export_dat apps/OctreeExportDat.cu)
+    target_link_libraries(octree_export_dat PRIVATE meshrefine_foundation)
+endif()
+
 include(CTest)
 if(BUILD_TESTING)
+    if(TARGET meshrefine_foundation)
+        meshrefine_executable(export_dmh_test tests/ExportDmhTest.cu)
+        target_link_libraries(export_dmh_test PRIVATE meshrefine_foundation)
+        add_test(NAME export_dmh_test COMMAND export_dmh_test)
+    endif()
     foreach(test_name
         vtu_reader_test:tests/VtuReaderTest.cpp
         stl_reader_test:tests/StlReaderTest.cpp

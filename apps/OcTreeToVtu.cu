@@ -25,6 +25,10 @@
 //                 [--iso <value>]           also extract that iso-surface to <prefix>_iso.stl
 //                                           (off by default; needs --wall-distance)
 
+#if defined(MESHREFINE_FOUNDATION_EXPORT)
+#include "ExportDmh.hpp"
+#endif
+
 #include "OcTreeData.hpp"
 #include "OcTreeVtuWriter.hpp"
 #include "RefineRegion.hpp"
@@ -39,8 +43,10 @@
 #include <cuda_runtime.h>
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
@@ -77,6 +83,11 @@ struct Options {
     std::vector<refine::RefineRegion> regions;
     bool wallDistance = false;
     bool dat = false;
+#if defined(MESHREFINE_DMH_DEFAULT)
+    bool dmh = true;
+#else
+    bool dmh = false;
+#endif
     std::optional<double> iso;
 };
 
@@ -90,7 +101,8 @@ struct Options {
         "          [--box x0 y0 z0 x1 y1 z1 L surface|volume] [--sphere cx cy cz r L surface|volume]\n"
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
         "          [--region-mesh <file> L surface|volume]\n"
-        "          [--wall-distance] [--dat] [--iso <value>]\n",
+        "          [--wall-distance] [--dat] [--iso <value>]\n"
+        "          [--dmh --seed x y z --out <new-or-empty-directory>]\n",
         program
     );
     std::exit(2);
@@ -107,9 +119,26 @@ Options parse(int argc, char** argv) {
                 throw std::invalid_argument("missing values after " + key);
             }
         };
-        auto number = [&]() { return std::stod(argv[++i]); };
+        auto number = [&]() {
+            const std::string token = argv[++i];
+            std::size_t used;
+            const double value = std::stod(token, &used);
+            if (used != token.size() || !std::isfinite(value)) {
+                throw std::invalid_argument("invalid numeric value for " + key + ": " + token);
+            }
+            return value;
+        };
+        auto integer = [&]() {
+            const std::string token = argv[++i];
+            std::size_t used;
+            const int value = std::stoi(token, &used);
+            if (used != token.size()) {
+                throw std::invalid_argument("invalid integer for " + key + ": " + token);
+            }
+            return value;
+        };
         auto levelArg = [&]() {
-            const int level = std::stoi(argv[++i]);
+            const int level = integer();
             if (level < octree::kBaseLevel || level > 255) {
                 throw std::invalid_argument("region level must be in [1, 255] (1 = base grid)");
             }
@@ -126,7 +155,7 @@ Options parse(int argc, char** argv) {
             o.stl = argv[++i];
         } else if (key == "--level") {
             need(1);
-            o.level = std::stoi(argv[++i]);
+            o.level = integer();
         } else if (key == "--domain") {
             need(6);
             for (double& v : o.domain) v = number();
@@ -151,10 +180,12 @@ Options parse(int argc, char** argv) {
             o.full = false;
         } else if (key == "--slice") {
             need(2);
-            const int axis = std::stoi(argv[++i]);
+            const int axis = integer();
             o.slice = std::make_pair(axis, number());
         } else if (key == "--wall-distance") {
             o.wallDistance = true;
+        } else if (key == "--dmh") {
+            o.dmh = true;
         } else if (key == "--dat") {
             o.dat = true;
         } else if (key == "--iso") {
@@ -196,6 +227,27 @@ Options parse(int argc, char** argv) {
     }
     if (o.level < octree::kBaseLevel || o.level > 255) {
         throw std::invalid_argument("level must be in [1, 255] (1 = base grid, Foundation numbering)");
+    }
+    if (o.dmh) {
+#if !defined(MESHREFINE_FOUNDATION_EXPORT)
+        throw std::invalid_argument("--dmh requires the Foundation SDK at build time");
+#endif
+        if (!o.seed) throw std::invalid_argument("DMH export requires --seed");
+        if (o.parts || o.slice || o.wallDistance || o.dat || o.iso) {
+            throw std::invalid_argument("DMH export fixes the output layout; --parts, --slice, "
+                                        "--wall-distance, --dat and --iso cannot be combined with it");
+        }
+        namespace fs = std::filesystem;
+        fs::path output = fs::absolute(o.out).lexically_normal();
+        if (!output.has_filename() && output.has_relative_path()) output = output.parent_path();
+        if (!fs::is_directory(output.parent_path())) {
+            throw std::invalid_argument("parent of DMH --out must be an existing directory");
+        }
+        const auto status = fs::symlink_status(output);
+        if (fs::exists(status) && (!fs::is_directory(status) || !fs::is_empty(output))) {
+            throw std::invalid_argument("DMH --out must be a new or empty directory");
+        }
+        o.full = false;
     }
     if ((o.parts || o.wallDistance || o.dat) && !o.seed) {
         throw std::invalid_argument("--parts, --wall-distance and --dat need --seed");
@@ -253,6 +305,13 @@ int main(int argc, char** argv) {
             tZones = lap(mark);
         }
 
+        double tDmh = 0.0;
+#if defined(MESHREFINE_FOUNDATION_EXPORT)
+        if (o.dmh) {
+            foundation::exportDmh(o.out, tree, surfaceMesh.geometry);
+            tDmh = lap(mark);
+        }
+#endif
         std::size_t freeBytes = 0;
         std::size_t totalBytes = 0;
         gpu::check(cudaMemGetInfo(&freeBytes, &totalBytes), "cudaMemGetInfo");
@@ -379,6 +438,7 @@ int main(int argc, char** argv) {
                 std::to_string(isoStats.triangleCount) + " triangles, " +
                 std::to_string(isoStats.hangingPointCount) + " hanging points");
         }
+        if (o.dmh) row("Foundation ASCII VTU + DMH", tDmh, o.out);
         row("TOTAL", tTotal);
         row("  octree only (LBVH..zones)", tLbvh + tBase + tRefine + tBalance + tRegions + tZones);
         std::printf("\nGPU memory in use after balance: %.0f MiB of %.0f MiB (whole device)\n",
@@ -387,7 +447,7 @@ int main(int argc, char** argv) {
             std::printf("wrote %s\n", path.c_str());
         }
     } catch (const std::exception& error) {
-        std::cerr << "octree_to_vtu failed: " << error.what() << '\n';
+        std::cerr << argv[0] << " failed: " << error.what() << '\n';
         return 1;
     }
     return 0;

@@ -2,6 +2,7 @@
 /build-*/
 /cmake-build-*/
 /.cache/
+/third_party/dmxMeshAPI/
 *.swp
 *~
 .DS_Store

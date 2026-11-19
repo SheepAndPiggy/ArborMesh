@@ -1144,34 +1144,28 @@ void appendPiece(
     if (offsets.components != 1 || connectivity.components != 1) {
         fail(context.path, "connectivity and offsets must be scalar arrays");
     }
-    if (offsets.valueCount() < 2) {
-        fail(context.path, "offsets must contain at least two values");
+    if (offsets.valueCount() == 0) {
+        fail(context.path, "offsets must contain at least one cell end");
     }
-    if (valueAsUnsigned(
-            offsets,
-            0,
-            context.path,
-            "offsets"
-        ) != 0) {
-        fail(context.path, "offsets must start at zero");
+    // VTK cell end offsets omit the initial zero. Our legacy surface VTUs
+    // also have files that store the initial zero explicitly.
+    const bool hasInitialZero = valueAsUnsigned(offsets, 0, context.path, "offsets") == 0;
+    const std::size_t localCellCount = offsets.valueCount() - (hasInitialZero ? 1 : 0);
+    if (localCellCount == 0) {
+        fail(context.path, "offsets must contain at least one cell end");
     }
-
-    const std::size_t localCellCount = offsets.valueCount() - 1;
     if (const auto declared = optionalCountAttribute(piece, "NumberOfCells")) {
         if (*declared != localCellCount) {
             fail(context.path, "Piece NumberOfCells does not match offsets");
         }
     }
 
-    std::vector<std::uint64_t> parsedOffsets(offsets.valueCount());
-    for (std::size_t index = 0; index < parsedOffsets.size(); ++index) {
-        parsedOffsets[index] = valueAsUnsigned(
-            offsets,
-            index,
-            context.path,
-            "offsets"
+    std::vector<std::uint64_t> parsedOffsets(localCellCount + 1, 0);
+    for (std::size_t cell = 0; cell < localCellCount; ++cell) {
+        parsedOffsets[cell + 1] = valueAsUnsigned(
+            offsets, cell + (hasInitialZero ? 1 : 0), context.path, "offsets"
         );
-        if (index > 0 && parsedOffsets[index] < parsedOffsets[index - 1]) {
+        if (parsedOffsets[cell + 1] < parsedOffsets[cell]) {
             fail(context.path, "offsets must be monotonically increasing");
         }
     }
