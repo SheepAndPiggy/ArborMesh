@@ -258,11 +258,11 @@ void testPipelineAndIso(bool uniform) {
     const octree::Domain domain{{-1.0, -1.0, -1.0}, {1.0, 1.0, 1.0}};
     octree::OcTreeData tree(domain, {1.0, 1.0, 1.0});
     if (uniform) {
-        // Every leaf at level 4: refine with a region covering everything.
-        tree.refineToSurface(surfaceData, 4);
+        // Surface leaves at level 5 (Foundation numbering: base grid = level 1).
+        tree.refineToSurface(surfaceData, 5);
         tree.balance();
     } else {
-        tree.refineToSurface(surfaceData, 5);
+        tree.refineToSurface(surfaceData, 6);
         tree.balance();
     }
     tree.classifyZones({-0.95, -0.95, -0.95});
@@ -307,7 +307,7 @@ void testPipelineAndIso(bool uniform) {
         const double p[3] = {v.x, v.y, v.z};
         maxError = std::max(maxError, bruteDistance(tris, p));
     }
-    const double h = 2.0 / (1 << (uniform ? 4 : 5));
+    const double h = 2.0 / (1 << (uniform ? 4 : 5));  // level 5 / 6 cells
     std::cout << "  " << (uniform ? "uniform " : "adaptive") << ": " << volume.cellCount() << " cells, "
               << ws.pointCount << " points, wall distance " << ws.seconds * 1e3 << " ms; iso "
               << is.triangleCount << " triangles, " << is.vertexCount << " vertices, "

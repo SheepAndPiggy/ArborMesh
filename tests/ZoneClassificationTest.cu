@@ -143,7 +143,7 @@ void runCase(const Case& c, const std::filesystem::path& outDir) {
     std::uint32_t u[3];
     for (int a = 0; a < 3; ++a) {
         u[a] = static_cast<std::uint32_t>(
-            (p[a] - grid.origin[a]) / (grid.rootSize[a] / double(1u << grid.unitLevel))
+            (p[a] - grid.origin[a]) / (grid.rootSize[a] / double(octree::unitsPerRoot(grid)))
         );
     }
     const std::size_t seedLeaf = findLeaf(h.codes, morton::encode(u[0], u[1], u[2]));
@@ -240,7 +240,7 @@ void testSeedErrors() {
     addBox(geometry, lo, hi);
     surface::SurfaceData surfaceData(geometry);
     octree::OcTreeData tree(domain, {2.0, 1.0, 0.5});
-    tree.refineToSurface(surfaceData, 3);
+    tree.refineToSurface(surfaceData, 4);
     tree.balance();
 
     bool outside = false;
@@ -271,14 +271,14 @@ int main() {
 
         // Seed outside a solid box.
         runCase({"box_outside_seed", {{{1.1371, 0.8123, 0.4317}, {2.6519, 2.1377, 1.3911}}},
-                 {0.05, 0.05, 0.05}, 5},
+                 {0.05, 0.05, 0.05}, 6},
                 outDir);
         // Hollow box (outer and inner shell): both the gap between the shells
         // and the inner cavity are cut off from the seed, so both are geometry.
         runCase({"hollow_box",
                  {{{0.6137, 0.4211, 0.3119}, {3.3913, 2.5791, 1.6873}},
                   {{1.2177, 0.9013, 0.6421}, {2.7719, 2.0977, 1.3613}}},
-                 {0.05, 0.05, 0.05}, 5},
+                 {0.05, 0.05, 0.05}, 6},
                 outDir);
         testSeedErrors();
     } catch (const std::exception& error) {

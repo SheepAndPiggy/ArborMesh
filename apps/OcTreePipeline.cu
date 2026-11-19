@@ -33,8 +33,8 @@ int main(int argc, char** argv) {
     }
     try {
         const int level = std::stoi(argv[2]);
-        if (level < 0 || level > 255) {
-            throw std::invalid_argument("level must be in [0, 255]");
+        if (level < octree::kBaseLevel || level > 255) {
+            throw std::invalid_argument("level must be in [1, 255] (1 = base grid)");
         }
         auto arg = [&](int i) { return std::stod(argv[i]); };
         const octree::Domain domain{{arg(3), arg(4), arg(5)}, {arg(6), arg(7), arg(8)}};

@@ -256,7 +256,7 @@ const octree::Domain kDomain{{0.0, 0.0, 0.0}, {4.0, 3.0, 2.0}};
 const mesh::Vec3d kRoot{2.0, 1.0, 0.5};
 const double kObjLo[3] = {1.1371, 0.8123, 0.4317};
 const double kObjHi[3] = {2.6519, 2.1377, 1.3911};
-constexpr Level kObjectLevel = 3;
+constexpr Level kObjectLevel = 4;
 
 // Volume regions of every shape.
 void testVolumeRegions() {
@@ -276,13 +276,13 @@ void testVolumeRegions() {
 
     std::vector<refine::RefineRegion> regions;
     regions.push_back(refine::RefineRegion::box({{boxLo[0], boxLo[1], boxLo[2]}, {boxHi[0], boxHi[1], boxHi[2]}},
-                                                4, refine::RefineMode::Volume));
+                                                5, refine::RefineMode::Volume));
     regions.push_back(refine::RefineRegion::sphere({{sphereC[0], sphereC[1], sphereC[2]}, sphereR},
-                                                   5, refine::RefineMode::Volume));
-    regions.push_back(refine::RefineRegion::mesh(boxMesh(meshLo, meshHi), 5, refine::RefineMode::Volume));
+                                                   6, refine::RefineMode::Volume));
+    regions.push_back(refine::RefineRegion::mesh(boxMesh(meshLo, meshHi), 6, refine::RefineMode::Volume));
     regions.push_back(refine::RefineRegion::cylinder(
         {{cyl.p0[0], cyl.p0[1], cyl.p0[2]}, {cyl.p1[0], cyl.p1[1], cyl.p1[2]}, cyl.radius},
-        7, refine::RefineMode::Volume));
+        8, refine::RefineMode::Volume));
 
     const refine::RegionRefineStats stats = refine::applyRefineRegions(tree, objectSurface, regions);
     const GridGeometry& grid = tree.grid();
@@ -299,14 +299,14 @@ void testVolumeRegions() {
         const bool cut = hitsTriangles(tris, box);
         check(cut == ((h.flags[i] & octree::LeafSurface) != 0), "surface flag is wrong after regions");
         check((h.flags[i] & (octree::LeafFresh | octree::LeafPending)) == 0, "bookkeeping flags left set");
-        Level required = cut ? kObjectLevel : 0;
-        if (boxOverlapsBox(box, boxLo, boxHi)) required = std::max<Level>(required, 4);
-        if (boxOverlapsSphere(box, sphereC, sphereR)) required = std::max<Level>(required, 5);
-        if (boxOverlapsBox(box, meshLo, meshHi)) required = std::max<Level>(required, 5);
-        if (cyl.sampledOverlap(box)) required = std::max<Level>(required, 7);
+        Level required = cut ? kObjectLevel : octree::kBaseLevel;
+        if (boxOverlapsBox(box, boxLo, boxHi)) required = std::max<Level>(required, 5);
+        if (boxOverlapsSphere(box, sphereC, sphereR)) required = std::max<Level>(required, 6);
+        if (boxOverlapsBox(box, meshLo, meshHi)) required = std::max<Level>(required, 6);
+        if (cyl.sampledOverlap(box)) required = std::max<Level>(required, 8);
         check(level >= required, "leaf " + std::to_string(i) + " is below its required level");
-        check(level <= 7, "leaf refined beyond the deepest region");
-        if (level == 7) {
+        check(level <= 8, "leaf refined beyond the deepest region");
+        if (level == 8) {
             // Only the cylinder produces level 7: the parent overlapped it.
             // The eight siblings share a parent, so test each parent once.
             const MortonCode parentCode = h.codes[i] & ~((MortonCode{1} << (3u * (grid.unitLevel - level + 1))) - 1u);
@@ -317,7 +317,7 @@ void testVolumeRegions() {
             lastParent = parentCode;
             const double d = cyl.radialDistance(parentBox(grid, h.codes[i], level));
             check(d <= cyl.radius * (1.0 + 1e-9),
-                  "level-7 leaf whose parent misses the cylinder (radial distance " +
+                  "level-8 leaf whose parent misses the cylinder (radial distance " +
                   std::to_string(d) + ")");
             ++topLevel;
         }
@@ -345,7 +345,7 @@ void testSurfaceRegion() {
     const double lo[3] = {0.5, 0.5, 0.2};
     const double hi[3] = {1.9, 2.5, 1.8};  // covers the -x half of the object
     const std::vector<refine::RefineRegion> regions{
-        refine::RefineRegion::box({{lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]}}, 7, refine::RefineMode::Surface),
+        refine::RefineRegion::box({{lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]}}, 8, refine::RefineMode::Surface),
     };
     const refine::RegionRefineStats stats = refine::applyRefineRegions(tree, objectSurface, regions);
     const GridGeometry& grid = tree.grid();
@@ -359,13 +359,13 @@ void testSurfaceRegion() {
         const surface::BoxD box = octree::cellBox(grid, h.codes[i], level);
         const bool cut = hitsTriangles(tris, box);
         check(cut == ((h.flags[i] & octree::LeafSurface) != 0), "surface flag is wrong");
-        Level required = cut ? kObjectLevel : 0;
-        if (cut && boxOverlapsBox(box, lo, hi)) required = 7;
+        Level required = cut ? kObjectLevel : octree::kBaseLevel;
+        if (cut && boxOverlapsBox(box, lo, hi)) required = 8;
         check(level >= required, "surface-region leaf below its required level");
-        if (level == 7) {
+        if (level == 8) {
             const surface::BoxD parent = parentBox(grid, h.codes[i], level);
             check(boxOverlapsBox(parent, lo, hi) && hitsTriangles(tris, parent),
-                  "level-7 leaf whose parent is not a cut leaf inside the region");
+                  "level-8 leaf whose parent is not a cut leaf inside the region");
             ++top;
         }
     }

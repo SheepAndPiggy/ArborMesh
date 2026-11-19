@@ -6,6 +6,11 @@
 //   octree_to_vtu --stl <surface.stl> --level <L>
 //                 --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>
 //                 --root <dx> <dy> <dz> --out <prefix>
+//
+// Levels follow Foundation: the domain is level 0, the base grid level 1.
+// --root is the requested base cell size; per axis the count is
+// floor(extent / d) (at least 1) and the extent is split evenly, so the
+// actual base cells may be slightly larger (Foundation convertDx).
 //                 [--seed <x> <y> <z>]      classify FLUID/CUT/GEOM zones
 //                 [--parts]                 write <prefix>_{fluid,cut,geom,xmin..zmax}.vtu
 //                 [--no-full]               skip <prefix>.vtu (whole mesh)
@@ -105,8 +110,8 @@ Options parse(int argc, char** argv) {
         auto number = [&]() { return std::stod(argv[++i]); };
         auto levelArg = [&]() {
             const int level = std::stoi(argv[++i]);
-            if (level < 0 || level > 255) {
-                throw std::invalid_argument("region level must be in [0, 255]");
+            if (level < octree::kBaseLevel || level > 255) {
+                throw std::invalid_argument("region level must be in [1, 255] (1 = base grid)");
             }
             return static_cast<octree::Level>(level);
         };
@@ -186,11 +191,11 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option " + key);
         }
     }
-    if (o.stl.empty() || o.out.empty() || o.level < 0 || !hasDomain || !hasRoot) {
+    if (o.stl.empty() || o.out.empty() || !hasDomain || !hasRoot) {
         usage(argv[0]);
     }
-    if (o.level > 255) {
-        throw std::invalid_argument("level must be in [0, 255]");
+    if (o.level < octree::kBaseLevel || o.level > 255) {
+        throw std::invalid_argument("level must be in [1, 255] (1 = base grid, Foundation numbering)");
     }
     if ((o.parts || o.wallDistance || o.dat) && !o.seed) {
         throw std::invalid_argument("--parts, --wall-distance and --dat need --seed");
@@ -303,11 +308,13 @@ int main(int argc, char** argv) {
         std::printf("        %zu triangles, bounds [%g, %g, %g] - [%g, %g, %g]\n",
                     surfaceData.triangleCount(), b.lo[0], b.lo[1], b.lo[2],
                     b.hi[0], b.hi[1], b.hi[2]);
-        std::printf("domain: [%g, %g, %g] - [%g, %g, %g], root size %g x %g x %g, "
-                    "target level %d\n",
+        const octree::GridGeometry& g = tree.grid();
+        std::printf("domain: [%g, %g, %g] - [%g, %g, %g], target level %d (base grid = level 1)\n",
                     domain.min.x, domain.min.y, domain.min.z,
-                    domain.max.x, domain.max.y, domain.max.z,
-                    rootSize.x, rootSize.y, rootSize.z, o.level);
+                    domain.max.x, domain.max.y, domain.max.z, o.level);
+        std::printf("base:   requested %g x %g x %g -> %u x %u x %u cells of %.9g x %.9g x %.9g\n",
+                    rootSize.x, rootSize.y, rootSize.z, g.rootCount[0], g.rootCount[1], g.rootCount[2],
+                    g.rootSize[0], g.rootSize[1], g.rootSize[2]);
         if (o.seed) {
             std::printf("seed:   (%g, %g, %g)\n", o.seed->x, o.seed->y, o.seed->z);
         }

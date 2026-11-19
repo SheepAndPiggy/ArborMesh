@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -110,11 +111,8 @@ __global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCod
     const std::uint32_t rx = i % nx;
     const std::uint32_t ry = (i / nx) % ny;
     const std::uint32_t rz = i / (nx * ny);
-    codes[i] = morton::encode(
-        rx << grid.unitLevel,
-        ry << grid.unitLevel,
-        rz << grid.unitLevel
-    );
+    const std::uint32_t units = unitsPerRoot(grid);
+    codes[i] = morton::encode(rx * units, ry * units, rz * units);
 }
 
 // Tests the front leaves against the surface; marks surface leaves and
@@ -144,8 +142,8 @@ __global__ void classifySurfaceFront(
     }
 }
 
-// Seeds the balance front. Only a leaf of level >= 2 can have a face
-// neighbor two levels coarser than itself. flagMask == 0 selects every
+// Seeds the balance front. Only a leaf at least two levels below the base
+// grid can have a face neighbor two levels coarser than itself. flagMask == 0 selects every
 // leaf; otherwise only leaves carrying one of its bits.
 __global__ void initBalanceFront(
     const Level* levels,
@@ -157,7 +155,7 @@ __global__ void initBalanceFront(
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         const bool selected = flagMask == 0 || (flags[i] & flagMask) != 0;
-        state[i] = selected && levels[i] >= 2 ? 1 : 0;
+        state[i] = selected && levels[i] >= kBaseLevel + 2 ? 1 : 0;
     }
 }
 
@@ -430,14 +428,14 @@ std::uint32_t ceilLog2(std::uint32_t value) {
 
 }  // namespace
 
-OcTreeData::OcTreeData(const Domain& domain, const mesh::Vec3d& rootSize) {
-    buildBaseGrid(domain, rootSize);
+OcTreeData::OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize) {
+    buildBaseGrid(domain, baseSize);
 }
 
-void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& rootSize) {
+void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize) {
     const double lo[3] = {domain.min.x, domain.min.y, domain.min.z};
     const double hi[3] = {domain.max.x, domain.max.y, domain.max.z};
-    const double size[3] = {rootSize.x, rootSize.y, rootSize.z};
+    const double size[3] = {baseSize.x, baseSize.y, baseSize.z};
     const char* axisName = "xyz";
 
     GridGeometry grid;
@@ -448,33 +446,29 @@ void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& rootSize
         if (!(extent > 0.0) || !(size[a] > 0.0) || !std::isfinite(extent) ||
             !std::isfinite(size[a])) {
             throw std::invalid_argument(
-                std::string("OcTreeData: invalid domain or root size along ") + axisName[a]
+                std::string("OcTreeData: invalid domain or base size along ") + axisName[a]
             );
         }
-        const double ratio = extent / size[a];
-        const double count = std::round(ratio);
-        if (count < 1.0 || std::abs(ratio - count) > 1.0e-9 * count) {
-            throw std::invalid_argument(
-                std::string("OcTreeData: domain extent along ") + axisName[a] +
-                " is not an integer multiple of the root size"
-            );
-        }
-        if (count > static_cast<double>(1u << morton::kBitsPerAxis)) {
-            throw std::invalid_argument("OcTreeData: too many root cells along one axis");
+        // Foundation FinalMeshGenerater::convertDx: nx = floor(L / dx) >= 1,
+        // split evenly.
+        const double count = std::max(1.0, std::floor(extent / size[a]));
+        if (count > static_cast<double>(1u << (morton::kBitsPerAxis - 1))) {
+            throw std::invalid_argument("OcTreeData: too many base cells along one axis");
         }
         grid.origin[a] = lo[a];
         grid.rootCount[a] = static_cast<std::uint32_t>(count);
-        // Use the exact tiling size so the forest ends on domain.max.
         grid.rootSize[a] = extent / count;
         maxCount = grid.rootCount[a] > maxCount ? grid.rootCount[a] : maxCount;
         rootTotal *= grid.rootCount[a];
     }
     if (rootTotal > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::invalid_argument("OcTreeData: too many root cells");
+        throw std::invalid_argument("OcTreeData: too many base cells");
     }
-    grid.unitLevel = morton::kBitsPerAxis - ceilLog2(maxCount);
+    // Base cells are level kBaseLevel; the integer lattice leaves room for
+    // kBitsPerAxis - ceilLog2(maxCount) further splits.
+    grid.unitLevel = kBaseLevel + morton::kBitsPerAxis - ceilLog2(maxCount);
     for (int a = 0; a < 3; ++a) {
-        grid.unitCount[a] = grid.rootCount[a] << grid.unitLevel;
+        grid.unitCount[a] = grid.rootCount[a] * unitsPerRoot(grid);
     }
     grid_ = grid;
 
@@ -487,7 +481,7 @@ void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& rootSize
     buildRootCells<<<blocksFor(n), kBlockSize>>>(grid_, n, codes_.data());
     checkLaunch("buildRootCells");
     thrust::sort(thrust::device, codes_.data(), codes_.data() + n);
-    levels_.fillBytes(0);
+    levels_.fillBytes(kBaseLevel);
     flags_.fillBytes(0);
     state_.fillBytes(0);
     gpu::check(cudaDeviceSynchronize(), "OcTreeData::buildBaseGrid");
@@ -574,6 +568,12 @@ RefineStats OcTreeData::refineToSurface(
     const surface::SurfaceData& surface,
     Level targetLevel
 ) {
+    if (targetLevel < kBaseLevel) {
+        throw std::invalid_argument(
+            "OcTreeData: target level must be >= " + std::to_string(kBaseLevel) +
+            " (level 1 is the base grid)"
+        );
+    }
     if (targetLevel > grid_.unitLevel) {
         throw std::invalid_argument(
             "OcTreeData: target level " + std::to_string(targetLevel) +
@@ -725,7 +725,7 @@ ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
 
     // Leaf holding the seed point.
     const double point[3] = {seed.x, seed.y, seed.z};
-    const double units = static_cast<double>(1u << grid_.unitLevel);
+    const double units = static_cast<double>(unitsPerRoot(grid_));
     std::uint32_t u[3];
     for (int a = 0; a < 3; ++a) {
         const double t = (point[a] - grid_.origin[a]) / (grid_.rootSize[a] / units);

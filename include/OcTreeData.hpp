@@ -40,21 +40,33 @@ struct Domain {
     mesh::Vec3d max;
 };
 
+// Level numbering follows Foundation: the whole computational domain is
+// level 0 and the cells of the base grid are level kBaseLevel = 1; every
+// split adds one level.
+inline constexpr Level kBaseLevel = 1;
+
 // Integer layout of the anisotropic octree forest.
 //
-// The domain is tiled by rootCount[0] x rootCount[1] x rootCount[2] root
-// cells of world size rootSize = (dx, dy, dz); the three sizes may differ.
+// The domain is tiled by rootCount[0] x rootCount[1] x rootCount[2] base
+// (level-1) cells; along axis a the count is floor(extent / d) for the
+// requested base size d (at least 1), so the actual base cell size
+// rootSize[a] = extent / rootCount[a] is >= d (Foundation's convertDx).
 // A level-L cell spans 2^(unitLevel - L) integer units on every axis, so its
-// world size along axis a is rootSize[a] / 2^L. All roots share one 63-bit
-// Morton space over the integer unit coordinates; every root and every
-// subtree therefore occupies one contiguous Morton range.
+// world size along axis a is rootSize[a] / 2^(L - 1). All base cells share
+// one 63-bit Morton space over the integer unit coordinates; every base cell
+// and every subtree therefore occupies one contiguous Morton range.
 struct GridGeometry {
     double origin[3] = {0.0, 0.0, 0.0};
-    double rootSize[3] = {1.0, 1.0, 1.0};
+    double rootSize[3] = {1.0, 1.0, 1.0};    // actual base (level-1) cell size
     std::uint32_t rootCount[3] = {1, 1, 1};
-    std::uint32_t unitCount[3] = {1, 1, 1};  // rootCount << unitLevel
-    std::uint32_t unitLevel = 0;              // deepest representable level
+    std::uint32_t unitCount[3] = {1, 1, 1};  // rootCount * unitsPerRoot
+    std::uint32_t unitLevel = 1;              // deepest representable level
 };
+
+// Integer units spanned by a base (level-1) cell along each axis.
+OCTREE_HD std::uint32_t unitsPerRoot(const GridGeometry& grid) {
+    return 1u << (grid.unitLevel - kBaseLevel);
+}
 
 OCTREE_HD std::uint32_t cellUnits(const GridGeometry& grid, Level level) {
     return 1u << (grid.unitLevel - level);
@@ -90,7 +102,7 @@ OCTREE_HD surface::BoxD cellBox(
     std::uint32_t u[3];
     morton::decode(code, u[0], u[1], u[2]);
     const std::uint32_t size = cellUnits(grid, level);
-    const double units = static_cast<double>(1u << grid.unitLevel);
+    const double units = static_cast<double>(unitsPerRoot(grid));
     surface::BoxD box;
     for (int a = 0; a < 3; ++a) {
         const double scale = grid.rootSize[a] / units;
@@ -146,19 +158,22 @@ struct ZoneStats {
 class OcTreeData {
 public:
     OcTreeData() = default;
-    OcTreeData(const Domain& domain, const mesh::Vec3d& rootSize);
+    OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize);
 
     OcTreeData(const OcTreeData&) = delete;
     OcTreeData& operator=(const OcTreeData&) = delete;
     OcTreeData(OcTreeData&&) noexcept = default;
     OcTreeData& operator=(OcTreeData&&) noexcept = default;
 
-    // Tiles the domain with level-0 root cells of size rootSize. Each domain
-    // extent must be an integer multiple of the matching root size.
-    void buildBaseGrid(const Domain& domain, const mesh::Vec3d& rootSize);
+    // Tiles the domain with base (level-1) cells. Along each axis the count
+    // is floor(extent / baseSize), at least 1, and the cells split the
+    // extent evenly (Foundation convertDx), so they may be slightly larger
+    // than the requested size.
+    void buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize);
 
     // Repeatedly finds leaves that intersect the surface and splits those
-    // below targetLevel, until every intersecting leaf has targetLevel.
+    // below targetLevel (>= kBaseLevel), until every intersecting leaf has
+    // targetLevel.
     RefineStats refineToSurface(
         const surface::SurfaceData& surface,
         Level targetLevel

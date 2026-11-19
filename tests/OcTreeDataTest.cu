@@ -128,28 +128,49 @@ void testBaseGrid() {
     const GridGeometry& grid = tree.grid();
     check(grid.rootCount[0] == 3 && grid.rootCount[1] == 4 && grid.rootCount[2] == 4,
           "root counts are wrong");
-    check(grid.unitLevel == morton::kBitsPerAxis - 2, "unit level is wrong");
+    check(grid.unitLevel == octree::kBaseLevel + morton::kBitsPerAxis - 2, "unit level is wrong");
     check(tree.leafCount() == 48, "base grid leaf count is wrong");
     const octree::OcTreeHostData h = tree.download();
     checkPartition(grid, h);
 
-    const surface::BoxD last = octree::cellBox(grid, h.codes.back(), 0);
+    for (const octree::Level level : h.levels) {
+        check(level == octree::kBaseLevel, "base grid cells must be level 1");
+    }
+    const surface::BoxD last = octree::cellBox(grid, h.codes.back(), octree::kBaseLevel);
     check(std::abs(last.hi[0] - 2.0) < 1e-12 && std::abs(last.hi[1] - 2.0) < 1e-12 &&
               std::abs(last.hi[2] - 3.0) < 1e-12,
           "base grid does not end on the domain max corner");
-    const surface::BoxD first = octree::cellBox(grid, h.codes.front(), 0);
+    const surface::BoxD first = octree::cellBox(grid, h.codes.front(), octree::kBaseLevel);
     check(std::abs((first.hi[0] - first.lo[0]) - 1.0) < 1e-12 &&
               std::abs((first.hi[1] - first.lo[1]) - 0.5) < 1e-12 &&
               std::abs((first.hi[2] - first.lo[2]) - 0.25) < 1e-12,
           "root cell size is wrong");
 
+    // Foundation convertDx: count = floor(extent / d) >= 1, split evenly.
+    // x: 3 / 0.7 -> 4 cells of 0.75; y: 2 / 0.6 -> 3 cells of 2/3;
+    // z: 1 / 5 -> 1 cell of 1 (larger than the domain falls back to one cell).
+    octree::OcTreeData uneven(domain, {0.7, 0.6, 5.0});
+    const GridGeometry& g2 = uneven.grid();
+    check(g2.rootCount[0] == 4 && g2.rootCount[1] == 3 && g2.rootCount[2] == 1,
+          "floor-based base cell counts are wrong");
+    check(std::abs(g2.rootSize[0] - 0.75) < 1e-15 && std::abs(g2.rootSize[1] - 2.0 / 3.0) < 1e-15 &&
+              std::abs(g2.rootSize[2] - 1.0) < 1e-15,
+          "even split of the extent is wrong");
+    check(uneven.leafCount() == 12, "uneven base grid leaf count is wrong");
+    const octree::OcTreeHostData h2 = uneven.download();
+    checkPartition(g2, h2);
+    const surface::BoxD end2 = octree::cellBox(g2, h2.codes.back(), octree::kBaseLevel);
+    check(std::abs(end2.hi[0] - 2.0) < 1e-12 && std::abs(end2.hi[1] - 2.0) < 1e-12 &&
+              std::abs(end2.hi[2] - 3.0) < 1e-12,
+          "uneven base grid does not end on the domain max corner");
+
     bool threw = false;
     try {
-        octree::OcTreeData bad(domain, {0.7, 0.5, 0.25});
+        octree::OcTreeData bad(domain, {-1.0, 0.5, 0.25});
     } catch (const std::invalid_argument&) {
         threw = true;
     }
-    check(threw, "non-integer root tiling must be rejected");
+    check(threw, "a non-positive base size must be rejected");
 }
 
 void testRefineAndBalance(Level target) {
@@ -218,7 +239,7 @@ void testRefineAndBalance(Level target) {
 int main() {
     try {
         testBaseGrid();
-        for (const Level target : {Level{0}, Level{1}, Level{3}, Level{6}}) {
+        for (const Level target : {Level{1}, Level{2}, Level{4}, Level{7}}) {
             testRefineAndBalance(target);
         }
     } catch (const std::exception& error) {

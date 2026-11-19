@@ -414,6 +414,11 @@ RegionRefineStats applyRefineRegions(
     std::vector<RegionGpu> host(regions.size());
     for (std::size_t k = 0; k < regions.size(); ++k) {
         const RefineRegion& r = regions[k];
+        if (r.level() < octree::kBaseLevel) {
+            throw std::invalid_argument(
+                "applyRefineRegions: region '" + r.name() + "' level must be >= 1 (base grid)"
+            );
+        }
         if (r.level() > tree.grid().unitLevel) {
             throw std::invalid_argument(
                 "applyRefineRegions: region '" + r.name() + "' level " +
