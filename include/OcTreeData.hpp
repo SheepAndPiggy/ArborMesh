@@ -16,6 +16,11 @@
 #define OCTREE_HD inline
 #endif
 
+namespace feature {
+class SizeField;
+struct SizeFieldView;
+}
+
 namespace octree {
 
 using MortonCode = std::uint64_t;
@@ -179,6 +184,13 @@ public:
         Level targetLevel
     );
 
+    // Refines and balances in one pass. CUT leaves use the clipped surface
+    // minimum and all eight corners; other leaves use the center. The field
+    // must belong to surface and span the longest edges at maxLevel and at
+    // the base level. Existing leaves must be at or below the depth cap.
+    RefineStats refineToSizeField(const surface::SurfaceData& surface,
+                                  const feature::SizeField& field, Level maxLevel);
+
     // Wavefront face 2:1 and CUT face/edge balance after fixed-level surface
     // refinement. Non-CUT neighbors must be at least as fine as the CUT leaf.
     BalanceStats balance();
@@ -234,7 +246,7 @@ public:
 private:
     // Splits every leaf with split[i] != 0 into its eight children, keeping
     // Morton order. In local balance, bvh re-tests children of CUT leaves
-    // and existing CUT leaves are revisited in the next round.
+    // before the next balance round.
     std::size_t splitMarked(const std::uint8_t* split, const std::uint8_t* keep,
                             surface::LbvhView bvh = {});
 
@@ -242,7 +254,9 @@ private:
     std::size_t collectFront();
 
     // Runs balance rounds from the leaves whose state is non-zero.
-    BalanceStats propagateBalance(surface::LbvhView bvh = {});
+    BalanceStats propagateBalance(surface::LbvhView bvh = {},
+                                  const feature::SizeFieldView* field = nullptr,
+                                  Level maxLevel = kBaseLevel);
 
     GridGeometry grid_;
 

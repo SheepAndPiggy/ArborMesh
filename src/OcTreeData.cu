@@ -1,4 +1,5 @@
 #include "OcTreeData.hpp"
+#include "SizeField.hpp"
 
 #include <thrust/binary_search.h>
 #include <thrust/copy.h>
@@ -41,6 +42,13 @@ struct HasFlag {
     std::uint8_t flag;
     __host__ __device__ bool operator()(std::uint8_t value) const {
         return (value & flag) != 0;
+    }
+};
+
+struct AboveLevel {
+    Level limit;
+    __host__ __device__ bool operator()(Level level) const {
+        return level > limit;
     }
 };
 
@@ -142,6 +150,50 @@ __global__ void classifySurfaceFront(
     }
 }
 
+// Classify every input leaf once. After a split, only pending children
+// need field queries, and only children of CUT parents can intersect.
+__global__ void applySizeFieldFront(
+    feature::SizeFieldView field, OcTreeDeviceView tree,
+    const std::uint32_t* front, std::uint32_t frontCount, Level maxLevel,
+    bool firstRound, std::uint8_t* flags, std::uint8_t* split
+) {
+    const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= frontCount) return;
+    const auto i = front[t];
+    if (!firstRound && !(flags[i] & LeafPending)) return;
+
+    const Level level = tree.levels[i];
+    const auto box = cellBox(tree.grid, tree.codes[i], level);
+    bool cut = false;
+    double target = field.hMax;
+    if (firstRound || (flags[i] & LeafSurface)) {
+        if (level == maxLevel) {
+            cut = surface::boxIntersectsSurface(field.bvh, box);
+        } else {
+            target = field.onSurfaceInBox(box, cut);
+        }
+    }
+    flags[i] &= static_cast<std::uint8_t>(~(LeafSurface | LeafPending));
+    if (cut) flags[i] |= LeafSurface;
+    if (level == maxLevel) return;
+
+    const double edge = ldexp(field.hMax, kBaseLevel - level);
+    if (cut) {
+        for (unsigned c = 0; c < 8 && edge <= target; ++c) {
+            const double p[3] = {c & 1 ? box.hi[0] : box.lo[0],
+                                 c & 2 ? box.hi[1] : box.lo[1],
+                                 c & 4 ? box.hi[2] : box.lo[2]};
+            if (field.requiresSplit(p, edge)) { split[i] = 1; return; }
+        }
+    } else {
+        double center[3];
+        for (int a = 0; a < 3; ++a) center[a] = 0.5 * box.lo[a] + 0.5 * box.hi[a];
+        if (field.requiresSplit(center, edge)) split[i] = 1;
+        return;
+    }
+    if (edge > target) split[i] = 1;
+}
+
 // Ordinary 2:1 violations start at level 3; CUT violations can start at 2.
 // For a local repair, also seed existing CUT leaves: subdividing their CUT
 // neighbors may have exposed new, coarser non-CUT leaves.
@@ -221,7 +273,9 @@ __global__ void balanceFront(
     const std::uint32_t size = cellUnits(grid, level);
     const bool cut = (flags[i] & LeafSurface) != 0;
 
-    bool violated = false;
+    // Revisit a fine CUT beside a coarser CUT even if it is balanced now:
+    // a later split of that neighbor can expose a coarser non-CUT child.
+    bool revisit = false;
     for (int axis = 0; axis < 3; ++axis) {
         for (int side = 0; side < 2; ++side) {
             std::uint32_t j = 0;
@@ -231,8 +285,9 @@ __global__ void balanceFront(
             if (levels[j] + 1 < level ||
                 (cut && levels[j] < level && (flags[j] & LeafSurface) == 0)) {
                 split[j] = 1;  // idempotent concurrent store
-                violated = true;
+                revisit = true;
             }
+            if (cut && levels[j] < level) revisit = true;
         }
     }
     if (cut) {
@@ -250,15 +305,15 @@ __global__ void balanceFront(
                     p[a] = sa == 0 ? u[a] - 1 : u[a] + size;
                     p[b] = sb == 0 ? u[b] - 1 : u[b] + size;
                     const auto j = findLeaf(codes, count, morton::encode(p[0], p[1], p[2]));
-                    if (levels[j] < level && (flags[j] & LeafSurface) == 0) {
-                        split[j] = 1;
-                        violated = true;
+                    if (levels[j] < level) {
+                        if ((flags[j] & LeafSurface) == 0) split[j] = 1;
+                        revisit = true;
                     }
                 }
             }
         }
     }
-    keep[i] = violated ? 1 : 0;
+    keep[i] = revisit ? 1 : 0;
 }
 
 __global__ void scatterSplit(
@@ -300,8 +355,7 @@ __global__ void scatterSplit(
         outCodes[o] = codes[i];
         outLevels[o] = level;
         outFlags[o] = flags[i];
-        outState[o] = keep != nullptr && (keep[i] != 0 ||
-            (bvh.triangleCount != 0 && (flags[i] & LeafSurface) != 0 && level > kBaseLevel));
+        outState[o] = keep != nullptr && keep[i] != 0;
     }
 }
 
@@ -655,6 +709,35 @@ RefineStats OcTreeData::refineToSurface(
     return stats;
 }
 
+RefineStats OcTreeData::refineToSizeField(const surface::SurfaceData& surface,
+                                          const feature::SizeField& field, Level maxLevel) {
+    if (maxLevel < kBaseLevel || maxLevel > grid_.unitLevel) {
+        throw std::invalid_argument("OcTreeData: maxLevel outside representable levels");
+    }
+    const auto view = field.view();
+    const auto bvh = surface.view();
+    if (view.bvh.triangles != bvh.triangles || view.bvh.triangleCount != bvh.triangleCount) {
+        throw std::invalid_argument("OcTreeData: size field belongs to a different surface");
+    }
+    const double longest = std::max({grid_.rootSize[0], grid_.rootSize[1], grid_.rootSize[2]});
+    if (view.hMax != longest || view.hMin != std::ldexp(longest, kBaseLevel - maxLevel)) {
+        throw std::invalid_argument("OcTreeData: size field bounds disagree with grid and maxLevel");
+    }
+    if (leafCount() == 0) return {};
+    if (thrust::count_if(thrust::device, levels_.data(), levels_.data() + leafCount(),
+                         AboveLevel{maxLevel}) != 0) {
+        throw std::invalid_argument("OcTreeData: existing leaf exceeds maxLevel");
+    }
+
+    zonesValid_ = false;  // Reclassification may change CUT even without splitting.
+    state_.fillBytes(1);
+    const auto balance = propagateBalance(bvh, &view, maxLevel);
+    clearFlags(LeafFresh | LeafPending);
+    const auto cutCount = thrust::count_if(thrust::device, flags_.data(),
+                                           flags_.data() + leafCount(), HasFlag{LeafSurface});
+    return {balance.rounds, leafCount(), static_cast<std::size_t>(cutCount)};
+}
+
 BalanceStats OcTreeData::balance() {
     const std::size_t n = leafCount();
     if (n == 0) {
@@ -681,7 +764,8 @@ BalanceStats OcTreeData::balanceFrom(std::uint8_t flagMask, const surface::Surfa
     return propagateBalance(surface.view());
 }
 
-BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh) {
+BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh,
+                                          const feature::SizeFieldView* field, Level maxLevel) {
     BalanceStats stats;
     while (true) {
         const std::size_t frontCount = collectFront();
@@ -691,6 +775,13 @@ BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh) {
         const std::size_t count = leafCount();
         split_.resizeDiscard(count);
         split_.fillBytes(0);
+        if (field != nullptr) {
+            // Finish classification before balance reads neighboring flags.
+            applySizeFieldFront<<<blocksFor(frontCount), kBlockSize>>>(
+                *field, deviceView(), front_.data(), static_cast<std::uint32_t>(frontCount),
+                maxLevel, stats.rounds == 0, flags_.data(), split_.data());
+            checkLaunch("applySizeFieldFront");
+        }
         keep_.resizeDiscard(count);
         keep_.fillBytes(0);
         balanceFront<<<blocksFor(frontCount), kBlockSize>>>(
@@ -706,7 +797,10 @@ BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh) {
         );
         checkLaunch("balanceFront");
         ++stats.rounds;
-        const std::size_t splits = splitMarked(split_.data(), keep_.data(), bvh);
+        // The field kernel classifies children before the next balance round.
+        // Region repair has no field kernel, so scatter must classify them.
+        const std::size_t splits = splitMarked(split_.data(), keep_.data(),
+                                               field ? surface::LbvhView{} : bvh);
         if (splits == 0) {
             break;
         }

@@ -96,6 +96,10 @@ if(BUILD_TESTING)
         vtu_writer_test:tests/VtuWriterTest.cpp
         stl_writer_test:tests/StlWriterTest.cpp
         surface_data_test:tests/SurfaceDataTest.cu
+        medial_axis_test:tests/MedialAxisTest.cu
+        surface_curvature_test:tests/SurfaceCurvatureTest.cu
+        size_field_test:tests/SizeFieldTest.cu
+        feature_tree_test:tests/FeatureTreeTest.cu
         octree_data_test:tests/OcTreeDataTest.cu
         zone_classification_test:tests/ZoneClassificationTest.cu
         refine_region_test:tests/RefineRegionTest.cu

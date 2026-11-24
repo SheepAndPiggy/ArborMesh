@@ -35,6 +35,7 @@
 #include "StlReader.hpp"
 #include "VtuReader.hpp"
 #include "SurfaceData.hpp"
+#include "SizeField.hpp"
 #include "VolumeMesh.hpp"
 #include "IsoSurface.hpp"
 #include "StlWriter.hpp"
@@ -43,6 +44,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -76,6 +78,8 @@ struct Options {
     bool surfaceVtu = false;
     bool foundationVtu = false;
     int level = -1;
+    bool featureSizing = false;
+    feature::SizeFieldOptions sizing;
     double domain[6] = {};
     double root[3] = {};
     std::string out;
@@ -104,6 +108,7 @@ struct Options {
         "          [--box x0 y0 z0 x1 y1 z1 L surface|volume] [--sphere cx cy cz r L surface|volume]\n"
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
         "          [--region-mesh <file> L surface|volume]\n"
+        "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
         "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n",
         program
@@ -113,6 +118,7 @@ struct Options {
 
 Options parse(int argc, char** argv) {
     Options o;
+    bool hasSizingParameter = false;
     bool hasDomain = false;
     bool hasRoot = false;
     for (int i = 1; i < argc; ++i) {
@@ -158,6 +164,17 @@ Options parse(int argc, char** argv) {
             if (!o.surfacePath.empty()) throw std::invalid_argument("specify only one surface input");
             o.surfacePath = argv[++i];
             o.surfaceVtu = key == "--surface";
+        } else if (key == "--feature-size") {
+            o.featureSizing = true;
+        } else if (key == "--sharp-angle" || key == "--circle-points" ||
+                   key == "--gap-layers" || key == "--gradation") {
+            need(1);
+            hasSizingParameter = true;
+            const double value = number();
+            if (key == "--sharp-angle") o.sizing.sharpAngleDegrees = value;
+            if (key == "--circle-points") o.sizing.pointsPerCircle = value;
+            if (key == "--gap-layers") o.sizing.layersPerGap = value;
+            if (key == "--gradation") o.sizing.gradation = value;
         } else if (key == "--level") {
             need(1);
             o.level = integer();
@@ -235,6 +252,12 @@ Options parse(int argc, char** argv) {
     if (o.level < octree::kBaseLevel || o.level > 255) {
         throw std::invalid_argument("level must be in [1, 255] (1 = base grid, Foundation numbering)");
     }
+    if (hasSizingParameter && !o.featureSizing) throw std::invalid_argument("size parameters require --feature-size");
+    if (o.featureSizing) {
+        for (const auto& region : o.regions) {
+            if (region.level() > o.level) throw std::invalid_argument("region exceeds feature-size max level");
+        }
+    }
     if (o.dmh && o.foundationVtu) throw std::invalid_argument("select --dmh or --foundation-vtu");
     if (o.dmh || o.foundationVtu) {
 #if !defined(MESHREFINE_FOUNDATION_EXPORT)
@@ -293,19 +316,38 @@ int main(int argc, char** argv) {
         const double tBase = lap(mark);
         const std::size_t roots = tree.leafCount();
 
-        const octree::RefineStats refine =
-            tree.refineToSurface(surfaceData, static_cast<octree::Level>(o.level));
-        const double tRefine = lap(mark);
-
-        const octree::BalanceStats balance = tree.balance();
-        const double tBalance = lap(mark);
+        const auto level = static_cast<octree::Level>(o.level);
+        octree::RefineStats refine;
+        octree::BalanceStats balance;
+        std::optional<feature::SizeField> field;
+        double tField = 0.0, tRefine = 0.0, tBalance = 0.0;
+        if (o.featureSizing) {
+            const auto& grid = tree.grid();
+            if (level > grid.unitLevel) throw std::invalid_argument("max level exceeds Morton lattice depth");
+            const double bulk = std::max({grid.rootSize[0], grid.rootSize[1], grid.rootSize[2]});
+            field.emplace(surfaceData, std::ldexp(bulk, octree::kBaseLevel - o.level), bulk, o.sizing);
+            tField = lap(mark);
+            refine = tree.refineToSizeField(surfaceData, *field, level);
+            tRefine = lap(mark);
+        } else {
+            refine = tree.refineToSurface(surfaceData, level);
+            tRefine = lap(mark);
+            balance = tree.balance();
+            tBalance = lap(mark);
+        }
 
         refine::RegionRefineStats regionStats;
         double tRegions = 0.0;
         if (!o.regions.empty()) {
             regionStats = refine::applyRefineRegions(tree, surfaceData, o.regions);
+            // New region/balance children have new centers and corners.
+            if (field && regionStats.regionSplits != 0) {
+                tree.refineToSizeField(surfaceData, *field, level);
+                regionStats.leafCount = tree.leafCount();
+            }
             tRegions = lap(mark);
         }
+        field.reset();
 
         octree::ZoneStats zones;
         double tZones = 0.0;
@@ -391,11 +433,12 @@ int main(int argc, char** argv) {
         row(o.surfaceVtu ? "read surface VTU" : "read STL", tRead);
         row("build LBVH (GPU)", tLbvh, std::to_string(surfaceData.nodeCount()) + " nodes");
         row("base grid (GPU)", tBase, std::to_string(roots) + " roots");
-        row("surface refine (GPU)", tRefine,
+        if (o.featureSizing) row("feature size field (GPU)", tField);
+        row(o.featureSizing ? "field refine + balance (GPU)" : "surface refine (GPU)", tRefine,
             std::to_string(refine.iterations) + " iterations, " +
             std::to_string(refine.leafCount) + " leaves, " +
             std::to_string(refine.surfaceLeafCount) + " surface leaves");
-        row("2:1 balance (GPU)", tBalance,
+        if (!o.featureSizing) row("2:1 balance (GPU)", tBalance,
             std::to_string(balance.rounds) + " rounds, " +
             std::to_string(balance.splitCount) + " splits, " +
             std::to_string(balance.leafCount) + " leaves");
@@ -450,7 +493,7 @@ int main(int argc, char** argv) {
         if (o.dmh || o.foundationVtu) row(
             o.dmh ? "Foundation ASCII VTU + DMH" : "Foundation ASCII VTU", tDmh, o.out);
         row("TOTAL", tTotal);
-        row("  octree only (LBVH..zones)", tLbvh + tBase + tRefine + tBalance + tRegions + tZones);
+        row("  octree only (LBVH..zones)", tLbvh + tBase + tField + tRefine + tBalance + tRegions + tZones);
         std::printf("\nGPU memory in use after balance: %.0f MiB of %.0f MiB (whole device)\n",
                     (totalBytes - freeBytes) / 1048576.0, totalBytes / 1048576.0);
         for (const std::string& path : partFiles) {

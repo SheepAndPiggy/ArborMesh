@@ -1,0 +1,90 @@
+#include "SizeField.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+__global__ void queryAPlane(feature::SizeFieldView view, double* results) {
+    const double p[3] = {0.3, 0.3, 0.4};
+    results[0] = view.at(p);
+    bool cut = false;
+    results[1] = view.onSurfaceInBox({{0.2, 0.2, -0.1}, {0.4, 0.4, 0.1}}, cut);
+    results[2] = cut;
+    results[3] = view.onSurfaceInBox({{0.2, 0.2, 0.1}, {0.4, 0.4, 0.2}}, cut);
+    results[4] = cut;
+    const double q[3] = {0.31, 0.32, 0.42};
+    results[5] = view.at(q);
+    results[6] = view.requiresSplit(p, results[0] - 1e-8);
+    results[7] = view.requiresSplit(p, results[0] + 1e-8);
+}
+void near(double a, double b) {
+    if (std::abs(a - b) > 1e-10 || !std::isfinite(a)) {
+        throw std::runtime_error("size-field discrepancy: " + std::to_string(a) + " expected " +
+                                 std::to_string(b));
+    }
+}
+
+__global__ void queryThinFace(double* result) {
+    // Orthogonal projection lies in the face interior. Forming barycentric
+    // coordinates by subtracting squared edge dot products loses the width.
+    const surface::TriangleD tri = {{{-1e9, 0, 0}, {1e9, 0, 0}, {0, 1, 0}}};
+    const double h[3] = {1, 1, 1}, p[3] = {0, 0.4, 0.01};
+    *result = feature::detail::triangleEnvelope(tri, h, 0.1, p, 0.5);
+}
+
+// A tiny patch faces the interior of a much larger triangle. Its witness
+// is far from all three vertices and the large face's own centroid.
+void testMedialSizeAtBothContacts() {
+    mesh::Geometry geom;
+    geom.positions = {{0, 0, 0}, {0.5, 0, 0}, {0, 0.5, 0}, {-2, -2, 0.4}, {20, -2, 0.4}, {-2, 20, 0.4}};
+    geom.triangles = {{0, 1, 2}, {3, 4, 5}};
+    surface::SurfaceData surface(geom);
+    feature::SizeField field(surface, 0.01, 1.0);
+    double gaps[2];
+    gpu::check(cudaMemcpy(gaps, field.view().gapH, sizeof(gaps), cudaMemcpyDeviceToHost),
+               "read contact size constraints");
+    near(gaps[0], 0.1);
+    near(gaps[1], 0.1);
+}
+} // namespace
+int main() {
+    try {
+        testMedialSizeAtBothContacts();
+        mesh::Geometry geom;
+        geom.positions = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}};
+        geom.triangles = {{0, 1, 2}};
+        surface::SurfaceData surface(geom);
+        feature::SizeFieldOptions options;
+        options.gradation = 1.25;
+        feature::SizeField field(surface, 0.01, 2.0, options);
+        // A linear curvature-size patch h=0.1+0.1*x+0.1*y; isolate the
+        // continuous triangle query from the surface-size estimator.
+        gpu::DeviceArray<double> corners, gap, minima;
+        corners.upload(std::vector<double>{0.1, 0.3, 0.3});
+        gap.upload(std::vector<double>{2.0});
+        minima.upload(std::vector<double>{0.1});
+        auto view = field.view();
+        view.curvatureH = corners.data();
+        view.gapH = gap.data();
+        view.nodeMin = minima.data();
+        gpu::DeviceArray<double> out(8);
+        queryAPlane<<<1, 1>>>(view, out.data());
+        auto values = out.download();
+        near(values[0], 0.16 + 0.4 * std::sqrt(0.25 * 0.25 - 0.02));
+        near(values[1], 0.14);
+        near(values[2], 1);
+        near(values[3], 2);
+        near(values[4], 0);
+        if (std::abs(values[5] - values[0]) > field.view().gradient * 0.03 + 1e-12) {
+            throw std::runtime_error("size gradient exceeds gradation-1");
+        }
+        near(values[6], 0);
+        near(values[7], 1);
+        queryThinFace<<<1, 1>>>(out.data());
+        near(out.download()[0], 0.105);
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}
