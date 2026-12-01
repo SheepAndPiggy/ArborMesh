@@ -51,6 +51,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -80,6 +81,7 @@ struct Options {
     int level = -1;
     bool featureSizing = false;
     feature::SizeFieldOptions sizing;
+    unsigned cutLayers = 0;
     double domain[6] = {};
     double root[3] = {};
     std::string out;
@@ -109,6 +111,7 @@ struct Options {
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
         "          [--region-mesh <file> L surface|volume]\n"
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
+        "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
         "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n",
         program
@@ -175,6 +178,15 @@ Options parse(int argc, char** argv) {
             if (key == "--circle-points") o.sizing.pointsPerCircle = value;
             if (key == "--gap-layers") o.sizing.layersPerGap = value;
             if (key == "--gradation") o.sizing.gradation = value;
+        } else if (key == "--cut-layers") {
+            need(1);
+            const std::string token = argv[++i];
+            std::size_t used;
+            const long long value = std::stoll(token, &used);
+            if (used != token.size() || value < 0 || value > std::numeric_limits<unsigned>::max()) {
+                throw std::invalid_argument("cut-layers must be a nonnegative integer");
+            }
+            o.cutLayers = static_cast<unsigned>(value);
         } else if (key == "--level") {
             need(1);
             o.level = integer();
@@ -347,6 +359,22 @@ int main(int argc, char** argv) {
             }
             tRegions = lap(mark);
         }
+        octree::BalanceStats cutLayerStats;
+        double tCutLayers = 0.0;
+        if (o.cutLayers != 0) {
+            std::size_t previousCount;
+            do {
+                previousCount = tree.leafCount();
+                const auto pass = tree.refineCutLayers(surfaceData, o.cutLayers);
+                cutLayerStats.rounds += pass.rounds;
+                cutLayerStats.splitCount += pass.splitCount;
+                if (field && tree.leafCount() != previousCount) {
+                    tree.refineToSizeField(surfaceData, *field, level);
+                }
+            } while (tree.leafCount() != previousCount);
+            cutLayerStats.leafCount = tree.leafCount();
+            tCutLayers = lap(mark);
+        }
         field.reset();
 
         octree::ZoneStats zones;
@@ -451,6 +479,12 @@ int main(int argc, char** argv) {
                 std::to_string(regionStats.balanceSplits) + " splits; " +
                 std::to_string(regionStats.leafCount) + " leaves");
         }
+        if (o.cutLayers != 0) {
+            row("CUT level layers (GPU)", tCutLayers,
+                std::to_string(o.cutLayers) + " layers, " +
+                std::to_string(cutLayerStats.splitCount) + " layer/balance splits, " +
+                std::to_string(cutLayerStats.leafCount) + " leaves");
+        }
         if (o.seed) {
             row("zone classification (GPU)", tZones,
                 "fluid " + std::to_string(zones.fluidCount) + ", cut " +
@@ -493,7 +527,7 @@ int main(int argc, char** argv) {
         if (o.dmh || o.foundationVtu) row(
             o.dmh ? "Foundation ASCII VTU + DMH" : "Foundation ASCII VTU", tDmh, o.out);
         row("TOTAL", tTotal);
-        row("  octree only (LBVH..zones)", tLbvh + tBase + tField + tRefine + tBalance + tRegions + tZones);
+        row("  octree only (LBVH..zones)", tLbvh + tBase + tField + tRefine + tBalance + tRegions + tCutLayers + tZones);
         std::printf("\nGPU memory in use after balance: %.0f MiB of %.0f MiB (whole device)\n",
                     (totalBytes - freeBytes) / 1048576.0, totalBytes / 1048576.0);
         for (const std::string& path : partFiles) {

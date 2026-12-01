@@ -124,6 +124,40 @@ void extremeScaleDistances() {
     }
 }
 
+void cutLevelLayers() {
+    mesh2d::SurfaceData surface(square());
+    quadtree::QuadTreeData tree({{0, 0}, {1, 1}}, {0.5, 0.5});
+    tree.refineToSurface(surface, 5);
+    tree.refineRegions(surface, {quadtree::RefineRegion::box({{0.2, 0.25}, {0.4, 0.45}}, 6)});
+    tree.classifyZones({0.01, 0.01});
+    tree.refineCutLayers(surface, 2);
+    require(!tree.hasZones(), "CUT layer refinement retained stale zones");
+    audit(tree, surface);
+    const auto leaves = tree.download();
+    const auto count = leaves.codes.size();
+    std::vector<std::vector<std::size_t>> adjacency(count);
+    for (std::size_t i = 0; i < count; ++i) for (std::size_t j = 0; j < i; ++j) {
+        const auto a = quadtree::cellBox(tree.grid(), leaves.codes[i], leaves.levels[i]);
+        const auto b = quadtree::cellBox(tree.grid(), leaves.codes[j], leaves.levels[j]);
+        const bool face = ((a.hi.x == b.lo.x || b.hi.x == a.lo.x) && a.lo.y < b.hi.y && b.lo.y < a.hi.y) ||
+                          ((a.hi.y == b.lo.y || b.hi.y == a.lo.y) && a.lo.x < b.hi.x && b.lo.x < a.hi.x);
+        if (face) { adjacency[i].push_back(j); adjacency[j].push_back(i); }
+    }
+    for (std::size_t i = 0; i < count; ++i) {
+        if (!(leaves.flags[i] & quadtree::LeafSurface)) continue;
+        for (auto j : adjacency[i]) {
+            require(leaves.levels[j] >= leaves.levels[i], "CUT first layer too coarse");
+            for (auto k : adjacency[j]) {
+                require(leaves.levels[k] >= leaves.levels[i], "CUT second layer too coarse");
+            }
+        }
+    }
+    tree.classifyZones({0.01, 0.01});
+    require(mesh2d::makeMesh(tree).quads.size() == count, "CUT layer refinement removed cells");
+    tree.refineCutLayers(surface, 0);
+    require(tree.leafCount() == count, "zero CUT layers changed tree");
+}
+
 __global__ void queryField(mesh2d::SizeFieldView field, const mesh2d::Vec2* points, unsigned count, double* values) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) values[i] = mesh2d::fieldAt(field, points[i]);
@@ -237,6 +271,7 @@ int main() {
         holesAndValidation();
         parallelGap();
         extremeScaleDistances();
+        cutLevelLayers();
         fieldAndBvhOracle();
         for (std::uint32_t x : {0u, 1u, 1023u, 0x7fffffffu}) {
             const auto code = quadtree::encode(x, 0x12345678u);

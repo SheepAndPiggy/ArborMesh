@@ -123,6 +123,36 @@ __global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCod
     codes[i] = morton::encode(rx * units, ry * units, rz * units);
 }
 
+__global__ void initializeCutLevels(OcTreeDeviceView tree, surface::LbvhView bvh,
+                                     std::uint8_t* flags, unsigned* targets) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tree.count) return;
+    const bool cut = surface::boxIntersectsSurface(bvh, cellBox(tree.grid, tree.codes[i], tree.levels[i]));
+    flags[i] = static_cast<std::uint8_t>((flags[i] & ~LeafSurface) | (cut ? LeafSurface : 0));
+    targets[i] = cut ? tree.levels[i] : 0;
+}
+
+__global__ void propagateCutLevels(OcTreeDeviceView tree, const unsigned* targets, unsigned* next) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tree.count) return;
+    std::uint32_t u[3];
+    morton::decode(tree.codes[i], u[0], u[1], u[2]);
+    const auto size = cellUnits(tree.grid, tree.levels[i]);
+    for (int axis = 0; axis < 3; ++axis) for (int side = 0; side < 2; ++side) {
+        unsigned j;
+        if (!faceNeighbor(tree.grid, tree.codes, tree.count, u, size, axis, side, j)) continue;
+        // Fine leaves visit each portion of a coarse face. Both directions
+        // are needed to propagate from coarse cells to all fine neighbors.
+        atomicMax(next + i, targets[j]);
+        atomicMax(next + j, targets[i]);
+    }
+}
+
+__global__ void markCutLevels(OcTreeDeviceView tree, const unsigned* targets, std::uint8_t* split) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < tree.count) split[i] = tree.levels[i] < targets[i];
+}
+
 // Tests the front leaves against the surface; marks surface leaves and
 // requests a split for those still below the target level.
 __global__ void classifySurfaceFront(
@@ -749,6 +779,49 @@ BalanceStats OcTreeData::balance() {
     checkLaunch("initBalanceFront");
     BalanceStats stats = propagateBalance();
     clearFlags(LeafFresh | LeafPending);
+    return stats;
+}
+
+BalanceStats OcTreeData::refineCutLayers(const surface::SurfaceData& surface, unsigned layers) {
+    BalanceStats stats;
+    stats.leafCount = leafCount();
+    if (layers == 0 || leafCount() == 0) return stats;
+    zonesValid_ = false;
+    gpu::DeviceArray<unsigned> targets, next;
+    while (true) {
+        const auto n = leafCount();
+        targets.resizeDiscard(n);
+        next.resizeDiscard(n);
+        initializeCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), surface.view(), flags_.data(), targets.data());
+        checkLaunch("initializeCutLevels");
+        for (std::size_t layer = 0; layer < std::min<std::size_t>(layers, n); ++layer) {
+            gpu::check(cudaMemcpy(next.data(), targets.data(), n * sizeof(unsigned), cudaMemcpyDeviceToDevice),
+                       "copy CUT layer targets");
+            propagateCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), targets.data(), next.data());
+            checkLaunch("propagateCutLevels");
+            targets.swap(next);
+        }
+        split_.resizeDiscard(n);
+        markCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), targets.data(), split_.data());
+        checkLaunch("markCutLevels");
+        // Reuse the existing balance kernel with every leaf active, after
+        // exact CUT classification has completed on the default stream.
+        state_.fillBytes(1);
+        const auto frontCount = collectFront();
+        keep_.resizeDiscard(n);
+        keep_.fillBytes(0);
+        balanceFront<<<blocksFor(frontCount), kBlockSize>>>(grid_, front_.data(), frontCount,
+            codes_.data(), levels_.data(), flags_.data(), n, split_.data(), keep_.data());
+        checkLaunch("CUT layer balance");
+        ++stats.rounds;
+        const auto splits = splitMarked(split_.data(), nullptr, surface.view());
+        if (splits == 0) break;
+        stats.splitCount += splits;
+    }
+    state_.fillBytes(0);
+    clearFlags(LeafFresh | LeafPending);
+    stats.leafCount = leafCount();
+    gpu::check(cudaDeviceSynchronize(), "OcTreeData::refineCutLayers");
     return stats;
 }
 

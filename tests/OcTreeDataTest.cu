@@ -1,4 +1,5 @@
 #include "OcTreeData.hpp"
+#include "RefineRegion.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -196,6 +197,74 @@ void testCutNeighborBalance() {
     check(tree.balance().splitCount == 0, "CUT balance is not idempotent");
 }
 
+void testCutLayers(unsigned layers) {
+    const double lo[3] = {0.31, 0.32, 0.33};
+    const double hi[3] = {0.69, 0.68, 0.67};
+    const auto geometry = boxSurface(lo, hi);
+    const surface::SurfaceData surface(geometry);
+    octree::OcTreeData tree({{0, 0, 0}, {1, 1, 1}}, {0.5, 0.5, 0.5});
+    tree.refineToSurface(surface, 3);
+    tree.balance();
+    refine::applyRefineRegions(tree, surface, {refine::RefineRegion::box(
+        {{0.25, 0.25, 0.25}, {0.4, 0.45, 0.45}}, 4, refine::RefineMode::Volume)});
+    tree.classifyZones({0.01, 0.01, 0.01});
+    const auto before = tree.download();
+    const auto stats = tree.refineCutLayers(surface, layers);
+    const auto after = tree.download();
+    checkPartition(tree.grid(), after);
+    check(stats.leafCount == after.codes.size(), "CUT layer leaf count");
+    check(after.codes.size() == before.codes.size() + 7 * stats.splitCount, "CUT layer split count");
+    if (layers == 0) {
+        check(before.codes == after.codes && before.levels == after.levels, "zero CUT layers modified tree");
+        check(tree.hasZones(), "zero CUT layers invalidated zones");
+        return;
+    }
+    check(!tree.hasZones(), "CUT layers retained stale zones");
+    check(countBalanceViolations(tree.grid(), after) == 0, "CUT layers broke face balance");
+    const auto triangles = hostTriangles(geometry);
+    std::vector<surface::BoxD> boxes;
+    for (std::size_t i = 0; i < after.codes.size(); ++i) {
+        boxes.push_back(octree::cellBox(tree.grid(), after.codes[i], after.levels[i]));
+        bool hit = false;
+        for (const auto& tri : triangles) hit |= surface::triangleIntersectsBox(tri, boxes.back());
+        check(hit == bool(after.flags[i] & octree::LeafSurface), "CUT layer surface flags");
+    }
+    std::vector<std::vector<std::size_t>> neighbors(boxes.size());
+    for (std::size_t i = 0; i < boxes.size(); ++i) for (std::size_t j = 0; j < i; ++j) {
+        int touching = 0, overlapping = 0;
+        for (int a = 0; a < 3; ++a) {
+            touching += boxes[i].lo[a] == boxes[j].hi[a] || boxes[j].lo[a] == boxes[i].hi[a];
+            overlapping += boxes[i].lo[a] < boxes[j].hi[a] && boxes[j].lo[a] < boxes[i].hi[a];
+        }
+        if (touching == 1 && overlapping == 2) {
+            neighbors[i].push_back(j); neighbors[j].push_back(i);
+        }
+        if (touching >= 1 && touching <= 2 && touching + overlapping == 3) {
+            if (after.flags[i] & octree::LeafSurface) check(after.levels[j] >= after.levels[i], "CUT neighbor too coarse");
+            if (after.flags[j] & octree::LeafSurface) check(after.levels[i] >= after.levels[j], "CUT neighbor too coarse");
+        }
+    }
+    std::vector<unsigned> required(after.codes.size(), 0);
+    for (std::size_t i = 0; i < required.size(); ++i) {
+        if (after.flags[i] & octree::LeafSurface) required[i] = after.levels[i];
+    }
+    for (unsigned step = 0; step < layers; ++step) {
+        auto next = required;
+        for (std::size_t i = 0; i < required.size(); ++i) {
+            for (auto j : neighbors[i]) next[i] = std::max(next[i], required[j]);
+        }
+        required.swap(next);
+    }
+    for (std::size_t i = 0; i < required.size(); ++i) check(after.levels[i] >= required[i], "N-layer CUT constraint violated");
+    for (std::size_t i = 0; i < before.codes.size(); ++i) {
+        const auto j = findLeaf(after.codes, before.codes[i]);
+        check(after.levels[j] >= before.levels[i], "CUT layers coarsened existing cells");
+    }
+    check(tree.refineCutLayers(surface, layers).splitCount == 0, "CUT layers not idempotent");
+    const auto zones = tree.classifyZones({0.01, 0.01, 0.01});
+    check(zones.fluidCount && zones.cutCount && zones.geomCount, "CUT layers lost a zone");
+}
+
 void testRefineAndBalance(Level target) {
     const octree::Domain domain{{0.0, 0.0, 0.0}, {4.0, 3.0, 2.0}};
     const mesh::Vec3d rootSize{2.0, 1.0, 0.5};  // 2 x 3 x 4 anisotropic roots
@@ -263,6 +332,7 @@ int main() {
     try {
         testBaseGrid();
         testCutNeighborBalance();
+        for (unsigned layers : {0u, 1u, 2u, 3u}) testCutLayers(layers);
         for (const Level target : {Level{1}, Level{2}, Level{4}, Level{7}}) {
             testRefineAndBalance(target);
         }

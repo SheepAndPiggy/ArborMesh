@@ -142,6 +142,29 @@ __global__ void classify(DeviceView tree, unsigned* parent, unsigned seed, std::
     if (i < tree.count) zones[i] = tree.flags[i] & LeafSurface ? mesh::CUT_ZONE :
         (rootOf(parent, i) == rootOf(parent, seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
 }
+__global__ void initializeCutLevels(DeviceView tree, unsigned* targets) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < tree.count) targets[i] = tree.flags[i] & LeafSurface ? tree.levels[i] : 0;
+}
+__global__ void propagateCutLevels(DeviceView tree, const unsigned* targets, unsigned* next) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tree.count) return;
+    unsigned x, y;
+    decode(tree.codes[i], x, y);
+    const unsigned size = cellUnits(tree.grid, tree.levels[i]);
+    for (int axis = 0; axis < 2; ++axis) for (int side : {-1, 1}) {
+        unsigned j;
+        if (!neighbor(tree, x, y, size, axis == 0 ? side : 0, axis == 1 ? side : 0, j)) continue;
+        // Fine leaves visit every portion of a coarse face. Propagate both
+        // ways to cover coarse-to-fine adjacency without a neighbor list.
+        atomicMax(next + i, targets[j]);
+        atomicMax(next + j, targets[i]);
+    }
+}
+__global__ void markCutLevels(DeviceView tree, const unsigned* targets, std::uint32_t* split) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < tree.count) split[i] = tree.levels[i] < targets[i];
+}
 void validateLevel(GridGeometry grid, Level level) {
     if (level < kBaseLevel || level > grid.unitLevel) throw std::invalid_argument("2D level exceeds Morton lattice");
     const double stepX = ldexp(grid.rootSize.x, 1 - level), stepY = ldexp(grid.rootSize.y, 1 - level);
@@ -254,6 +277,30 @@ void QuadTreeData::balance(const mesh2d::SurfaceData& surface) {
 }
 void QuadTreeData::refineRegions(const mesh2d::SurfaceData& surface, const std::vector<RefineRegion>& regions) {
     refine(surface, 1, {}, regions);
+}
+void QuadTreeData::refineCutLayers(const mesh2d::SurfaceData& surface, unsigned layers) {
+    if (layers == 0) return;
+    zonesValid_ = false;
+    surfaceFlagsValid_ = false;
+    gpu::DeviceArray<unsigned> targets, next;
+    do {
+        const auto n = codes_.size();
+        surfaceFlags<<<blocks(n), block>>>(deviceView(), surface.view(), flags_.data());
+        targets.resizeDiscard(n);
+        next.resizeDiscard(n);
+        initializeCutLevels<<<blocks(n), block>>>(deviceView(), targets.data());
+        for (std::size_t layer = 0; layer < std::min<std::size_t>(layers, n); ++layer) {
+            gpu::check(cudaMemcpy(next.data(), targets.data(), n * sizeof(unsigned), cudaMemcpyDeviceToDevice),
+                       "copy CUT layer targets");
+            propagateCutLevels<<<blocks(n), block>>>(deviceView(), targets.data(), next.data());
+            targets.swap(next);
+        }
+        split_.resizeDiscard(n);
+        markCutLevels<<<blocks(n), block>>>(deviceView(), targets.data(), split_.data());
+        markBalance<<<blocks(n), block>>>(deviceView(), split_.data());
+        gpu::check(cudaGetLastError(), "CUT level layer refinement");
+    } while (splitMarked());
+    surfaceFlagsValid_ = true;
 }
 ZoneStats QuadTreeData::classifyZones(mesh2d::Vec2 seed) {
     if (!surfaceFlagsValid_) throw std::logic_error("Refine or balance against 2D geometry before classification");

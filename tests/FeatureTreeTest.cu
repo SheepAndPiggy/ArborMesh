@@ -162,6 +162,15 @@ void testFeatureTree() {
     check(coarseCut && fineCut, "expected mixed CUT levels");
     check(tree.refineToSizeField(surface, field, maxLevel).leafCount == stats.leafCount,
           "adaptive result is not stable");
+    std::size_t previousCount;
+    do {
+        previousCount = tree.leafCount();
+        tree.refineCutLayers(surface, 2);
+        tree.refineToSizeField(surface, field, maxLevel);
+    } while (tree.leafCount() != previousCount);
+    audit(tree, maxLevel, triangles);
+    checkPatchSizes(tree, field.view(), triangles);
+    check(tree.refineCutLayers(surface, 2).splitCount == 0, "field and CUT layers did not converge");
 
     // Force a later split through the distant CUT patch. Check every child
     // and every face/edge pair again after local balance repairs the tree.

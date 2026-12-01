@@ -195,6 +195,11 @@ public:
     // refinement. Non-CUT neighbors must be at least as fine as the CUT leaf.
     BalanceStats balance();
 
+    // Raise N face-neighbor layers to at least the corresponding CUT level.
+    // Re-tests CUT flags and balances after splitting. Run after all other
+    // refinement, before zone classification. Zero layers is a no-op.
+    BalanceStats refineCutLayers(const surface::SurfaceData& surface, unsigned layers);
+
     // Classifies every leaf as mesh::CUT_ZONE (intersects the surface),
     // mesh::FLUID_ZONE or mesh::GEOM_ZONE. The cut leaves act as walls: the
     // non-cut leaves are grouped into face-connected components, the

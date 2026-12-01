@@ -83,6 +83,9 @@ public:
                            Level maxLevel);
     void balance(const mesh2d::SurfaceData& surface);
     void refineRegions(const mesh2d::SurfaceData& surface, const std::vector<RefineRegion>& regions);
+    // Raise N face-neighbor layers to at least the corresponding CUT level.
+    // Finer cells are retained. Run after all other refinement, before zones.
+    void refineCutLayers(const mesh2d::SurfaceData& surface, unsigned layers);
     ZoneStats classifyZones(mesh2d::Vec2 seed);
     bool hasZones() const noexcept { return zonesValid_; }
     const GridGeometry& grid() const noexcept { return grid_; }

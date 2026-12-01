@@ -4,6 +4,7 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <limits>
 
 namespace {
 struct Options {
@@ -13,6 +14,7 @@ struct Options {
     quadtree::Level level = 1;
     mesh2d::SizeFieldOptions field;
     std::vector<quadtree::RefineRegion> regions;
+    unsigned cutLayers = 0;
     bool feature = false, distance = false, tecplot = false;
 };
 void usage() {
@@ -20,6 +22,7 @@ void usage() {
                  "  --root dx dy --level L --seed x y --out prefix\n"
                  "  [--feature-size] [--gradation A] [--gap-layers N]\n"
                  "  [--circle-points N] [--sharp-angle degrees] [--wall-distance] [--tecplot]\n"
+                 "  [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
                  "  [--region-box xmin ymin xmax ymax L surface|volume]\n"
                  "  [--region-circle x y radius L surface|volume]\n"
                  "Geometry has x y pairs, one closed ring per blank-line-separated block.\n"
@@ -71,6 +74,15 @@ Options parse(int argc, char** argv) {
         else if (option == "--gap-layers") o.field.layersPerGap = number();
         else if (option == "--circle-points") o.field.pointsPerCircle = number();
         else if (option == "--sharp-angle") o.field.sharpAngleDegrees = number();
+        else if (option == "--cut-layers") {
+            const auto text = token();
+            std::size_t used;
+            const long long value = std::stoll(text, &used);
+            if (used != text.size() || value < 0 || value > std::numeric_limits<unsigned>::max()) {
+                throw std::invalid_argument("cut-layers must be a nonnegative integer");
+            }
+            o.cutLayers = static_cast<unsigned>(value);
+        }
         else if (option == "--region-box") {
             const auto lo = point(), hi = point();
             const auto l = depth();
@@ -116,6 +128,7 @@ int main(int argc, char** argv) {
             tree.refineToSizeField(surface, field, options.level);
         } else tree.refineToSurface(surface, options.level);
         if (!options.regions.empty()) tree.refineRegions(surface, options.regions);
+        tree.refineCutLayers(surface, options.cutLayers);
         const auto stats = tree.classifyZones(options.seed);
         const auto refineEnd = std::chrono::steady_clock::now();
         auto mesh = mesh2d::makeMesh(tree);
