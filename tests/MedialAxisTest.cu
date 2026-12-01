@@ -198,6 +198,10 @@ void compareBruteForce() {
         near(b.radius, lo, 2.e-11, "brute force radius");
         for (int k=0; k<3; ++k) near(b.center[k], a[k]+lo*n[k], 2.e-11, "brute force center");
         near(distance(tris[b.contact], b.center), b.radius, 2.e-11, "witness tangency");
+        double contact[3];
+        surface::closestPointOnTriangle(tris[b.contact], b.center, contact);
+        near(b.contactDistance, std::hypot(contact[0] - a[0], contact[1] - a[1], contact[2] - a[2]),
+             2.e-11, "anchor-to-contact chord");
     }
 }
 }  // namespace

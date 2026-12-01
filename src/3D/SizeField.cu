@@ -2,6 +2,7 @@
 #include "SurfaceCurvature.hpp"
 
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace feature {
@@ -35,7 +36,7 @@ __global__ void applyMedialContacts(const MedialBall* balls, int n, double hMin,
         if (ball.contact < 0) {
             continue;
         }
-        const double h = fmax(hMin, fmin(hMax, 2 * ball.radius / layers));
+        const double h = fmax(hMin, fmin(hMax, ball.contactDistance / layers));
         // IEEE-754 positive doubles sort like unsigned integers. Contribute
         // on both contact faces, even if the witness is in a large face interior.
         const auto bits = static_cast<unsigned long long>(__double_as_longlong(h));
@@ -82,8 +83,9 @@ SizeField::SizeField(const surface::SurfaceData& surface, double hMin, double hM
     gapH_.resizeDiscard(n);
     computeCurvature(bvh_, options.sharpAngleDegrees, options.pointsPerCircle, hMin, hMax,
                      curvatureH_.data(), sharpEdges_.data());
-    // Larger balls cannot constrain h below the bulk size.
-    computeMedialAxis(bvh_, (0.5 * hMax) * options.layersPerGap, balls_.data());
+    // A short chord can belong to an arbitrarily large tangent ball. A
+    // radius cap derived from hMax would discard valid gap constraints.
+    computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data());
     gpu::DeviceArray<int> parent(surface.nodeCount()), arrivals(n - 1);
     arrivals.fillBytes(0);
     const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);

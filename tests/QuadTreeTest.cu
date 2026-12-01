@@ -1,0 +1,279 @@
+#include "QuadTreeData.hpp"
+#include "Mesh2D.hpp"
+#include "SurfaceQueries2D.cuh"
+#include "VolumeMesh.hpp"
+#include <algorithm>
+#include <random>
+
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+void require(bool value, const char* message) {
+    if (!value) throw std::runtime_error(message);
+}
+
+mesh2d::Geometry square() {
+    return {{{{0.31, 0.32}, {0.69, 0.32}, {0.69, 0.68}, {0.31, 0.68}}}};
+}
+
+void audit(const quadtree::QuadTreeData& tree, const mesh2d::SurfaceData& surface) {
+    const auto leaves = tree.download();
+    const auto grid = tree.grid();
+    double area = 0;
+    for (std::size_t i = 0; i < leaves.codes.size(); ++i) {
+        if (i) require(leaves.codes[i] > quadtree::lastDescendant(
+            grid, leaves.codes[i - 1], leaves.levels[i - 1]), "overlapping leaves");
+        const auto box = quadtree::cellBox(grid, leaves.codes[i], leaves.levels[i]);
+        area += (box.hi.x - box.lo.x) * (box.hi.y - box.lo.y);
+        bool cut = false;
+        for (const auto& segment : surface.hostSegments()) {
+            cut |= mesh2d::segmentIntersectsBox(segment, box);
+        }
+        require(cut == bool(leaves.flags[i] & quadtree::LeafSurface), "inexact CUT flag");
+        for (std::size_t j = 0; j < i; ++j) {
+            const auto b = quadtree::cellBox(grid, leaves.codes[j], leaves.levels[j]);
+            const bool xTouch = box.lo.x == b.hi.x || box.hi.x == b.lo.x;
+            const bool yTouch = box.lo.y == b.hi.y || box.hi.y == b.lo.y;
+            const bool xOverlap = box.lo.x < b.hi.x && b.lo.x < box.hi.x;
+            const bool yOverlap = box.lo.y < b.hi.y && b.lo.y < box.hi.y;
+            const bool face = (xTouch && yOverlap) || (yTouch && xOverlap);
+            if (face) require(std::abs(int(leaves.levels[i]) - int(leaves.levels[j])) <= 1,
+                              "face balance violation");
+            if (face || (xTouch && yTouch)) {
+                const bool aCut = leaves.flags[i] & quadtree::LeafSurface;
+                const bool bCut = leaves.flags[j] & quadtree::LeafSurface;
+                if (aCut != bCut) require(
+                    aCut ? leaves.levels[j] >= leaves.levels[i] : leaves.levels[i] >= leaves.levels[j],
+                    "CUT neighbor violation");
+            }
+        }
+    }
+    require(std::abs(area - 1) < 1e-12, "domain area changed");
+}
+
+template <typename Action>
+void rejects(Action action, const char* message) {
+    bool rejected = false;
+    try { action(); } catch (const std::exception&) { rejected = true; }
+    require(rejected, message);
+}
+
+void holesAndValidation() {
+    mesh2d::Geometry geometry{{{{0.15, 0.15}, {0.85, 0.15}, {0.85, 0.85}, {0.15, 0.85}},
+                              {{0.38, 0.38}, {0.62, 0.38}, {0.62, 0.62}, {0.38, 0.62}}}};
+    mesh2d::SurfaceData surface(geometry);
+    auto values = surface.signedDistances({{0.5, 0.5}, {0.25, 0.5}, {0.05, 0.5}});
+    require(values[0] > 0 && values[1] < 0 && values[2] > 0, "hole sign");
+    quadtree::QuadTreeData tree({{0, 0}, {1, 1}}, {0.3, 0.4});
+    tree.refineToSurface(surface, 5);
+    audit(tree, surface);
+    auto stats = tree.classifyZones({0.03, 0.03});
+    require(stats.fluidCount && stats.geomCount, "hole components");
+    const auto leaves = tree.download();
+    for (std::size_t i = 0; i < leaves.codes.size(); ++i) {
+        const auto box = quadtree::cellBox(tree.grid(), leaves.codes[i], leaves.levels[i]);
+        if (mesh2d::contains(box, {0.5, 0.5})) require(leaves.zones[i] == mesh::GEOM_ZONE, "isolated hole connected to exterior");
+    }
+    tree.classifyZones({0.5, 0.5});
+    const auto inside = tree.download();
+    require(std::count(inside.zones.begin(), inside.zones.end(), mesh::FLUID_ZONE) > 0, "hole seed");
+    rejects([&] { tree.classifyZones({2, 2}); }, "outside seed accepted");
+    rejects([&] { tree.classifyZones({0.15, 0.15}); }, "CUT seed accepted");
+    rejects([] { mesh2d::SurfaceData bad({{{{0, 0}, {1, 1}, {0, 1}, {1, 0}}}}); }, "self intersection accepted");
+    rejects([] { mesh2d::SurfaceData bad({{{{0, 0}, {1, 0}, {1, 0}, {0, 1}}}}); }, "zero edge accepted");
+    rejects([] { quadtree::QuadTreeData bad({{0, 0}, {0, 1}}, {1, 1}); }, "zero domain accepted");
+    rejects([&] { tree.refineToSurface(surface, 33); }, "excessive depth accepted");
+    auto reversed = geometry;
+    for (auto& ring : reversed.loops) std::reverse(ring.begin(), ring.end());
+    mesh2d::SurfaceData reverseSurface(reversed);
+    const auto reverseValues = reverseSurface.signedDistances({{0.5, 0.5}, {0.25, 0.5}, {0.05, 0.5}});
+    for (int i = 0; i < 3; ++i) require(std::abs(reverseValues[i] - values[i]) < 1e-12, "winding affects distance");
+}
+
+void parallelGap() {
+    mesh2d::Geometry geometry{{{{-1, -1}, {-0.01, -1}, {-0.01, 1}, {-1, 1}},
+                              {{0.01, -1}, {1, -1}, {1, 1}, {0.01, 1}}}};
+    mesh2d::SurfaceData surface(geometry);
+    mesh2d::SizeFieldOptions options;
+    options.sharpAngleDegrees = 180;
+    mesh2d::SizeField field(surface, 0.0001, 1, options);
+    std::vector<mesh2d::Segment> segments(surface.view().count);
+    gpu::check(cudaMemcpy(segments.data(), field.view().sizedSegments,
+                          segments.size() * sizeof(mesh2d::Segment), cudaMemcpyDeviceToHost),
+               "read parallel-gap sizes");
+    unsigned walls = 0;
+    for (auto s : segments) {
+        if (std::abs(s.a.x) == 0.01 && s.a.x == s.b.x) {
+            require(std::abs(s.h0 - 0.005) < 1e-12 && std::abs(s.h1 - 0.005) < 1e-12,
+                    "parallel gap does not use contact distance divided by layers");
+            ++walls;
+        }
+    }
+    require(walls == 2, "missing gap walls");
+}
+
+void extremeScaleDistances() {
+    for (double size : {1e-170, 1e160}) {
+        mesh2d::SurfaceData surface({{{{0, 0}, {size, 0}, {size, size}, {0, size}}}});
+        const auto values = surface.signedDistances({{0.5 * size, -0.1 * size},
+                                                      {0.5 * size, 0.5 * size}});
+        require(std::abs(values[0] / size - 0.1) < 1e-12, "extreme-scale outside distance");
+        require(std::abs(values[1] / size + 0.5) < 1e-12, "extreme-scale inside distance");
+    }
+}
+
+__global__ void queryField(mesh2d::SizeFieldView field, const mesh2d::Vec2* points, unsigned count, double* values) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) values[i] = mesh2d::fieldAt(field, points[i]);
+}
+
+__global__ void verifyCellSizes(quadtree::DeviceView tree, mesh2d::SizeFieldView field, unsigned* failures) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tree.count) return;
+    const auto box = quadtree::cellBox(tree.grid, tree.codes[i], tree.levels[i]);
+    double target = mesh2d::fieldAt(field, box.lo * 0.5 + box.hi * 0.5);
+    if (tree.flags[i] & quadtree::LeafSurface) {
+        target = mesh2d::fieldInBox(field, box);
+        for (unsigned c = 0; c < 4; ++c) {
+            target = fmin(target, mesh2d::fieldAt(field, {c & 1 ? box.hi.x : box.lo.x,
+                                                        c & 2 ? box.hi.y : box.lo.y}));
+        }
+    }
+    const double edge = ldexp(fmax(tree.grid.rootSize.x, tree.grid.rootSize.y), 1 - tree.levels[i]);
+    if (edge > target * (1 + 1e-12)) atomicAdd(failures, 1u);
+}
+
+void fieldAndBvhOracle() {
+    mesh2d::Geometry geometry;
+    for (int object = 0; object < 2; ++object) {
+        std::vector<mesh2d::Vec2> ring;
+        for (int i = 0; i < 80; ++i) {
+            const double angle = i * 2 * std::acos(-1.) / 80;
+            ring.push_back({0.3 + 0.4 * object + 0.14 * std::cos(angle), 0.5 + 0.14 * std::sin(angle)});
+        }
+        geometry.loops.push_back(ring);
+    }
+    mesh2d::SurfaceData surface(geometry);
+    std::vector<mesh2d::Vec2> points;
+    std::mt19937 rng(7);
+    std::uniform_real_distribution<double> random(0, 1);
+    for (int i = 0; i < 500; ++i) points.push_back({random(rng), random(rng)});
+    const auto values = surface.signedDistances(points);
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        double best = 2;
+        int parity = 0;
+        for (auto s : surface.hostSegments()) {
+            best = std::min(best, mesh2d::length(points[i] - mesh2d::closestPoint(s, points[i])));
+            if ((s.a.y > points[i].y) != (s.b.y > points[i].y)) {
+                const double x = s.a.x + (points[i].y - s.a.y) * (s.b.x - s.a.x) / (s.b.y - s.a.y);
+                if (points[i].x < x) parity ^= 1;
+            }
+        }
+        require(std::abs(values[i] - (parity ? -best : best)) < 1e-12, "BVH differs from exhaustive distance");
+    }
+    mesh2d::SizeFieldOptions options;
+    options.gradation = 1.3;
+    mesh2d::SizeField field(surface, 0.015625, 0.5, options);
+    gpu::DeviceArray<mesh2d::Vec2> input;
+    input.upload(points);
+    gpu::DeviceArray<double> result(points.size());
+    queryField<<<2, 256>>>(field.view(), input.data(), points.size(), result.data());
+    const auto sizes = result.download();
+    std::vector<mesh2d::Segment> segments(surface.view().count);
+    gpu::check(cudaMemcpy(segments.data(), field.view().sizedSegments, segments.size() * sizeof(mesh2d::Segment),
+                          cudaMemcpyDeviceToHost), "read 2D field");
+    mesh2d::SurfaceData isolated({{geometry.loops.front()}});
+    mesh2d::SizeField isolatedField(isolated, 0.015625, 0.5, options);
+    std::vector<mesh2d::Segment> isolatedSegments(isolated.view().count);
+    gpu::check(cudaMemcpy(isolatedSegments.data(), isolatedField.view().sizedSegments,
+                          isolatedSegments.size() * sizeof(mesh2d::Segment), cudaMemcpyDeviceToHost),
+               "read isolated circle sizes");
+    for (auto s : isolatedSegments) {
+        if (std::abs(s.h0 - 2 * std::acos(-1.) * 0.14 / 20) >= 1e-10) {
+            throw std::runtime_error("circle curvature size: " + std::to_string(s.h0) +
+                                     " at " + std::to_string(s.a.x) + ", " + std::to_string(s.a.y));
+        }
+    }
+    for (std::size_t i = 0; i < points.size(); ++i) {
+        double best = 0.5;
+        for (auto s : segments) for (int j = 0; j <= 100; ++j) {
+            const double t = j / 100.;
+            best = std::min(best, s.h0 + t * (s.h1 - s.h0) + 0.3 * mesh2d::length(points[i] - (s.a + (s.b - s.a) * t)));
+        }
+        require(sizes[i] >= 0.015625 - 1e-12 && sizes[i] <= best + 1e-12 && best - sizes[i] < 0.0001,
+                "2D field envelope");
+        if (i) require(std::abs(sizes[i] - sizes[i - 1]) <= 0.3 * mesh2d::length(points[i] - points[i - 1]) + 1e-12,
+                       "2D field gradient");
+    }
+    quadtree::QuadTreeData tree({{0, 0}, {1, 1}}, {0.5, 0.5});
+    tree.refineToSizeField(surface, field, 6);
+    audit(tree, surface);
+    gpu::DeviceArray<unsigned> failures(1);
+    failures.fillBytes(0);
+    verifyCellSizes<<<(tree.leafCount() + 255) / 256, 256>>>(tree.deviceView(), field.view(), failures.data());
+    require(failures.download()[0] == 0, "final cells violate size field");
+    const auto leaves = tree.download();
+    std::vector<mesh2d::Vec2> centers;
+    for (std::size_t i = 0; i < leaves.codes.size(); ++i) {
+        const auto box = quadtree::cellBox(tree.grid(), leaves.codes[i], leaves.levels[i]);
+        centers.push_back(box.lo * 0.5 + box.hi * 0.5);
+    }
+    input.upload(centers); result.resizeDiscard(centers.size());
+    queryField<<<(centers.size() + 255) / 256, 256>>>(field.view(), input.data(), centers.size(), result.data());
+    const auto centerSizes = result.download();
+    for (std::size_t i = 0; i < centers.size(); ++i) {
+        if (!(leaves.flags[i] & quadtree::LeafSurface)) {
+            require(std::ldexp(0.5, 1 - leaves.levels[i]) <= centerSizes[i] * (1 + 1e-12), "undersized non-CUT refinement");
+        }
+    }
+}
+
+}
+
+int main() {
+    try {
+        holesAndValidation();
+        parallelGap();
+        extremeScaleDistances();
+        fieldAndBvhOracle();
+        for (std::uint32_t x : {0u, 1u, 1023u, 0x7fffffffu}) {
+            const auto code = quadtree::encode(x, 0x12345678u);
+            std::uint32_t a, b;
+            quadtree::decode(code, a, b);
+            require(a == x && b == 0x12345678u, "Morton roundtrip");
+        }
+        mesh2d::SurfaceData surface(square());
+        quadtree::QuadTreeData tree({{0, 0}, {1, 1}}, {0.5, 0.5});
+        tree.refineToSurface(surface, 4);
+        tree.balance(surface);
+        audit(tree, surface);
+        auto stats = tree.classifyZones({0.05, 0.05});
+        require(stats.fluidCount && stats.cutCount && stats.geomCount, "missing zone");
+        auto mesh = mesh2d::makeMesh(tree);
+        mesh2d::computeWallDistance(surface, mesh);
+        require(mesh.pointDistance.size() == mesh.points.size(), "distance count");
+        const auto distances = surface.signedDistances({{0, 0.5}, {0.5, 0.5}, {0.31, 0.5}});
+        require(std::abs(distances[0] - 0.31) < 1e-12, "outside distance");
+        require(std::abs(distances[1] + 0.18) < 1e-12, "inside distance");
+        require(std::abs(distances[2]) < 1e-12, "wall distance");
+        tree.refineRegions(surface, {quadtree::RefineRegion::circle({0.12, 0.12}, 0.09, 5)});
+        require(!tree.hasZones(), "stale zones after refinement");
+        audit(tree, surface);
+        tree.classifyZones({0.01, 0.01});
+        mesh2d::SizeFieldOptions options;
+        options.gradation = 1.5;
+        mesh2d::SizeField field(surface, 0.03125, 0.5, options);
+        quadtree::QuadTreeData sized({{0, 0}, {1, 1}}, {0.5, 0.5});
+        sized.refineToSizeField(surface, field, 5);
+        audit(sized, surface);
+        sized.classifyZones({0.01, 0.01});
+        auto output = mesh2d::makeMesh(sized);
+        output.writeVtu("quadtree_test.vtu");
+        output.writeTecplot("quadtree_test.dat");
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

@@ -47,10 +47,32 @@ void testMedialSizeAtBothContacts() {
     near(gaps[0], 0.1);
     near(gaps[1], 0.1);
 }
+
+void testOffNormalContactSize() {
+    for (double height : {0.5, 0.05}) {
+        mesh::Geometry geom;
+        geom.positions = {{-2, -1, 0}, {2, -1, 0}, {0, 2, 0},
+                          {1, -100, height}, {1, 100, height}, {100, 0, height - 0.25}};
+        geom.triangles = {{0, 1, 2}, {3, 4, 5}};
+        surface::SurfaceData surface(geom);
+        feature::SizeField field(surface, 0.001, 0.4);
+        const auto ids = surface.sortedTriangleIds().download();
+        const auto balls = field.medialBalls().download();
+        std::vector<double> gaps(2);
+        gpu::check(cudaMemcpy(gaps.data(), field.view().gapH, 2 * sizeof(double),
+                              cudaMemcpyDeviceToHost), "read off-normal contact sizes");
+        const std::size_t anchor = ids[0] == 0 ? 0 : 1;
+        if (balls[2 * anchor].contact < 0) {
+            throw std::runtime_error("radius cap discarded a short contact chord");
+        }
+        near(gaps[anchor], std::hypot(1.0, height) / 4.0);
+    }
+}
 } // namespace
 int main() {
     try {
         testMedialSizeAtBothContacts();
+        testOffNormalContactSize();
         mesh::Geometry geom;
         geom.positions = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}};
         geom.triangles = {{0, 1, 2}};

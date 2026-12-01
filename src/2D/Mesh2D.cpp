@@ -1,0 +1,112 @@
+#include "Mesh2D.hpp"
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <unordered_map>
+
+namespace mesh2d {
+namespace {
+void validate(const Mesh& mesh) {
+    const auto n = mesh.quads.size();
+    if (mesh.levels.size() != n || mesh.zones.size() != n || mesh.boundaryMask.size() != n ||
+        (!mesh.pointDistance.empty() && mesh.pointDistance.size() != mesh.points.size())) {
+        throw std::invalid_argument("Inconsistent 2D mesh arrays");
+    }
+    for (auto p : mesh.points) if (!std::isfinite(p.x) || !std::isfinite(p.y)) {
+        throw std::invalid_argument("Nonfinite 2D mesh point");
+    }
+    for (const auto& q : mesh.quads) for (auto id : q) {
+        if (id >= mesh.points.size()) throw std::invalid_argument("2D point index out of range");
+    }
+}
+std::ofstream openOutput(const std::string& path) {
+    std::ofstream out(path);
+    if (!out) throw std::runtime_error("Cannot open 2D mesh output: " + path);
+    out.imbue(std::locale::classic());
+    out << std::setprecision(17);
+    return out;
+}
+void finish(std::ofstream& out, const std::string& path) {
+    out.close();
+    if (!out) throw std::runtime_error("Failed writing 2D mesh: " + path);
+}
+}
+Mesh makeMesh(const quadtree::QuadTreeData& tree) {
+    if (!tree.hasZones()) throw std::invalid_argument("Classify 2D zones before export");
+    const auto leaves = tree.download();
+    const auto grid = tree.grid();
+    Mesh mesh;
+    mesh.levels = leaves.levels; mesh.zones = leaves.zones;
+    std::unordered_map<std::uint64_t, std::uint32_t> ids;
+    const double units = quadtree::cellUnits(grid, 1);
+    for (std::size_t i = 0; i < leaves.codes.size(); ++i) {
+        unsigned x, y;
+        quadtree::decode(leaves.codes[i], x, y);
+        const unsigned size = quadtree::cellUnits(grid, leaves.levels[i]);
+        const unsigned xs[4] = {x, x + size, x + size, x};
+        const unsigned ys[4] = {y, y, y + size, y + size};
+        std::array<std::uint32_t, 4> quad;
+        for (int c = 0; c < 4; ++c) {
+            // Vertex coordinates include the upper domain edge at 2^31.
+            const auto key = (std::uint64_t{xs[c]} << 32) | ys[c];
+            if (mesh.points.size() >= std::numeric_limits<std::uint32_t>::max()) throw std::length_error("Too many 2D vertices");
+            auto [entry, inserted] = ids.emplace(key, static_cast<std::uint32_t>(mesh.points.size()));
+            if (inserted) mesh.points.push_back({grid.origin.x + xs[c] * (grid.rootSize.x / units),
+                                                grid.origin.y + ys[c] * (grid.rootSize.y / units)});
+            quad[c] = entry->second;
+        }
+        mesh.quads.push_back(quad);
+        mesh.boundaryMask.push_back((x == 0 ? 1 : 0) | (x + size == grid.unitCount[0] ? 2 : 0) |
+                                     (y == 0 ? 4 : 0) | (y + size == grid.unitCount[1] ? 8 : 0));
+    }
+    validate(mesh);
+    return mesh;
+}
+void computeWallDistance(const SurfaceData& surface, Mesh& mesh) {
+    mesh.pointDistance = surface.signedDistances(mesh.points);
+}
+void Mesh::writeVtu(const std::string& path) const {
+    validate(*this);
+    auto out = openOutput(path);
+    out << "<?xml version=\"1.0\"?>\n<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" byte_order=\"LittleEndian\">\n"
+        << "<UnstructuredGrid><Piece NumberOfPoints=\"" << points.size() << "\" NumberOfCells=\"" << quads.size() << "\">\n"
+        << "<Points><DataArray type=\"Float64\" NumberOfComponents=\"3\" format=\"ascii\">\n";
+    for (auto p : points) out << p.x << ' ' << p.y << " 0\n";
+    out << "</DataArray></Points>\n<Cells><DataArray type=\"UInt32\" Name=\"connectivity\" format=\"ascii\">\n";
+    for (auto q : quads) out << q[0] << ' ' << q[1] << ' ' << q[2] << ' ' << q[3] << '\n';
+    out << "</DataArray><DataArray type=\"UInt64\" Name=\"offsets\" format=\"ascii\">\n";
+    for (std::size_t i = 1; i <= quads.size(); ++i) out << 4ull * i << ' ';
+    out << "</DataArray><DataArray type=\"UInt8\" Name=\"types\" format=\"ascii\">\n";
+    for (std::size_t i = 0; i < quads.size(); ++i) out << "9 ";
+    out << "</DataArray></Cells>\n<CellData>\n";
+    auto field = [&](const char* name, const std::vector<std::uint8_t>& values) {
+        out << "<DataArray type=\"UInt8\" Name=\"" << name << "\" format=\"ascii\">\n";
+        for (auto value : values) out << unsigned(value) << ' ';
+        out << "</DataArray>\n";
+    };
+    field("level", levels); field("zone", zones); field("boundary_mask", boundaryMask);
+    out << "</CellData>\n<PointData>\n";
+    if (!pointDistance.empty()) {
+        out << "<DataArray type=\"Float64\" Name=\"wall_distance\" format=\"ascii\">\n";
+        for (auto value : pointDistance) out << value << ' ';
+        out << "</DataArray>\n";
+    }
+    out << "</PointData></Piece></UnstructuredGrid></VTKFile>\n";
+    finish(out, path);
+}
+void Mesh::writeTecplot(const std::string& path) const {
+    validate(*this);
+    auto out = openOutput(path);
+    out << "TITLE=\"2D IBM quadtree\"\nVARIABLES=\"X\",\"Y\",\"level\",\"zone\",\"boundary_mask\"";
+    if (!pointDistance.empty()) out << ",\"wall_distance\"";
+    out << "\nZONE T=\"mesh\", N=" << points.size() << ", E=" << quads.size()
+        << ", DATAPACKING=BLOCK, ZONETYPE=FEQUADRILATERAL, VARLOCATION=([3-5]=CELLCENTERED)\n";
+    for (auto p : points) out << p.x << '\n';
+    for (auto p : points) out << p.y << '\n';
+    for (const auto* values : {&levels, &zones, &boundaryMask}) for (auto v : *values) out << unsigned(v) << '\n';
+    for (auto value : pointDistance) out << value << '\n';
+    for (auto q : quads) out << q[0] + 1 << ' ' << q[1] + 1 << ' ' << q[2] + 1 << ' ' << q[3] + 1 << '\n';
+    finish(out, path);
+}
+} // namespace mesh2d

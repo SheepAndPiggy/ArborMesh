@@ -8,6 +8,7 @@ struct MedialBall {
     double center[3];
     double radius;
     int contact;  // Morton-sorted witness triangle, or -1 for an invalid sample
+    double contactDistance;  // Euclidean chord from the anchor to the witness
 };
 
 // Writes 2*triangleCount device records on the default stream. Slots 2*i

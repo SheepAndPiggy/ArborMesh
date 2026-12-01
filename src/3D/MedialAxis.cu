@@ -81,7 +81,8 @@ __device__ double3 localPoint(const Frame& frame, const double vertex[3]) {
 // Minimize this over the whole triangle. For the face and each edge, the
 // first tangent ball of its supporting plane/line is a candidate only when
 // the perpendicular foot belongs to that feature.
-__device__ double triangleRadius(const TriangleD& tri, const Frame& frame) {
+__device__ double triangleRadius(const TriangleD& tri, const Frame& frame, double& chord) {
+    chord = 0;
     double3 p[3];
     for (int i = 0; i < 3; ++i) p[i] = localPoint(frame, tri.v[i]);
     if (fmax(p[0].z, fmax(p[1].z, p[2].z)) <= 0) return CUDART_INF;
@@ -104,14 +105,23 @@ __device__ double triangleRadius(const TriangleD& tri, const Frame& frame) {
                 const double3 edge = sub(p[(i+1)%3], p[i]);
                 inside &= dot(cross(edge, sub(q, p[i])), unit) >= 0;
             }
-            if (inside) return r;
+            if (inside) {
+                chord = sqrt(dot(q, q));
+                return r;
+            }
         }
     }
 
     double best = CUDART_INF;
     for (int i = 0; i < 3; ++i) {
         const double3 a = p[i], b = p[(i+1)%3];
-        if (a.z > 0) best = fmin(best, 0.5 * dot(a, a) / a.z);
+        if (a.z > 0) {
+            const double r = 0.5 * dot(a, a) / a.z;
+            if (r < best) {
+                best = r;
+                chord = sqrt(dot(a, a));
+            }
+        }
         if (fmax(a.z, b.z) <= 0) continue;
         const double3 edge = sub(b, a);
         const double len = sqrt(dot(edge, edge));
@@ -128,7 +138,11 @@ __device__ double triangleRadius(const TriangleD& tri, const Frame& frame) {
         else if (u.z != 0) r = (disc - w.z) / (u.z*u.z);
         else continue;
         const double t = fma(r, u.z, -dot(a, u));
-        if (t >= 0 && t <= len) best = fmin(best, r);
+        if (t >= 0 && t <= len && r < best) {
+            best = r;
+            const double3 q = add(a, scale(u, t));
+            chord = sqrt(dot(q, q));
+        }
     }
     return best;
 }
@@ -154,6 +168,7 @@ __device__ double boxBound(const surface::BoxF& box, const Frame& frame) {
 
 __device__ MedialBall shrink(surface::LbvhView bvh, int anchor, const Frame& frame, double cap) {
     double best = cap;
+    double contactDistance = 0;
     int witness = -1;
     int stack[surface::kLbvhStackSize];
     int top = 0;
@@ -165,10 +180,12 @@ __device__ MedialBall shrink(surface::LbvhView bvh, int anchor, const Frame& fra
         const int leaf = node - (bvh.triangleCount - 1);
         if (leaf >= 0) {
             if (leaf == anchor) continue;
-            const double r = triangleRadius(bvh.triangles[leaf], frame);
+            double chord;
+            const double r = triangleRadius(bvh.triangles[leaf], frame, chord);
             if (isfinite(r) && (r < best || (r == best && (witness < 0 || leaf < witness)))) {
                 best = r;
                 witness = leaf;
+                contactDistance = chord;
                 if (best == 0) break;
             }
         } else {
@@ -180,11 +197,11 @@ __device__ MedialBall shrink(surface::LbvhView bvh, int anchor, const Frame& fra
             if (isfinite(fmin(dl,dr)) && fmin(dl,dr) <= best) stack[top++] = near;
         }
     }
-    if (witness < 0 || best == 0) return {{}, 0, -1};
+    if (witness < 0 || best == 0) return {{}, 0, -1, 0};
     const double3 c = add(frame.centroid, {fma(frame.n.x, best, frame.centroidTail.x),
                                           fma(frame.n.y, best, frame.centroidTail.y),
                                           fma(frame.n.z, best, frame.centroidTail.z)});
-    return {{c.x, c.y, c.z}, best, witness};
+    return {{c.x, c.y, c.z}, best, witness, contactDistance};
 }
 
 __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls) {
@@ -213,7 +230,7 @@ __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* ball
     const double3 normal = {frame.area[0].hi, frame.area[1].hi, frame.area[2].hi};
     const double len = sqrt(dot(normal, normal));
     if (!(len > 0) || !isfinite(len) || !(cap > 0)) {
-        balls[i] = {{}, 0, -1};
+        balls[i] = {{}, 0, -1, 0};
         return;
     }
     frame.signedInvArea = (i % 2 == 0 ? 1.0 : -1.0) / len;

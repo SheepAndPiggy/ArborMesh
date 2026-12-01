@@ -1,7 +1,7 @@
 # MeshRefineCUDA
 
-C++20 与 CUDA C++ 的 CMake 项目骨架。当前示例同时执行一项 CPU 计算和一项 GPU
-向量加法，并通过 CTest 验证程序可以编译、运行以及使用 CUDA 设备。
+C++20 / CUDA 自适应 IBM 网格生成。支持三维线性八叉树与纯二维线性四叉树，
+包括几何相交加密、平衡、种子点分区、特征尺寸场和壁面距离。
 
 ## 环境
 
@@ -18,7 +18,7 @@ C++20 与 CUDA C++ 的 CMake 项目骨架。当前示例同时执行一项 CPU �
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Debug
 cmake --build build
 ctest --test-dir build --output-on-failure
-./build/meshrefine_cuda_demo
+./build/quadtree_to_vtu --help
 ```
 
 Release 构建可使用独立目录：
@@ -26,7 +26,7 @@ Release 构建可使用独立目录：
 ```bash
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-release
-./build-release/meshrefine_cuda_demo
+./build-release/quadtree_to_vtu --help
 ```
 
 配置后会生成 `build/compile_commands.json`，可供 `clangd` 等 C++ 工具使用。
@@ -47,13 +47,13 @@ cmake --build build-sm80
 ## 目录结构
 
 ```text
-.
-├── CMakeLists.txt
-├── README.md
-└── src
-    ├── cuda_demo.cu
-    ├── cuda_demo.hpp
-    └── main.cpp
+apps/               三维和二维命令行入口
+include/            公共头文件，二维使用 2D 后缀及 QuadTreeData 名称
+src/2D/             二维线段几何、LBVH、四叉树、尺寸场和导出
+src/3D/             三维表面、八叉树、尺寸场、壁面距离和等值面
+src/io/             现有三维网格读写与 Foundation 导出
+src/tools/          共用 CUDA 工具
+tests/              CTest 测试
 ```
 
 ## 可选的几何特征尺寸场
@@ -69,13 +69,70 @@ cmake --build build-sm80
 |---|---:|---|
 | `--sharp-angle` | 45° | 相邻面的几何法向夹角超过阈值时划为尖锐边，边上的目标层级为上限 |
 | `--circle-points` | 20 | 每整圆的目标单元数，曲率尺寸为 `h_c = 2π/(n_d max( abs(k1), abs(k2) ))` |
-| `--gap-layers` | 4 | 跨越局部厚度的目标层数，窄隙尺寸为 `h_f = 2r/n_g` |
+| `--gap-layers` | 4 | 跨越局部厚度的目标层数，窄隙尺寸为 `h_f = contactDistance/n_g` |
 | `--gradation` | 1.1 | 空间尺寸梯度上界为 `alpha - 1`，要求 `alpha > 1` |
 
 尺寸使用世界坐标。取实际根单元的最长边为 `h_b`，最小允许尺寸为 `h_min = h_b / 2^(max_level-1)`。特征边识别使用绕序一致的三角面，按坐标精确合并 STL 重复顶点。开放边终止曲率平均，非流形边按尖锐边处理。曲率张量只在尖锐边分隔的连续面扇上做等权平均。
 
-每个三角形从重心沿正、负几何法向各采一个球。GPU 在已构建的 LBVH 上逐步缩小可行半径，分别求球与候选三角形面内、边内和顶点的首次相切半径。尺寸场仅需半径不超过 `h_b n_g/2` 的球。`SizeField::medialBalls()` 保存球心、半径和接触三角形编号，顺序跟随 LBVH；`contact == -1` 表示该方向未取得可用球。结果是离散中轴样本。接触检测覆盖整个目标三角形，但每面只有一个发球点，过粗的物面仍可能漏采很局部的薄隙。一个球的约束保守地施加到两个接触面，较大的面可能因此多细分。
+每个三角形从重心沿正、负几何法向各采一个球。GPU 在已构建的 LBVH 上逐步缩小可行半径，分别求球与候选三角形面内、边内和顶点的首次相切半径。搜索以无穷大半径起始，避免截断大半径、短接触弦长的有效约束。`SizeField::medialBalls()` 保存球心、半径、接触三角形编号及发球点到第二切点的弦长 `contactDistance`，顺序跟随 LBVH。`contact == -1` 表示该方向未取得可用球。接触检测覆盖整个目标三角形，每面只有一个发球点，过粗的物面可能漏采局部薄隙。一个球的约束施加到两个接触面，较大的面可能因此多细分。
 
-表面尺寸取线性插值的顶点曲率尺寸与所在面窄隙尺寸的较小值，并限制在 `[h_min, h_b]`。借用 Bawin 等（2021）式 (18)、(22) 的梯度约束，本实现求连续下包络 `h(x) = min(h_b, min_y [h_surface(y) + (alpha-1) |x-y|])`，其中 `y` 遍历三角面。LBVH 节点存储子树最小尺寸，结合距离下界剪枝。此处用球直径估算局部厚度并在细分时直接查询尺寸场；论文原算法用 Delaunay/Voronoi MEDIAL 并在固定背景树上限制梯度。
+表面尺寸取线性插值的顶点曲率尺寸与所在面窄隙尺寸的较小值，并限制在 `[h_min, h_b]`。借用 Bawin 等（2021）式 (18)、(22) 的梯度约束，本实现求连续下包络 `h(x) = min(h_b, min_y [h_surface(y) + (alpha-1) |x-y|])`，其中 `y` 遍历三角面。LBVH 节点存储子树最小尺寸，结合距离下界剪枝。局部厚度采用发球点到第二切点的直线距离。
 
 CUT 单元查询裁剪到单元内部的三角面尺寸最小值及八角点的场值，非 CUT 单元查询中心。以最长边满足目标尺寸为停止条件，GPU 波前同时传播普通面邻接 2:1 和 CUT 面／边邻接约束。指定的局部加密区可与该模式叠加，其层级须在全局上限内。STL/VTU 读入仍在主机，新几何计算与查询复用设备上的三角面和 LBVH。
+
+## 纯二维网格
+
+二维输入是闭合折线文本，每行两个坐标 `x y`，空行分隔不同闭合环，`#` 引入注释。
+末尾可以重复首点，也可以由程序自动闭合。支持多个物体和嵌套孔洞，环的方向任意。
+重叠边、自交、环间相交、零长度边和非有限坐标会被拒绝。
+
+例如将以下内容保存为 `outline.xy`。
+
+```text
+0.31 0.32
+0.69 0.32
+0.69 0.68
+0.31 0.68
+```
+
+```bash
+./build-release/quadtree_to_vtu --geometry outline.xy \
+  --domain 0 0 1 1 --root 0.5 0.5 --level 5 --seed 0.05 0.05 \
+  --out mesh2d --wall-distance --tecplot
+```
+
+输出 `mesh2d.vtu` 和 `mesh2d.dat`。VTU 单元类型为 `VTK_QUAD`，Tecplot 类型为
+`FEQUADRILATERAL`。两者保存 `level`、`zone` 和 `boundary_mask`，启用壁面距离后另存
+顶点上的 `wall_distance`。`boundary_mask` 的位 0、1、2、3 分别表示 xmin、xmax、ymin、ymax。
+VTU 的 z 坐标恒为 0，所有几何计算、空间编码和加密使用二维坐标。
+
+基础层级为 1。每轴根单元数为 `max(1, floor(domain_extent / requested_root_size))`，
+实际根尺寸均匀覆盖计算域。每轴 Morton 格点采用 31 位，根单元数决定可用最大层级，
+超出编码范围或浮点坐标精度的层级会被拒绝。
+
+默认将 CUT 单元细分到 `--level`，执行普通边邻接 2:1 平衡，并让接触 CUT 的非 CUT
+边/角邻居达到对应 CUT 的层级。使用 `--feature-size` 时，CUT 查询被单元裁剪的线段尺寸
+与四角场值，其他单元查询中心。加密与平衡收敛后，用 CUT 单元作为阻隔，种子点所在
+边连通分量标记为 FLUID，其余非 CUT 单元标记为 GEOM。种子点须位于计算域内且避开 CUT。
+
+可选尺寸参数与三维入口同名，包括 `--gradation`、`--circle-points`、`--gap-layers`
+及 `--sharp-angle`。二维曲率由连续三个折线顶点的外接圆估算，超过转角阈值的顶点使用
+最小尺寸。每条线段中点向两侧发射收缩圆，考虑候选线段内部和端点接触，用两切点
+弦长除以 `gap-layers` 约束两个接触线段。同一最小半径存在多个切点时，在相对浮点容差
+内选择最宽弦长，避免圆形离散曲线的近邻接触产生过小尺寸。端点尺寸取曲率和窄隙约束
+的较小值，再线性插值，通过连续距离下包络限制梯度为 `gradation - 1`。这些计算在 GPU 完成。
+
+局部加密可多次指定，末尾的模式取 `surface` 或 `volume`。局部层级不能超过全局 `--level`。
+
+```bash
+./build-release/quadtree_to_vtu --geometry outline.xy \
+  --domain 0 0 1 1 --root 0.5 0.5 --level 6 --seed 0.05 0.05 \
+  --feature-size --gradation 1.5 \
+  --region-box 0.2 0.2 0.8 0.8 5 surface \
+  --region-circle 0.1 0.1 0.08 6 volume --out mesh2d_feature
+```
+
+网格保留整个计算域和所有三类四边形。CUT 四边形保留完整单元，层级交界处允许悬挂点。
+壁面距离采用最近线段距离，环嵌套的奇偶规则决定正负，物体内为负、孔洞和外部为正。
+几何文件读取、输入校验、顶点去重和文件写出在 CPU 完成。
+收缩圆每线段仅取一个发射点，局部薄隙的采样密度取决于输入折线分辨率。

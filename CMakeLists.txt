@@ -57,6 +57,7 @@ endfunction()
 
 meshrefine_executable(octree_to_vtu apps/OcTreeToVtu.cu)
 meshrefine_executable(octree_pipeline apps/OcTreePipeline.cu)
+meshrefine_executable(quadtree_to_vtu apps/QuadTreeToVtu.cu)
 meshrefine_executable(dat_isosurface apps/DatIsoSurface.cu)
 
 set(DMX_MESH_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dmxMeshAPI"
@@ -91,6 +92,7 @@ if(BUILD_TESTING)
     endif()
     foreach(test_name
         vtu_reader_test:tests/VtuReaderTest.cpp
+        quadtree_test:tests/QuadTreeTest.cu
         stl_reader_test:tests/StlReaderTest.cpp
         surface_mesh_test:tests/SurfaceMeshTest.cpp
         vtu_writer_test:tests/VtuWriterTest.cpp
