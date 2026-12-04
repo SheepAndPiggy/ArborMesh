@@ -41,6 +41,7 @@
 #include "StlWriter.hpp"
 #include "TecplotDat.hpp"
 #include "WallDistance.hpp"
+#include "MedialPointsWriter.hpp"
 
 #include <cuda_runtime.h>
 
@@ -60,6 +61,35 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+__global__ void sampleMedialSizes(feature::SizeFieldView field, const double* centers,
+                                  std::size_t count, double* sizes) {
+    const std::size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) sizes[i] = field.at(centers + 3 * i);
+}
+
+void exportMedialPoints(const std::string& path, const feature::SizeField& field, double layers) {
+    const auto view = field.view();
+    std::vector<medial::Point> points;
+    std::vector<double> centers;
+    for (const auto& ball : field.medialBalls().download()) {
+        if (ball.contact < 0 || ball.classification == medial::ContactClass::SmoothLocal) continue;
+        const double size = std::clamp(ball.contactDistance / layers, view.hMin, view.hMax);
+        points.push_back({{ball.center[0], ball.center[1], ball.center[2]}, ball.radius, ball.contactDistance,
+                          size, 0, ball.contactAngleDegrees, ball.classification});
+        centers.insert(centers.end(), {ball.center[0], ball.center[1], ball.center[2]});
+    }
+    if (!points.empty()) {
+        gpu::DeviceArray<double> deviceCenters;
+        deviceCenters.upload(centers);
+        gpu::DeviceArray<double> sizes(points.size());
+        sampleMedialSizes<<<(points.size() + 255) / 256, 256>>>(view, deviceCenters.data(), points.size(), sizes.data());
+        gpu::check(cudaGetLastError(), "sample 3D medial point sizes");
+        const auto values = sizes.download();
+        for (std::size_t i = 0; i < points.size(); ++i) points[i].targetSize = values[i];
+    }
+    medial::writePointsVtp(path, points);
+}
 
 // Synchronizes the device so a stage's time includes all of its GPU work.
 double lap(Clock::time_point& mark) {
@@ -85,6 +115,7 @@ struct Options {
     double domain[6] = {};
     double root[3] = {};
     std::string out;
+    std::string medialPoints;
     std::optional<mesh::Vec3d> seed;
     bool parts = false;
     bool full = true;
@@ -112,6 +143,7 @@ struct Options {
         "          [--region-mesh <file> L surface|volume]\n"
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
+        "          [--medial-points path.vtp]  export retained medial points and sizes (requires --feature-size)\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
         "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n",
         program
@@ -201,6 +233,9 @@ Options parse(int argc, char** argv) {
         } else if (key == "--out") {
             need(1);
             o.out = argv[++i];
+        } else if (key == "--medial-points") {
+            need(1);
+            o.medialPoints = argv[++i];
         } else if (key == "--seed") {
             need(3);
             mesh::Vec3d s;
@@ -271,6 +306,26 @@ Options parse(int argc, char** argv) {
         }
     }
     if (o.dmh && o.foundationVtu) throw std::invalid_argument("select --dmh or --foundation-vtu");
+    if (!o.medialPoints.empty()) {
+        if (!o.featureSizing) throw std::invalid_argument("--medial-points requires --feature-size");
+        namespace fs = std::filesystem;
+        const fs::path path(o.medialPoints);
+        if (path.extension() != ".vtp") throw std::invalid_argument("--medial-points requires a .vtp path");
+        if (!path.parent_path().empty() && !fs::is_directory(path.parent_path())) {
+            throw std::invalid_argument("Medial points output parent does not exist");
+        }
+        const auto destination = fs::absolute(path).lexically_normal();
+        if (destination == fs::absolute(o.surfacePath).lexically_normal()) {
+            throw std::invalid_argument("Medial points path must differ from input path");
+        }
+        if (o.dmh || o.foundationVtu) {
+            const auto directory = fs::absolute(o.out).lexically_normal();
+            const auto relative = destination.lexically_relative(directory);
+            if (relative.empty() || (relative.begin() != relative.end() && *relative.begin() != "..")) {
+                throw std::invalid_argument("Medial points must be outside the Foundation output directory");
+            }
+        }
+    }
     if (o.dmh || o.foundationVtu) {
 #if !defined(MESHREFINE_FOUNDATION_EXPORT)
         throw std::invalid_argument("Foundation output mode requires the Foundation SDK at build time");
@@ -374,6 +429,11 @@ int main(int argc, char** argv) {
             } while (tree.leafCount() != previousCount);
             cutLayerStats.leafCount = tree.leafCount();
             tCutLayers = lap(mark);
+        }
+        double tMedialPoints = 0.0;
+        if (!o.medialPoints.empty()) {
+            exportMedialPoints(o.medialPoints, *field, o.sizing.layersPerGap);
+            tMedialPoints = lap(mark);
         }
         field.reset();
 
@@ -485,6 +545,7 @@ int main(int argc, char** argv) {
                 std::to_string(cutLayerStats.splitCount) + " layer/balance splits, " +
                 std::to_string(cutLayerStats.leafCount) + " leaves");
         }
+        if (!o.medialPoints.empty()) row("write medial points VTP", tMedialPoints, o.medialPoints);
         if (o.seed) {
             row("zone classification (GPU)", tZones,
                 "fluid " + std::to_string(zones.fluidCount) + ", cut " +

@@ -92,6 +92,31 @@ tests/              CTest 测试
 `contact_angle_degrees` 和 `contributes_to_gap` 列。`--size-field-csv path` 导出实际单元中心
 的目标尺寸，需同时启用 `--feature-size`。两项导出用于核对接触类别与尺寸场的对应关系。
 
+二维 `quadtree_to_vtu`、三维 `octree_to_vtu` / `octree_export_dmh` 可追加
+`--medial-points medial.vtp --feature-size`，输出经过分类筛选的中轴采样点。VTP 为
+PolyData 顶点，可直接在 ParaView 中显示并按点字段着色。导出保留 `sharp_feature`、
+`gap` 和 `uncertain`，类别为 `smooth_local` 的伪分支样本不进入该点文件。每点字段包括
+`radius`、`chord`、`contact_angle_degrees`、`classification` 和两个尺寸字段。
+
+- `feature_size` 为接触弦长除以 `gap-layers`，再限制在 `[h_min, h_b]`，表示该中轴接触
+  对表面施加的窄隙尺寸。
+- `target_size` 为中轴点位置查询得到的最终尺寸场值，包含曲率、有效窄隙及梯度约束。
+- `classification` 的数值 0、2、3 分别表示待判、锐角/锐边、窄隙。
+
+二维点的 z 坐标为 0，同一个圆/球可能从多个发射点获得相同或接近的中轴点。输出保留
+采样关系，尚未重建中轴连线或面。该参数独立于网格文件路径，Foundation 导出模式下需
+将 VTP 放在 Foundation 输出目录之外的现有目录中。
+
+```bash
+./build-release/quadtree_to_vtu --geometry outline.xy \
+  --domain 0 0 1 1 --root 0.5 0.5 --level 5 --seed 0.05 0.05 \
+  --feature-size --medial-points medial2d.vtp --out mesh2d
+
+./build-release/octree_to_vtu --stl surface.stl \
+  --domain -4 -4 -2 4 4 2 --root 1 1 0.5 --level 6 --seed -3.8 -3.8 -1.8 \
+  --feature-size --medial-points medial3d.vtp --out mesh3d
+```
+
 CUT 单元查询裁剪到单元内部的三角面尺寸最小值及八角点的场值，非 CUT 单元查询中心。以最长边满足目标尺寸为停止条件，GPU 波前同时传播普通面邻接 2:1 和 CUT 面／边邻接约束。指定的局部加密区可与该模式叠加，其层级须在全局上限内。STL/VTU 读入仍在主机，新几何计算与查询复用设备上的三角面和 LBVH。
 
 三维入口 `octree_to_vtu` 和 `octree_export_dmh` 支持 `--cut-layers N`。以 CUT 为第 0 层，

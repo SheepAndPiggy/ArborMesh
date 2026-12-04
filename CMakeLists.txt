@@ -92,6 +92,7 @@ if(BUILD_TESTING)
     endif()
     foreach(test_name
         vtu_reader_test:tests/VtuReaderTest.cpp
+        medial_points_test:tests/MedialPointsTest.cpp
         quadtree_test:tests/QuadTreeTest.cu
         stl_reader_test:tests/StlReaderTest.cpp
         surface_mesh_test:tests/SurfaceMeshTest.cpp

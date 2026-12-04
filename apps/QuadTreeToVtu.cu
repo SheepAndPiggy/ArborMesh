@@ -1,5 +1,6 @@
 #include "Mesh2D.hpp"
 #include "SurfaceQueries2D.cuh"
+#include "MedialPointsWriter.hpp"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
@@ -16,7 +17,7 @@ __global__ void sampleSizes(mesh2d::SizeFieldView field, const mesh2d::Vec2* poi
     if (i < count) values[i] = mesh2d::fieldAt(field, points[i]);
 }
 struct Options {
-    std::string geometry, output, medialOutput, sizeOutput;
+    std::string geometry, output, medialOutput, sizeOutput, medialPoints;
     quadtree::Domain domain;
     mesh2d::Vec2 root, seed;
     quadtree::Level level = 1;
@@ -32,6 +33,7 @@ void usage() {
                  "  [--circle-points N] [--sharp-angle degrees] [--wall-distance] [--tecplot]\n"
                  "  [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
                  "  [--medial-axis-csv path]  export sampled circle centers and contacts\n"
+                 "  [--medial-points path.vtp]  export retained medial points and sizes (requires --feature-size)\n"
                  "  [--size-field-csv path]  export cell-center target sizes (requires --feature-size)\n"
                  "  [--region-box xmin ymin xmax ymax L surface|volume]\n"
                  "  [--region-circle x y radius L surface|volume]\n"
@@ -74,6 +76,7 @@ Options parse(int argc, char** argv) {
         if (option == "--geometry") o.geometry = token();
         else if (option == "--out") o.output = token();
         else if (option == "--medial-axis-csv") o.medialOutput = token();
+        else if (option == "--medial-points") o.medialPoints = token();
         else if (option == "--size-field-csv") o.sizeOutput = token();
         else if (option == "--domain") { o.domain.min = point(); o.domain.max = point(); domain = true; }
         else if (option == "--root") { o.root = point(); root = true; }
@@ -111,6 +114,20 @@ Options parse(int argc, char** argv) {
     }
     if (!o.sizeOutput.empty() && !o.feature) {
         throw std::invalid_argument("--size-field-csv requires --feature-size");
+    }
+    if (!o.medialPoints.empty()) {
+        if (!o.feature) throw std::invalid_argument("--medial-points requires --feature-size");
+        const std::filesystem::path path(o.medialPoints);
+        if (path.extension() != ".vtp") throw std::invalid_argument("--medial-points requires a .vtp path");
+        if (!path.parent_path().empty() && !std::filesystem::is_directory(path.parent_path())) {
+            throw std::invalid_argument("Medial points output parent does not exist");
+        }
+        const auto destination = std::filesystem::absolute(path).lexically_normal();
+        for (const auto& other : {o.geometry, o.medialOutput, o.sizeOutput}) {
+            if (!other.empty() && destination == std::filesystem::absolute(other).lexically_normal()) {
+                throw std::invalid_argument("Medial points path must differ from input and CSV paths");
+            }
+        }
     }
     if (!(o.domain.max.x > o.domain.min.x && o.domain.max.y > o.domain.min.y && o.root.x > 0 && o.root.y > 0)) {
         throw std::invalid_argument("Domain extents and root sizes must be positive");
@@ -176,8 +193,11 @@ int main(int argc, char** argv) {
             output.close();
             if (!output) throw std::runtime_error("Failed writing size output: " + options.sizeOutput);
         }
+        std::vector<mesh2d::MedialSample> samples;
+        if (!options.medialOutput.empty() || !options.medialPoints.empty()) {
+            samples = mesh2d::computeMedialSamples(surface, options.field);
+        }
         if (!options.medialOutput.empty()) {
-            const auto samples = mesh2d::computeMedialSamples(surface, options.field);
             std::ofstream output(options.medialOutput);
             if (!output) throw std::runtime_error("Cannot open medial output: " + options.medialOutput);
             output << std::setprecision(17)
@@ -193,6 +213,29 @@ int main(int argc, char** argv) {
             output.close();
             if (!output) throw std::runtime_error("Failed writing medial output: " + options.medialOutput);
             std::cout << "medial samples " << samples.size() << '\n';
+        }
+        if (!options.medialPoints.empty()) {
+            std::vector<medial::Point> points;
+            std::vector<mesh2d::Vec2> centers;
+            const auto view = field->view();
+            for (const auto& sample : samples) {
+                if (sample.classification == medial::ContactClass::SmoothLocal) continue;
+                const double size = std::clamp(sample.chord / options.field.layersPerGap, view.hMin, view.hMax);
+                points.push_back({{sample.center.x, sample.center.y, 0}, sample.radius, sample.chord,
+                                  size, 0, sample.contactAngleDegrees, sample.classification});
+                centers.push_back(sample.center);
+            }
+            if (!centers.empty()) {
+                gpu::DeviceArray<mesh2d::Vec2> deviceCenters;
+                deviceCenters.upload(centers);
+                gpu::DeviceArray<double> sizes(centers.size());
+                sampleSizes<<<(centers.size() + 255) / 256, 256>>>(view, deviceCenters.data(), centers.size(), sizes.data());
+                gpu::check(cudaGetLastError(), "sample 2D medial point sizes");
+                const auto values = sizes.download();
+                for (std::size_t i = 0; i < points.size(); ++i) points[i].targetSize = values[i];
+            }
+            medial::writePointsVtp(options.medialPoints, points);
+            std::cout << "retained medial points " << points.size() << '\n';
         }
         const auto end = std::chrono::steady_clock::now();
         auto seconds = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
