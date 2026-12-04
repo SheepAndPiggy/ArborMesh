@@ -11,7 +11,12 @@
 namespace mesh2d {
 struct Vec2 { double x = 0, y = 0; };
 struct Box { Vec2 lo, hi; };
-struct Segment { Vec2 a, b; double h0 = 0, h1 = 0; Vec2 before, after; };
+struct Segment {
+    Vec2 a, b;
+    double h0 = 0, h1 = 0;
+    Vec2 before, after;
+    int previous = -1, next = -1, ring = -1;
+};
 struct Geometry { std::vector<std::vector<Vec2>> loops; };
 MESH2D_HD Vec2 operator+(Vec2 a, Vec2 b) { return {a.x + b.x, a.y + b.y}; }
 MESH2D_HD Vec2 operator-(Vec2 a, Vec2 b) { return {a.x - b.x, a.y - b.y}; }

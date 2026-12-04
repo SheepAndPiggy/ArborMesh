@@ -33,7 +33,7 @@ __global__ void applyMedialContacts(const MedialBall* balls, int n, double hMin,
     }
     for (int side = 0; side < 2; ++side) {
         const auto& ball = balls[2ull * i + side];
-        if (ball.contact < 0) {
+        if (ball.contact < 0 || ball.classification == medial::ContactClass::SmoothLocal) {
             continue;
         }
         const double h = fmax(hMin, fmin(hMax, ball.contactDistance / layers));
@@ -81,11 +81,13 @@ SizeField::SizeField(const surface::SurfaceData& surface, double hMin, double hM
     sharpEdges_.resizeDiscard(n);
     nodeMin_.resizeDiscard(surface.nodeCount());
     gapH_.resizeDiscard(n);
+    gpu::DeviceArray<FaceAdjacency> adjacency(n);
     computeCurvature(bvh_, options.sharpAngleDegrees, options.pointsPerCircle, hMin, hMax,
-                     curvatureH_.data(), sharpEdges_.data());
+                     curvatureH_.data(), sharpEdges_.data(), adjacency.data());
     // A short chord can belong to an arbitrarily large tangent ball. A
     // radius cap derived from hMax would discard valid gap constraints.
-    computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data());
+    computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data(),
+                       adjacency.data(), options.sharpAngleDegrees);
     gpu::DeviceArray<int> parent(surface.nodeCount()), arrivals(n - 1);
     arrivals.fillBytes(0);
     const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);

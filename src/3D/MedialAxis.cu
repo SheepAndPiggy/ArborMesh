@@ -1,4 +1,5 @@
 #include "MedialAxis.hpp"
+#include "SurfaceCurvature.hpp"
 
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -204,6 +205,162 @@ __device__ MedialBall shrink(surface::LbvhView bvh, int anchor, const Frame& fra
     return {{c.x, c.y, c.z}, best, witness, contactDistance};
 }
 
+__device__ double3 faceNormal(const TriangleD& tri) {
+    const double3 a = sub(load(tri.v[1]), load(tri.v[0]));
+    const double3 b = sub(load(tri.v[2]), load(tri.v[0]));
+    const double extent = fmax(fmax(fabs(a.x), fmax(fabs(a.y), fabs(a.z))),
+                               fmax(fabs(b.x), fmax(fabs(b.y), fabs(b.z))));
+    if (!(extent > 0)) return {};
+    const double3 n = cross(scale(a, 1 / extent), scale(b, 1 / extent));
+    const double length = sqrt(dot(n,n));
+    return length > 0 ? scale(n, 1 / length) : double3{};
+}
+
+__device__ medial::ContactClass classifyContact(surface::LbvhView bvh,
+                                                const FaceAdjacency* adjacency,
+                                                int anchor, int witness,
+                                                double contactAngle, double chord,
+                                                const double center[3], double sharpAngle) {
+    constexpr int budget = 64;
+    int faces[budget], depth[budget];
+    double largestTurn[budget], pathLength[budget];
+    double3 pathPoint[budget];
+    pathPoint[0] = {};
+    for (int corner = 0; corner < 3; ++corner)
+        pathPoint[0] = add(pathPoint[0],scale(load(bvh.triangles[anchor].v[corner]),1./3));
+    faces[0] = anchor;
+    depth[0] = 0;
+    largestTurn[0] = 0;
+    pathLength[0] = 0;
+    int count = 1, target = -1;
+    bool incomplete = false, abnormal = false;
+    for (int head = 0; head < count; ++head) {
+        if (depth[head] == medial::kLocalHops) continue;
+        const auto& links = adjacency[faces[head]];
+        for (int e = 0; e < 3; ++e) {
+            const int neighbor = links.neighbor[e];
+            if (neighbor < 0) { incomplete = true; abnormal |= neighbor == -2; continue; }
+            int known = 0;
+            while (known < count && faces[known] != neighbor) ++known;
+            if (known < count) {
+                // All shortest local routes must be smooth. A sharp edge on
+                // an alternative shortest route keeps the constraint.
+                if (depth[known] == depth[head] + 1)
+                    largestTurn[known] = fmax(largestTurn[known],
+                        fmax(largestTurn[head],links.turnDegrees[e]));
+                continue;
+            }
+            if (count == budget) return medial::ContactClass::Uncertain;
+            faces[count] = neighbor;
+            depth[count] = depth[head] + 1;
+            largestTurn[count] = fmax(largestTurn[head], links.turnDegrees[e]);
+            const auto& current = bvh.triangles[faces[head]];
+            const double3 edgeStart = load(current.v[e]);
+            const double3 edge = sub(load(current.v[(e+1)%3]),edgeStart);
+            const double t = fmin(1.,fmax(0.,dot(sub(pathPoint[head],edgeStart),edge)/dot(edge,edge)));
+            pathPoint[count] = add(edgeStart,scale(edge,t));
+            const double3 step = sub(pathPoint[head],pathPoint[count]);
+            pathLength[count] = pathLength[head] + sqrt(dot(step,step));
+            if (neighbor == witness) target = count;
+            ++count;
+        }
+    }
+    if (target < 0) return abnormal ? medial::ContactClass::Uncertain : medial::ContactClass::Gap;
+    if (largestTurn[target] > sharpAngle + 1e-10) return medial::ContactClass::SharpFeature;
+    double witnessPoint[3];
+    surface::closestPointOnTriangle(bvh.triangles[witness],center,witnessPoint);
+    const double3 finalStep = sub(load(witnessPoint),pathPoint[target]);
+    if (incomplete || pathLength[target] + sqrt(dot(finalStep,finalStep)) > 4 * chord ||
+        !(contactAngle < medial::kSmallContactDegrees) ||
+        largestTurn[target] > medial::kSmoothTurnDegrees + 1e-10)
+        return medial::ContactClass::Uncertain;
+
+    const double3 na = faceNormal(bvh.triangles[anchor]);
+    const double3 nb = faceNormal(bvh.triangles[witness]);
+    const double3 delta = sub(nb,na);
+    const double delta2 = dot(delta,delta);
+    // A single shallow crease has only two normal directions. Require smooth
+    // continuing rotation beyond both contact planes in the reachable patch.
+    if (!(delta2 > 1e-16)) return medial::ContactClass::Uncertain;
+    bool before = false, after = false;
+    for (int i = 1; i < count; ++i) {
+        if (largestTurn[i] > medial::kSmoothTurnDegrees + 1e-10) continue;
+        const double3 n = faceNormal(bvh.triangles[faces[i]]);
+        const double3 offset = sub(n,na);
+        const double position = dot(offset,delta) / delta2;
+        const double3 transverse = sub(offset, scale(delta,position));
+        // Curved continuation may depart slightly from the chord in normal
+        // space. A large unrelated fold is insufficient evidence of smoothness.
+        if (dot(transverse,transverse) > 0.04 * delta2) continue;
+        before |= position < -0.1;
+        after |= position > 1.1;
+    }
+    return before && after ? medial::ContactClass::SmoothLocal : medial::ContactClass::Uncertain;
+}
+
+// A selected smooth contact can tie a second constraint. Keep the sample
+// whenever another tangent feature lacks the same local smooth evidence.
+__device__ bool hasOtherConstraint(surface::LbvhView bvh, const FaceAdjacency* adjacency,
+                                   int anchor, const MedialBall& ball, double sharpAngle) {
+    const auto& tri = bvh.triangles[anchor];
+    double3 origin{};
+    for (int c = 0; c < 3; ++c) origin = add(origin,scale(load(tri.v[c]),1./3));
+    double q[3];
+    if (surface::closestPointOnTriangle(bvh.triangles[ball.contact],ball.center,q) !=
+        surface::FeatureFace)
+        return true;
+    const double tolerance = 128 * DBL_EPSILON * (ball.radius +
+        fmax(fabs(ball.center[0]),fmax(fabs(ball.center[1]),fabs(ball.center[2]))));
+    const double reach = ball.radius + tolerance;
+    int stack[surface::kLbvhStackSize], top = 0;
+    stack[top++] = 0;
+    while (top) {
+        const int node = stack[--top];
+        const auto& box = bvh.boxes[node];
+        double distance2 = 0;
+        for (int k = 0; k < 3; ++k) {
+            const double d = fmax(0.,fmax(double(box.lo[k])-ball.center[k],
+                                          ball.center[k]-double(box.hi[k])));
+            distance2 += d*d;
+        }
+        if (distance2 > reach*reach) continue;
+        const int face = node - (bvh.triangleCount - 1);
+        if (face < 0) {
+            stack[top++] = bvh.left[node];
+            stack[top++] = bvh.right[node];
+            continue;
+        }
+        if (face == anchor || face == ball.contact) continue;
+        const int feature = surface::closestPointOnTriangle(bvh.triangles[face],ball.center,q);
+        const double3 offset = sub(load(q),load(ball.center));
+        if (sqrt(dot(offset,offset)) > reach) continue;
+        const double3 chordVector = sub(load(q),origin);
+        const double chord = sqrt(dot(chordVector,chordVector));
+        if (!(chord > tolerance) || feature != surface::FeatureFace) return true;
+        const double angle = 2 * asin(fmin(1.,0.5*chord/ball.radius)) * (180 / 3.14159265358979323846);
+        if (classifyContact(bvh,adjacency,anchor,face,angle,chord,ball.center,sharpAngle) !=
+            medial::ContactClass::SmoothLocal)
+            return true;
+    }
+    return false;
+}
+
+__global__ void classifyKernel(surface::LbvhView bvh, const FaceAdjacency* adjacency,
+                                double sharpAngle, MedialBall* balls) {
+    const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
+    if (i >= 2u * bvh.triangleCount) return;
+    auto& ball = balls[i];
+    if (ball.contact < 0) return;
+    const double ratio = fmin(1., fmax(0., 0.5 * ball.contactDistance / ball.radius));
+    ball.contactAngleDegrees = 2 * asin(ratio) * (180 / 3.14159265358979323846);
+    ball.classification = classifyContact(bvh, adjacency, i / 2, ball.contact,
+                                           ball.contactAngleDegrees, ball.contactDistance,
+                                           ball.center, sharpAngle);
+    if (ball.classification == medial::ContactClass::SmoothLocal &&
+        hasOtherConstraint(bvh,adjacency,i/2,ball,sharpAngle))
+        ball.classification = medial::ContactClass::Uncertain;
+}
+
 __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls) {
     const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
     const int face = i / 2;
@@ -246,11 +403,25 @@ __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* ball
 
 void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* balls) {
     if (bvh.triangleCount == 0) return;
-    if (!balls) throw std::invalid_argument("computeMedialAxis: missing device output");
+    gpu::DeviceArray<FaceAdjacency> adjacency(bvh.triangleCount);
+    computeFaceAdjacency(bvh, adjacency.data());
+    computeMedialAxis(bvh, radiusCap, balls, adjacency.data(), 45.0);
+}
+
+void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* balls,
+                       const FaceAdjacency* adjacency, double sharpAngleDegrees) {
+    if (bvh.triangleCount == 0) return;
+    if (!balls || !adjacency || !(sharpAngleDegrees >= 0 && sharpAngleDegrees <= 180))
+        throw std::invalid_argument("computeMedialAxis: invalid output, adjacency or sharp angle");
     constexpr unsigned block = 128;
     const unsigned count = 2u * bvh.triangleCount;
+    // Host downloads include struct padding around the classification enum.
+    gpu::check(cudaMemset(balls, 0, static_cast<std::size_t>(count) * sizeof(MedialBall)),
+               "initialize medial records");
     medialKernel<<<(count + block - 1) / block, block>>>(bvh, radiusCap, balls);
     gpu::check(cudaGetLastError(), "medialKernel");
+    classifyKernel<<<(count + block - 1) / block, block>>>(bvh, adjacency, sharpAngleDegrees, balls);
+    gpu::check(cudaGetLastError(), "classify medial contacts");
 }
 
 }  // namespace feature

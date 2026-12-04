@@ -93,6 +93,50 @@ __global__ void makeEdgeKeys(const int* vertex, const Frame* frames, int count, 
     keys[i] = frames[i / 3].scale ? (EdgeKey(min(a, b)) << 32) | EdgeKey(max(a, b)) : invalidEdge;
 }
 
+// Shared exact coordinate welding and edge sorting for curvature and medial
+// classification. SizeField requests adjacency during its curvature pass.
+void prepareTopology(surface::LbvhView bvh, gpu::DeviceArray<Frame>& frames,
+                     gpu::DeviceArray<int>& vertex, gpu::DeviceArray<int>& order,
+                     gpu::DeviceArray<int>& groups, gpu::DeviceArray<EdgeKey>& keys) {
+    const int nt = bvh.triangleCount, nc = 3 * nt;
+    const int tb = 1 + (nt - 1) / blockSize, cb = 1 + (nc - 1) / blockSize;
+    buildFrames<<<tb, blockSize>>>(bvh.triangles, nt, frames.data());
+    thrust::sequence(thrust::device, order.data(), order.data() + nc);
+    PositionLess less{bvh.triangles};
+    thrust::sort(thrust::device, order.data(), order.data() + nc, less);
+    markVertexStarts<<<cb, blockSize>>>(less, order.data(), nc, groups.data());
+    thrust::inclusive_scan(thrust::device, groups.data(), groups.data() + nc, groups.data(),
+                           thrust::maximum<int>{});
+    labelVertices<<<cb, blockSize>>>(order.data(), groups.data(), nc, vertex.data());
+    thrust::sequence(thrust::device, order.data(), order.data() + nc);
+    makeEdgeKeys<<<cb, blockSize>>>(vertex.data(), frames.data(), nc, keys.data());
+    thrust::sort_by_key(thrust::device, keys.data(), keys.data() + nc, order.data());
+}
+
+__global__ void extractAdjacency(const EdgeKey* keys, const int* order, const int* vertex,
+                                 const Frame* frames, int count, FaceAdjacency* adjacency) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const int a = order[i], e = a % 3;
+    auto& face = adjacency[a / 3];
+    face.neighbor[e] = -2;
+    face.turnDegrees[e] = 0;
+    if (keys[i] == invalidEdge) return;
+    const bool prev = i > 0 && keys[i - 1] == keys[i];
+    const bool next = i + 1 < count && keys[i + 1] == keys[i];
+    if (!prev && !next) { face.neighbor[e] = -1; return; }
+    if ((prev && next) || (i >= 2 && keys[i-2] == keys[i]) ||
+        (i + 2 < count && keys[i+2] == keys[i])) return;
+    const int b = order[prev ? i-1 : i+1];
+    // Consistent winding traverses a manifold edge in opposite directions.
+    if (a / 3 == b / 3 || vertex[a] != vertex[nextCorner(b)] ||
+        vertex[nextCorner(a)] != vertex[b]) return;
+    const Vec na = frames[a / 3].n, nb = frames[b / 3].n;
+    const Vec axis = cross(na, nb);
+    face.neighbor[e] = b / 3;
+    face.turnDegrees[e] = atan2(sqrt(dot(axis,axis)), dot(na,nb)) * (180 / pi);
+}
+
 // Join corner components across smooth edges only. Linking the higher root to
 // the lower root keeps concurrent unions acyclic and yields a canonical fan ID.
 __device__ void join(int* parent, int a, int b) {
@@ -249,7 +293,8 @@ __global__ void packEdges(const unsigned char* flags, int count, unsigned char* 
 }  // namespace
 
 void computeCurvature(surface::LbvhView bvh, double sharpAngleDegrees, double pointsPerCircle,
-                      double hMin, double hMax, double* cornerH, unsigned char* sharpEdges) {
+                      double hMin, double hMax, double* cornerH, unsigned char* sharpEdges,
+                      FaceAdjacency* adjacency) {
     int nt = bvh.triangleCount;
     if (nt < 0 || nt > INT_MAX / 3) throw std::invalid_argument("unsupported curvature triangle count");
     if (!nt) return;
@@ -261,24 +306,16 @@ void computeCurvature(surface::LbvhView bvh, double sharpAngleDegrees, double po
     }
     int nc = 3 * nt, tb = 1 + (nt - 1) / blockSize, cb = 1 + (nc - 1) / blockSize;
     gpu::DeviceArray<Frame> frames(nt);
-    buildFrames<<<tb, blockSize>>>(bvh.triangles, nt, frames.data());
     gpu::DeviceArray<int> vertex(nc), order(nc), fan(nc), fanKeys(nc), sharpVertex(nc);
-    thrust::sequence(thrust::device, order.data(), order.data() + nc);
-    PositionLess less{bvh.triangles};
-    thrust::sort(thrust::device, order.data(), order.data() + nc, less);
-    markVertexStarts<<<cb, blockSize>>>(less, order.data(), nc, fanKeys.data());
-    thrust::inclusive_scan(thrust::device, fanKeys.data(), fanKeys.data() + nc, fanKeys.data(),
-                           thrust::maximum<int>{});
-    labelVertices<<<cb, blockSize>>>(order.data(), fanKeys.data(), nc, vertex.data());
+    gpu::DeviceArray<EdgeKey> keys(nc);
+    prepareTopology(bvh, frames, vertex, order, fanKeys, keys);
+    if (adjacency) extractAdjacency<<<cb, blockSize>>>(keys.data(), order.data(), vertex.data(),
+                                                      frames.data(), nc, adjacency);
     sharpVertex.fillBytes(0);
     {
-        gpu::DeviceArray<EdgeKey> keys(nc);
         gpu::DeviceArray<int> parent(nc);
         gpu::DeviceArray<unsigned char> flags(nc);
-        thrust::sequence(thrust::device, order.data(), order.data() + nc);
         thrust::sequence(thrust::device, parent.data(), parent.data() + nc);
-        makeEdgeKeys<<<cb, blockSize>>>(vertex.data(), frames.data(), nc, keys.data());
-        thrust::sort_by_key(thrust::device, keys.data(), keys.data() + nc, order.data());
         classifyEdges<<<cb, blockSize>>>(keys.data(), order.data(), vertex.data(), frames.data(), nc,
                                          sharpAngleDegrees * (pi / 180), parent.data(),
                                          sharpVertex.data(), flags.data());
@@ -300,6 +337,21 @@ void computeCurvature(surface::LbvhView bvh, double sharpAngleDegrees, double po
                                 hMax, cornerH);
     gpu::check(cudaGetLastError(), "surface curvature sizing");
     gpu::check(cudaStreamSynchronize(0), "surface curvature execution");
+}
+
+void computeFaceAdjacency(surface::LbvhView bvh, FaceAdjacency* adjacency) {
+    const int nt = bvh.triangleCount;
+    if (nt < 0 || nt > INT_MAX / 3 || (nt && (!bvh.triangles || !adjacency)))
+        throw std::invalid_argument("invalid face adjacency arguments");
+    if (!nt) return;
+    const int nc = 3 * nt, cb = 1 + (nc - 1) / blockSize;
+    gpu::DeviceArray<Frame> frames(nt);
+    gpu::DeviceArray<int> vertex(nc), order(nc), groups(nc);
+    gpu::DeviceArray<EdgeKey> keys(nc);
+    prepareTopology(bvh, frames, vertex, order, groups, keys);
+    extractAdjacency<<<cb, blockSize>>>(keys.data(), order.data(), vertex.data(), frames.data(),
+                                       nc, adjacency);
+    gpu::check(cudaGetLastError(), "medial face adjacency");
 }
 
 }  // namespace feature

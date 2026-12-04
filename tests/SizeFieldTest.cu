@@ -68,9 +68,54 @@ void testOffNormalContactSize() {
         near(gaps[anchor], std::hypot(1.0, height) / 4.0);
     }
 }
+void testSmoothContactsDoNotContribute() {
+    mesh::Geometry geom;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr int panels = 240, rows = 12;
+    double theta[panels + 1]{};
+    for (int i = 0; i < panels; ++i) theta[i+1] = theta[i] + (i % 2 ? 1.8 : 0.2)*2*pi/panels;
+    auto point = [&](int i, int row) {
+        const double a = i == panels ? 0 : theta[i];
+        return mesh::Vec3d{std::cos(a),std::sin(a),0.05*row};
+    };
+    auto append = [&](mesh::Vec3d a, mesh::Vec3d b, mesh::Vec3d c) {
+        const auto first = static_cast<mesh::VertexID>(geom.positions.size());
+        geom.positions.insert(geom.positions.end(), {a,b,c});
+        geom.triangles.push_back({first,first+1,first+2});
+    };
+    for (int row = 0; row < rows; ++row) for (int i = 0; i < panels; ++i) {
+        append(point(i,row),point(i+1,row),point(i+1,row+1));
+        append(point(i,row),point(i+1,row+1),point(i,row+1));
+    }
+    surface::SurfaceData surface(geom);
+    feature::SizeField field(surface,0.0001,0.5);
+    const auto balls = field.medialBalls().download();
+    std::vector<double> expected(geom.triangles.size(),0.5), raw = expected, actual = expected;
+    gpu::check(cudaMemcpy(actual.data(),field.view().gapH,actual.size()*sizeof(double),
+                          cudaMemcpyDeviceToHost), "read smooth contact sizes");
+    int smooth = 0;
+    for (std::size_t i = 0; i < balls.size(); ++i) {
+        const auto& ball = balls[i];
+        if (ball.contact < 0) continue;
+        const double h = std::fmax(0.0001,std::fmin(0.5,ball.contactDistance/4));
+        raw[i/2] = std::fmin(raw[i/2],h);
+        raw[ball.contact] = std::fmin(raw[ball.contact],h);
+        if (ball.classification == medial::ContactClass::SmoothLocal) { ++smooth; continue; }
+        expected[i/2] = std::fmin(expected[i/2],h);
+        expected[ball.contact] = std::fmin(expected[ball.contact],h);
+    }
+    int improved = 0;
+    for (std::size_t i = 0; i < actual.size(); ++i) {
+        near(actual[i],expected[i]);
+        improved += actual[i] > raw[i]+1e-8;
+    }
+    if (smooth < 100 || improved < 100)
+        throw std::runtime_error("smooth-cylinder filtering did not relax gap sizing");
+}
 } // namespace
 int main() {
     try {
+        testSmoothContactsDoNotContribute();
         testMedialSizeAtBothContacts();
         testOffNormalContactSize();
         mesh::Geometry geom;

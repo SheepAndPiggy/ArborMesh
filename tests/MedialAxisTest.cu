@@ -1,5 +1,6 @@
 #include "MedialAxis.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -204,10 +205,99 @@ void compareBruteForce() {
              2.e-11, "anchor-to-contact chord");
     }
 }
+void smoothCylinderClassification() {
+    mesh::Geometry g;
+    constexpr double pi = 3.14159265358979323846;
+    constexpr int panels = 240, rows = 12;
+    double theta[panels + 1]{};
+    for (int i = 0; i < panels; ++i) theta[i + 1] = theta[i] + (i % 2 ? 1.8 : 0.2) * 2*pi/panels;
+    auto point = [&](int i, int row) {
+        const double a = i == panels ? 0 : theta[i];
+        return Vec3d{std::cos(a), std::sin(a), double(row) * 0.05};
+    };
+    for (int row = 0; row < rows; ++row) for (int i = 0; i < panels; ++i) {
+        append(g, point(i,row), point(i+1,row), point(i+1,row+1));
+        append(g, point(i,row), point(i+1,row+1), point(i,row+1));
+    }
+    for (double scale : {1., 1e-5, 1e5}) {
+        auto transformed = g;
+        for (auto& p : transformed.positions) { p.x *= scale; p.y *= scale; p.z *= scale; }
+        if (scale != 1.) std::reverse(transformed.triangles.begin(),transformed.triangles.end());
+        const auto balls = sample(transformed, inf);
+        int smooth = 0;
+        for (const auto& b : balls) {
+            if (b.classification == medial::ContactClass::SmoothLocal) {
+                check(b.contact >= 0 && b.radius > 0, "filtered raw ball lost");
+                check(b.contactAngleDegrees < 10, "filtered large-angle contact");
+                ++smooth;
+            }
+        }
+        check(smooth > 100, "smooth cylinder facet contacts were not filtered");
+    }
+    // Add an independent triangle tangent to the same ball. A tie must retain
+    // the sample even if its chosen raw witness remains a smooth local face.
+    const auto original = sample(g,inf);
+    auto reordered = g;
+    std::reverse(reordered.triangles.begin(), reordered.triangles.end());
+    const auto orderOnly = sample(reordered, inf);
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        const auto j = 2 * (g.triangles.size() - 1 - i / 2) + i % 2;
+        check(original[i].classification == orderOnly[j].classification, "triangle order changed contact classification");
+    }
+    auto chosen = std::find_if(original.begin(),original.end(),[](const auto& ball) {
+        return ball.classification == medial::ContactClass::SmoothLocal;
+    });
+    check(chosen != original.end(), "no smooth sample for tie regression");
+    const std::size_t slot = static_cast<std::size_t>(chosen-original.begin());
+    auto nonmanifold = g;
+    const auto& anchor = g.triangles[slot/2];
+    append(nonmanifold,g.positions[anchor.v0],g.positions[anchor.v1],g.positions[anchor.v2]);
+    check(sample(nonmanifold,inf)[slot].classification != medial::ContactClass::SmoothLocal,
+          "nonmanifold anchor was filtered");
+    const double x = chosen->center[0], y = chosen->center[1];
+    const double z = chosen->center[2] + chosen->radius;
+    const double width = chosen->radius*0.01;
+    append(g,{x-width,y-width,z},{x+width,y-width,z},{x,y+width,z});
+    const auto tied = sample(g,inf);
+    near(tied[slot].radius,chosen->radius,chosen->radius*1e-10,"tied raw sphere radius");
+    check(tied[slot].classification != medial::ContactClass::SmoothLocal,"independent tied contact lost");
+}
+
+void creaseClassification() {
+    constexpr double pi = 3.14159265358979323846;
+    for (double angle : {3., 65.}) {
+        const double r = angle*pi/180;
+        mesh::Geometry g;
+        append(g, {0,-1,0}, {0,1,0}, {-1,0,0});
+        append(g, {0,1,0}, {0,-1,0}, {std::cos(r),0,std::sin(r)});
+        const auto balls = sample(g, inf);
+        int contacts = 0;
+        for (const auto& b : balls) if (b.contact >= 0) {
+            ++contacts;
+            const auto expected = angle > 45 ? medial::ContactClass::SharpFeature
+                                             : medial::ContactClass::Uncertain;
+            check(b.classification == expected, "crease class");
+        }
+        check(contacts > 0, "crease fixture missing contact");
+    }
+}
+
+void disconnectedSmallAngleClassification() {
+    mesh::Geometry g;
+    append(g, {-2,-1,0}, {2,-1,0}, {0,2,0});
+    append(g, {1,-100,0.001}, {1,100,0.001}, {100,0,-0.249});
+    const auto balls = sample(g, inf);
+    check(balls[0].contact >= 0, "small-angle separated contact missing");
+    check(balls[0].contactAngleDegrees < 10, "small-angle fixture angle");
+    check(balls[0].classification == medial::ContactClass::Gap, "disconnected gap filtered");
+}
 }  // namespace
 
 int main() {
     try {
+        creaseClassification();
+        disconnectedSmallAngleClassification();
+        smoothCylinderClassification();
         parallelPlates();
         almostCoplanar();
         firstContacts();

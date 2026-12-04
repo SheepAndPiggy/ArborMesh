@@ -24,6 +24,17 @@ __global__ void gather(const Segment* input, const std::uint32_t* ids, int n, Se
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) output[i] = input[ids[i]];
 }
+__global__ void invertOrder(const std::uint32_t* ids, int n, std::uint32_t* inverse) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) inverse[ids[i]] = i;
+}
+__global__ void remapNeighbors(Segment* segments, int n, const std::uint32_t* inverse) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        segments[i].previous = inverse[segments[i].previous];
+        segments[i].next = inverse[segments[i].next];
+    }
+}
 __device__ __forceinline__ int commonPrefix(
     const std::uint64_t* keys,
     int count,
@@ -135,7 +146,11 @@ SurfaceData::SurfaceData(const Geometry& geometry) : host_(validateGeometry(geom
     gpu::check(cudaGetLastError(), "2D Morton keys");
     thrust::stable_sort_by_key(thrust::device, keys.data(), keys.data() + n, ids.data());
     segments_.resizeDiscard(n);
+    segments_.fillBytes(0);
     gather<<<blocks(n), block>>>(input.data(), ids.data(), n, segments_.data());
+    gpu::DeviceArray<std::uint32_t> inverse(n);
+    invertOrder<<<blocks(n), block>>>(ids.data(), n, inverse.data());
+    remapNeighbors<<<blocks(n), block>>>(segments_.data(), n, inverse.data());
     boxes_.resizeDiscard(2 * n - 1);
     left_.resizeDiscard(n - 1); right_.resizeDiscard(n - 1);
     gpu::DeviceArray<int> parent(2 * n - 1), arrivals(n - 1);

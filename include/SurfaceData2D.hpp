@@ -1,6 +1,7 @@
 #pragma once
 #include "DeviceArray.hpp"
 #include "Geometry2D.hpp"
+#include "MedialContact.hpp"
 namespace mesh2d {
 struct SurfaceView {
     const Segment* segments = nullptr;
@@ -27,6 +28,16 @@ struct SizeFieldOptions {
     double gradation = 1.1;
     double sharpAngleDegrees = 45;
 };
+struct MedialSample {
+    Vec2 center, anchor, contact;
+    double radius = 0, chord = 0;
+    int anchorSegment = -1, contactSegment = -1, side = 0;
+    medial::ContactClass classification = medial::ContactClass::Uncertain;
+    double contactAngleDegrees = 0;
+};
+// Sample both sides of every segment using the size field's contact search.
+std::vector<MedialSample> computeMedialSamples(const SurfaceData& surface,
+                                              const SizeFieldOptions& options = {});
 struct SizeFieldView {
     SurfaceView surface;
     const Segment* sizedSegments = nullptr;

@@ -112,6 +112,25 @@ void parallelGap() {
         }
     }
     require(walls == 2, "missing gap walls");
+    const auto samples = mesh2d::computeMedialSamples(surface);
+    unsigned gapSamples = 0;
+    for (const auto& sample : samples) {
+        require(sample.radius > 0, "invalid medial radius");
+        require(std::abs(mesh2d::length(sample.center - sample.anchor) - sample.radius) < 1e-12,
+                "medial circle misses anchor");
+        require(std::abs(mesh2d::length(sample.center - sample.contact) - sample.radius) < 1e-12,
+                "medial circle misses contact");
+        require(std::abs(mesh2d::length(sample.anchor - sample.contact) - sample.chord) < 1e-12,
+                "medial contact chord differs");
+        for (const auto& segment : surface.hostSegments()) {
+            require(mesh2d::length(sample.center - mesh2d::closestPoint(segment, sample.center)) >=
+                        sample.radius - 1e-12, "medial circle contains an edge");
+        }
+        if (std::abs(sample.center.x) < 1e-12 && std::abs(sample.radius - 0.01) < 1e-12) {
+            ++gapSamples;
+        }
+    }
+    require(gapSamples == 2, "missing parallel-gap medial centers");
 }
 
 void extremeScaleDistances() {
@@ -122,6 +141,101 @@ void extremeScaleDistances() {
         require(std::abs(values[0] / size - 0.1) < 1e-12, "extreme-scale outside distance");
         require(std::abs(values[1] / size + 0.5) < 1e-12, "extreme-scale inside distance");
     }
+}
+
+void localMedialClassification() {
+    mesh2d::Geometry geometry;
+    std::vector<mesh2d::Vec2> ring;
+    const double pi = std::acos(-1.);
+    for (int i = 0; i < 128; ++i) for (double offset : {0., 0.0279}) {
+        const double a = (i + offset) * 2 * pi / 128;
+        ring.push_back({std::cos(a), std::sin(a)});
+    }
+    geometry.loops.push_back(ring);
+    mesh2d::SurfaceData surface(geometry);
+    const auto samples = mesh2d::computeMedialSamples(surface);
+    unsigned smooth = 0;
+    for (const auto& sample : samples) {
+        if (sample.contactAngleDegrees < 5) {
+            require(sample.classification == medial::ContactClass::SmoothLocal, "smooth near contact not classified");
+            ++smooth;
+        }
+        require(std::abs(mesh2d::length(sample.anchor - sample.center) - sample.radius) < 1e-12, "classified circle changed");
+    }
+    require(smooth > 0, "missing local smooth samples");
+    const auto chosen = std::find_if(samples.begin(), samples.end(), [](const auto& sample) {
+        return sample.classification == medial::ContactClass::SmoothLocal;
+    });
+    const auto inward = chosen->center * (-1 / mesh2d::length(chosen->center));
+    const mesh2d::Vec2 tangent = {-inward.y, inward.x};
+    const auto contact = chosen->center + inward * chosen->radius;
+    const double width = chosen->radius * 0.01;
+    auto tiedGeometry = geometry;
+    tiedGeometry.loops.push_back({contact - tangent * width, contact + tangent * width,
+                                  contact + inward * width});
+    mesh2d::SurfaceData tiedSurface(tiedGeometry);
+    bool tiedFound = false;
+    for (const auto& sample : mesh2d::computeMedialSamples(tiedSurface)) {
+        if (mesh2d::length(sample.anchor - chosen->anchor) < 1e-12 && sample.side == chosen->side) {
+            require(std::abs(sample.radius - chosen->radius) < 1e-12, "tied circle radius changed");
+            require(sample.classification != medial::ContactClass::SmoothLocal, "independent tied contact discarded");
+            tiedFound = true;
+        }
+    }
+    require(tiedFound, "missing independent tied circle");
+    mesh2d::SizeField field(surface, 0.0001, 1.0);
+    std::vector<mesh2d::Segment> sizes(surface.view().count);
+    gpu::check(cudaMemcpy(sizes.data(), field.view().sizedSegments, sizes.size() * sizeof(mesh2d::Segment),
+                          cudaMemcpyDeviceToHost), "read filtered sizes");
+    for (const auto& segment : sizes) require(segment.h0 > 0.1 && segment.h1 > 0.1, "local chord still limits field");
+
+    mesh2d::SurfaceData corner({{{{0, 0}, {.001, 0}, {0, .001}}}});
+    for (const auto& sample : mesh2d::computeMedialSamples(corner)) {
+        require(sample.classification == medial::ContactClass::SharpFeature, "real sharp corner filtered");
+    }
+    mesh2d::SurfaceData shallow({{{{-1, 0}, {-.001, 0}, {0, 0}, {.001, .00004},
+                                   {1, .04}, {1, 2}, {-1, 2}}}});
+    bool uncertain = false;
+    for (const auto& sample : mesh2d::computeMedialSamples(shallow)) {
+        if (sample.contactAngleDegrees < 5 && sample.radius < 1) {
+            require(sample.classification == medial::ContactClass::Uncertain, "isolated shallow crease discarded");
+            uncertain = true;
+        }
+    }
+    require(uncertain, "missing shallow crease contact");
+    for (double scale : {0.01, 100.}) {
+        auto transformed = geometry;
+        auto& points = transformed.loops[0];
+        std::reverse(points.begin(), points.end());
+        for (auto& p : points) p = p * scale;
+        mesh2d::SurfaceData reordered(transformed);
+        unsigned filtered = 0;
+        for (const auto& sample : mesh2d::computeMedialSamples(reordered)) {
+            filtered += sample.classification == medial::ContactClass::SmoothLocal;
+        }
+        require(filtered == smooth, "smooth classification depends on units or winding");
+    }
+    mesh2d::SurfaceData gap({{{{-1, -1}, {-.01, -1}, {-.01, 1}, {-1, 1}},
+                              {{.01, -1}, {1, -1}, {1, 1}, {.01, 1}}}});
+    bool oppositeWalls = false;
+    for (const auto& sample : mesh2d::computeMedialSamples(gap)) {
+        if (std::abs(sample.radius - .01) < 1e-12) {
+            require(sample.classification == medial::ContactClass::Gap, "disconnected narrow gap filtered");
+            oppositeWalls = true;
+        }
+    }
+    require(oppositeWalls, "missing opposite-wall gap sample");
+    mesh2d::Geometry remote{{{{0, 0}, {.6, 0}, {1, 0}, {1, .05}, {.8, .05},
+                              {.6, .05}, {.4, .05}, {.2, .05}, {0, .05}}}};
+    mesh2d::SurfaceData remoteSurface(remote);
+    bool remoteGap = false;
+    for (const auto& sample : mesh2d::computeMedialSamples(remoteSurface)) {
+        if (std::abs(sample.radius - .025) < 1e-12 && std::abs(sample.anchor.x - .3) < 1e-12) {
+            require(sample.classification == medial::ContactClass::Gap, "topologically remote same-ring gap filtered");
+            remoteGap = true;
+        }
+    }
+    require(remoteGap, "missing remote same-ring sample");
 }
 
 void cutLevelLayers() {
@@ -271,6 +385,7 @@ int main() {
         holesAndValidation();
         parallelGap();
         extremeScaleDistances();
+        localMedialClassification();
         cutLevelLayers();
         fieldAndBvhOracle();
         for (std::uint32_t x : {0u, 1u, 1023u, 0x7fffffffu}) {

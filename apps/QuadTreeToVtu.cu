@@ -1,14 +1,22 @@
 #include "Mesh2D.hpp"
+#include "SurfaceQueries2D.cuh"
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <limits>
 
 namespace {
+__global__ void sampleSizes(mesh2d::SizeFieldView field, const mesh2d::Vec2* points,
+                            std::size_t count, double* values) {
+    const std::size_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) values[i] = mesh2d::fieldAt(field, points[i]);
+}
 struct Options {
-    std::string geometry, output;
+    std::string geometry, output, medialOutput, sizeOutput;
     quadtree::Domain domain;
     mesh2d::Vec2 root, seed;
     quadtree::Level level = 1;
@@ -23,6 +31,8 @@ void usage() {
                  "  [--feature-size] [--gradation A] [--gap-layers N]\n"
                  "  [--circle-points N] [--sharp-angle degrees] [--wall-distance] [--tecplot]\n"
                  "  [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
+                 "  [--medial-axis-csv path]  export sampled circle centers and contacts\n"
+                 "  [--size-field-csv path]  export cell-center target sizes (requires --feature-size)\n"
                  "  [--region-box xmin ymin xmax ymax L surface|volume]\n"
                  "  [--region-circle x y radius L surface|volume]\n"
                  "Geometry has x y pairs, one closed ring per blank-line-separated block.\n"
@@ -63,6 +73,8 @@ Options parse(int argc, char** argv) {
         const auto option = token();
         if (option == "--geometry") o.geometry = token();
         else if (option == "--out") o.output = token();
+        else if (option == "--medial-axis-csv") o.medialOutput = token();
+        else if (option == "--size-field-csv") o.sizeOutput = token();
         else if (option == "--domain") { o.domain.min = point(); o.domain.max = point(); domain = true; }
         else if (option == "--root") { o.root = point(); root = true; }
         else if (option == "--seed") { o.seed = point(); seed = true; }
@@ -97,6 +109,9 @@ Options parse(int argc, char** argv) {
     if (o.geometry.empty() || o.output.empty() || !domain || !root || !seed || !level) {
         throw std::invalid_argument("Required options: --geometry --domain --root --level --seed --out");
     }
+    if (!o.sizeOutput.empty() && !o.feature) {
+        throw std::invalid_argument("--size-field-csv requires --feature-size");
+    }
     if (!(o.domain.max.x > o.domain.min.x && o.domain.max.y > o.domain.min.y && o.root.x > 0 && o.root.y > 0)) {
         throw std::invalid_argument("Domain extents and root sizes must be positive");
     }
@@ -122,10 +137,12 @@ int main(int argc, char** argv) {
         mesh2d::SurfaceData surface(geometry);
         quadtree::QuadTreeData tree(options.domain, options.root);
         const auto buildEnd = std::chrono::steady_clock::now();
+        std::unique_ptr<mesh2d::SizeField> field;
         if (options.feature) {
             const double hMax = std::max(tree.grid().rootSize.x, tree.grid().rootSize.y);
-            mesh2d::SizeField field(surface, std::ldexp(hMax, 1 - options.level), hMax, options.field);
-            tree.refineToSizeField(surface, field, options.level);
+            field = std::make_unique<mesh2d::SizeField>(
+                surface, std::ldexp(hMax, 1 - options.level), hMax, options.field);
+            tree.refineToSizeField(surface, *field, options.level);
         } else tree.refineToSurface(surface, options.level);
         if (!options.regions.empty()) tree.refineRegions(surface, options.regions);
         tree.refineCutLayers(surface, options.cutLayers);
@@ -137,6 +154,46 @@ int main(int argc, char** argv) {
         const auto distanceEnd = std::chrono::steady_clock::now();
         mesh.writeVtu(options.output + ".vtu");
         if (options.tecplot) mesh.writeTecplot(options.output + ".dat");
+        if (!options.sizeOutput.empty()) {
+            std::vector<mesh2d::Vec2> centers;
+            centers.reserve(mesh.quads.size());
+            for (const auto& quad : mesh.quads) {
+                centers.push_back(mesh.points[quad[0]] * 0.5 + mesh.points[quad[2]] * 0.5);
+            }
+            gpu::DeviceArray<mesh2d::Vec2> deviceCenters;
+            deviceCenters.upload(centers);
+            gpu::DeviceArray<double> values(centers.size());
+            sampleSizes<<<(centers.size() + 255) / 256, 256>>>(
+                field->view(), deviceCenters.data(), centers.size(), values.data());
+            gpu::check(cudaGetLastError(), "sample 2D cell-center sizes");
+            const auto sizes = values.download();
+            std::ofstream output(options.sizeOutput);
+            if (!output) throw std::runtime_error("Cannot open size output: " + options.sizeOutput);
+            output << std::setprecision(17) << "cell_id,center_x,center_y,target_size\n";
+            for (std::size_t i = 0; i < centers.size(); ++i) {
+                output << i << ',' << centers[i].x << ',' << centers[i].y << ',' << sizes[i] << '\n';
+            }
+            output.close();
+            if (!output) throw std::runtime_error("Failed writing size output: " + options.sizeOutput);
+        }
+        if (!options.medialOutput.empty()) {
+            const auto samples = mesh2d::computeMedialSamples(surface, options.field);
+            std::ofstream output(options.medialOutput);
+            if (!output) throw std::runtime_error("Cannot open medial output: " + options.medialOutput);
+            output << std::setprecision(17)
+                   << "center_x,center_y,radius,anchor_x,anchor_y,contact_x,contact_y,chord,anchor_segment,contact_segment,side,classification,contact_angle_degrees,contributes_to_gap\n";
+            for (const auto& sample : samples) {
+                output << sample.center.x << ',' << sample.center.y << ',' << sample.radius << ','
+                       << sample.anchor.x << ',' << sample.anchor.y << ','
+                       << sample.contact.x << ',' << sample.contact.y << ',' << sample.chord << ','
+                       << sample.anchorSegment << ',' << sample.contactSegment << ',' << sample.side << ','
+                       << medial::contactClassName(sample.classification) << ',' << sample.contactAngleDegrees << ','
+                       << (sample.classification != medial::ContactClass::SmoothLocal) << '\n';
+            }
+            output.close();
+            if (!output) throw std::runtime_error("Failed writing medial output: " + options.medialOutput);
+            std::cout << "medial samples " << samples.size() << '\n';
+        }
         const auto end = std::chrono::steady_clock::now();
         auto seconds = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
         std::cout << "cells " << mesh.quads.size() << ", points " << mesh.points.size()
