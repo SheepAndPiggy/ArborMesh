@@ -47,13 +47,13 @@ struct Background {
     std::size_t cut = 0;
 };
 
-// Accumulate times over all passes (including partial-face repair).
+// Accumulate stage times, including any near-wall repair at DMH export.
 struct Timings {
     double index = 0, refinement = 0, balance = 0, adjacency = 0;
     double zones = 0, coverage = 0, compact = 0;
     double topology = 0, donors = 0, nativeWrite = 0, vtu = 0;
     unsigned partitions = 0, peakReceivers = 0;
-    std::size_t partialSplits = 0;
+    std::size_t mixedFaces = 0;
     std::size_t covered = 0, links = 0, repairedBlocks = 0, nearCells = 0;
 };
 

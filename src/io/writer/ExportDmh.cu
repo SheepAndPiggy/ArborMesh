@@ -125,9 +125,10 @@ Context makeContext() {
 
 // The IBM path uses the full tree. OverSet retains the original tree for
 // neighbor lookup, but point IDs and handles use the compact active index.
-void addBackground(const Context& context, const octree::OcTreeData& tree, const mesh::VolumeData& volume,
-                   std::vector<DmxObjHandle>& cells, const overset::Background* bg,
-                   std::vector<overset::Face>& holes) {
+std::size_t addBackground(const Context& context, const octree::OcTreeData& tree,
+                          const mesh::VolumeData& volume, std::vector<DmxObjHandle>& cells,
+                          const overset::Background* bg, std::vector<overset::Face>& receivers) {
+    std::size_t mixedFaces = 0;
     const std::vector<std::uint32_t> full;
     const auto& active = bg ? bg->leaves : full;
     const auto data = tree.download();
@@ -190,7 +191,7 @@ void addBackground(const Context& context, const octree::OcTreeData& tree, const
                 throw std::invalid_argument("DMH export requires face 2:1 balance");
             }
             if (data.levels[i] >= data.levels[other] && neighbor == missing) {
-                holes.push_back({static_cast<std::uint32_t>(c), side});
+                receivers.push_back({static_cast<std::uint32_t>(c), side});
                 continue;
             }
             if (data.levels[i] == data.levels[other]) {
@@ -204,8 +205,10 @@ void addBackground(const Context& context, const octree::OcTreeData& tree, const
             }
             if (data.levels[i] > data.levels[other]) continue;
 
-            // Foundation position_id is the coarse face corner touched by
-            // the fine face. Write all four records in position order.
+            // The coarse side owns registration for both sides. Inspect all
+            // quadrants before writing anything: DMH requires a complete fan.
+            std::array<std::uint32_t, 4> children;
+            unsigned present = 0;
             for (int position = 0; position < 4; ++position) {
                 auto quadrant = probe;
                 for (int a = 0; a < 3; ++a) {
@@ -215,19 +218,28 @@ void addBackground(const Context& context, const octree::OcTreeData& tree, const
                 if (data.levels[fine] != data.levels[i] + 1) {
                     throw std::invalid_argument("DMH coarse face requires four level+1 neighbors");
                 }
-                const auto child = index(fine);
-                if ((child == missing) != (neighbor == missing)) {
-                    throw std::invalid_argument("DMH coarse face intersects both active and removed leaves");
+                children[position] = index(fine);
+                present += children[position] != missing;
+            }
+            if (present != 4) {
+                receivers.push_back({static_cast<std::uint32_t>(c), side});
+                if (present) ++mixedFaces;
+                for (const auto child : children) {
+                    if (child != missing) receivers.push_back({child, otherSide});
                 }
-                if (child == missing) continue;
+                continue;
+            }
+            // Foundation position_id is the coarse corner touched by each fine face.
+            for (int position = 0; position < 4; ++position) {
                 const auto connection = requireHandle(dmxAddMeshContextNonConformalConnectivity(context.get()),
                                                       "add DMH nonconformal face");
-                dmxSetNonConformalConnectivityParam(connection, cells[c], side, cells[child], otherSide, position);
+                dmxSetNonConformalConnectivityParam(connection, cells[c], side, cells[children[position]],
+                                                    otherSide, position);
             }
-            if (neighbor == missing) holes.push_back({static_cast<std::uint32_t>(c), side});
         }
     }
     checkDmh("populate DMH face connections");
+    return mixedFaces;
 }
 
 void writeContext(const Context& context, const std::filesystem::path& file) {

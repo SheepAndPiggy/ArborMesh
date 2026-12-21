@@ -204,7 +204,8 @@ void verifyPartialFaces() {
     const auto patch = refine::RefineRegion::box({{0.84,-0.1,-0.1},{0.86,0.1,0.1}}, 5,
                                                   refine::RefineMode::Surface);
     overset::Timings times;
-    const auto bg = overset::generate(tree, {shell(0)}, {{1.8,1.8,1.8}}, {5}, nullptr, {patch}, &times);
+    const std::vector<overset::Block> blocks{shell(0)};
+    const auto bg = overset::generate(tree, blocks, {{1.8,1.8,1.8}}, {5,0,0,4,true}, nullptr, {patch}, &times);
     const auto data = tree.download();
     double volume = 0;
     unsigned top = 0;
@@ -215,27 +216,68 @@ void verifyPartialFaces() {
         bool outside = false, touches = true;
         for (int a = 0; a < 3; ++a) {
             cell *= box.hi[a]-box.lo[a];
-            outside |= box.lo[a] >= 0.8125 || box.hi[a] <= -0.8125;
+            outside |= box.lo[a] >= 0.75 || box.hi[a] <= -0.75;
             touches &= box.lo[a] <= 0.85 && box.hi[a] >= -0.85;
         }
         check(outside && bg.topBlock[k] == unsigned(touches), "wrong shell boundary or Top owner");
-        if (touches) check(data.levels[i] == 5, "mixed-face propagation stopped early");
+        if (touches && box.hi[0] < 0) check(data.levels[i] < 5, "local refinement spread to opposite side");
         volume += cell;
         top += bg.topBlock[k] != 0;
     }
-    check(times.partialSplits > 0, "expected mixed-face repair");
-    // Splitting one ring at a time takes 26 complete partitions. Allow
-    // several batches because balance exposes new levels around the corners.
-    check(times.partitions <= 16, "mixed-face repair failed to batch neighboring splits");
-    check(top == 28*28*28 - 26*26*26, "incorrect Top shell count");
-    check(volume == 64 - 1.625*1.625*1.625, "wrong fluid volume after face repair");
-    check(tree.leafCount() == 23136 && bg.leaves.size() == 18104, "unexpected shell refinement");
+    // Only the 0.25 x 0.25 patch moves the hole boundary out by one L5 cell.
+    check(volume == 64 - 1.5*1.5*1.5 - 0.25*0.25*0.0625, "wrong mixed-face volume");
+    check(times.partitions == 1 && top == 320 && bg.leaves.size() == 1456, "unexpected repartition");
+#ifdef ARBORMESH_FOUNDATION_EXPORT
+    char scratch[] = "/tmp/arbormesh-mixed.XXXXXX";
+    check(mkdtemp(scratch) != nullptr, "temporary directory");
+    overset::exportFoundation(scratch, tree, bg, blocks, true, false, &times);
+    check(times.mixedFaces == 8, "expected two coarse faces per patch edge");
+    const auto file = std::filesystem::path(scratch) / "mesh.dmh";
+    std::unique_ptr<void, decltype(&dmxDestroyMeshObject)> object(
+        dmxReadMeshObjectFromFile(file.c_str()), dmxDestroyMeshObject);
+    auto mesh = object.get();
+    check(mesh && dmxGetMeshObjCuboidsNumber(mesh) == 1456, "DMH changed the background");
+    std::set<DmxObjId> background;
+    for (long long i=0; i<dmxGetMeshObjCuboidsNumber(mesh); ++i)
+        background.insert(dmxGetCellId(dmxGetMeshObjCuboid(mesh, i)));
+    using Side = std::pair<DmxObjId,int>;
+    std::map<Side, std::set<DmxObjId>> neighbors;
+    std::set<Side> near;
+    for (long long i=0; i<dmxGetMeshObjOversetConnectivityNumber(mesh); ++i) {
+        DmxObjId r, d;
+        int side;
+        dmxGetOversetConnectivityParam(dmxGetMeshObjOversetConnectivity(mesh, i), &r, &side, &d);
+        if (!background.contains(r)) continue;
+        if (background.contains(d)) {
+            check(r != d && neighbors[{r,side}].insert(d).second, "duplicate or self link");
+        } else near.emplace(r,side);
+    }
+    // Each coarse face overlaps two fine faces and two removed quadrants.
+    constexpr int opposite[] = {5,3,4,1,2,0};
+    unsigned coarse = 0;
+    for (const auto& [face, donors] : neighbors) {
+        const auto [cell, side] = face;
+        check(side >= 0 && side < 6, "invalid mixed face");
+        const bool mixed = near.contains(face);
+        coarse += mixed;
+        check(donors.size() == (mixed ? 2u : 1u), "wrong mixed-face donor count");
+        for (auto d : donors)
+            check(neighbors.at({d,opposite[side]}).contains(cell), "nonreciprocal background link");
+    }
+    check(coarse == 8 && neighbors.size() == 24, "missing mixed-face receivers");
+    for (long long i=0; i<dmxGetMeshObjNonConformalConnectivityNumber(mesh); ++i) {
+        DmxObjId a, b;
+        int s, t, position;
+        dmxGetNonConformalConnectivityParam(dmxGetMeshObjNonConformalConnectivity(mesh, i),
+                                             &a, &s, &b, &t, &position);
+        check(!neighbors.contains({a,s}) && !neighbors.contains({b,t}), "mixed face registered twice");
+    }
+#endif
 }
 
 void verifyRegion() {
     octree::OcTreeData tree({{-2,-2,-2},{2,2,2}}, {1,1,1});
     // With r=0.78 the hole boundary is x=0.75 at both L4 and L5.
-    // Otherwise repairing partially covered faces can propagate around a flat shell.
     const auto region = refine::RefineRegion::box({{0.76,-0.2,-0.2},{0.8,0.2,0.2}}, 5,
                                                    refine::RefineMode::Surface);
     const auto bg = overset::generate(tree, {shell(0,0.35,0.78)}, {{1.8,1.8,1.8}}, {5}, nullptr, {region});

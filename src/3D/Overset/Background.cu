@@ -12,7 +12,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <optional>
 #include <stdexcept>
 
 namespace overset {
@@ -287,26 +286,13 @@ __global__ void recordEmbedded(unsigned n, const unsigned* labels, const unsigne
     if (i < n && !blocked[i] && selected[labels[i]]) embedded[i] = 1;
 }
 
-// Unsplit leaves retain these two flags across partial-face repair passes.
-// splitMarked gives new children fresh flags, invalidating the parent's proof.
-constexpr Byte kChecked = 1u << 3;
-constexpr Byte kCovered = 1u << 4;
-
 // Topology can leave a pocket between overlapping Top surfaces, including
 // two sheets in the same block. Only remove it when the volume union covers
 // the entire box. Keep the overlap layer where a Top is exactly grid-aligned.
 __global__ void checkCoverage(OcTreeDeviceView tree, Volumes volumes, coverage::View elements,
-                              const Byte* state, Byte* embedded, unsigned* removed, Byte* flags) {
+                              const Byte* state, Byte* embedded, unsigned* removed) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count || embedded[i] || (state[i] != Residual && state[i] != Top)) return;
-    if (flags[i] & kChecked) {
-        if (flags[i] & kCovered) {
-            embedded[i] = 1;
-            atomicAdd(removed, 1u);
-        }
-        return;
-    }
-    flags[i] |= kChecked;
     auto box = octree::cellBox(tree.grid, tree.codes[i], tree.levels[i]);
     if (state[i] == Top) {
         for (int a = 0; a < 3; ++a) {
@@ -315,7 +301,6 @@ __global__ void checkCoverage(OcTreeDeviceView tree, Volumes volumes, coverage::
         }
     }
     if (coverage::covered(elements, volumes.tree, volumes.ids, volumes.bounds, box)) {
-        flags[i] |= kCovered;
         embedded[i] = 1;
         atomicAdd(removed, 1u);
     }
@@ -335,94 +320,6 @@ struct Retained {
     __device__ bool operator()(Byte s) const { return s == Outer || s == Top; }
 };
 
-__device__ bool holeNeighbor(OcTreeDeviceView tree, const Byte* state, const Hit* hits,
-                             unsigned i, unsigned block) {
-    return (state[i] == Cut && hits[i].wall == block) ||
-           (state[i] == Embedded && !(tree.flags[i] & (octree::LeafSurface | kCovered)));
-}
-
-// A single Foundation face cannot be partly nonconformal and partly
-// OverSet. Gather quadrant occupancy from the fine side, two bits per face.
-// Bits 12..19 identify virtual children touching a fine hole neighbor.
-__global__ void faceOccupancy(OcTreeDeviceView tree, const unsigned* neighbors,
-                              const Byte* state, const Hit* hits, unsigned* masks) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= tree.count) return;
-    const auto bit = Retained{}(state[i]) ? 1u : 2u;
-    for (int face = 0; face < 6; ++face) {
-        const unsigned j = neighbors[std::size_t(face)*tree.count + i];
-        if (tree.levels[i] > tree.levels[j] && Retained{}(state[j])) {
-            unsigned mask = bit << (2*face);
-            if (state[j] == Top && holeNeighbor(tree, state, hits, i, hits[j].top)) {
-                // Across this face only the normal bit of the Morton child changes.
-                const unsigned shift = 3u*(tree.grid.unitLevel-tree.levels[i]);
-                const unsigned child = ((tree.codes[i] >> shift) & 7u) ^ (1u << (face/2));
-                mask |= 1u << (12+child);
-            }
-            atomicOr(masks+j, mask);
-        }
-    }
-}
-
-__global__ void markPartialFaces(unsigned n, unsigned* masks, Byte* split, Byte* seeds,
-                                 unsigned* queue, unsigned* count) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    split[i] = (masks[i] & (masks[i] >> 1) & 0x555u) != 0;
-    seeds[i] = static_cast<Byte>(masks[i] >> 12);
-    masks[i] = split[i]; // Reuse the occupancy word for atomic queue membership.
-    if (split[i]) queue[atomicAdd(count, 1u)] = i;
-}
-
-// Morton child bits on each parent face, in xmin..zmax order.
-__device__ unsigned faceChildren(int face) {
-    constexpr unsigned masks[] = {0x55, 0xaa, 0x33, 0xcc, 0x0f, 0xf0};
-    return masks[face];
-}
-
-// A split Top cell can expose another mixed face along the same Top.
-// Preview one child level without changing the tree. Only propagate across
-// equal-level faces with both a Top child and a child connected to the hole.
-// The actual split, balance and complete partition still run afterwards.
-__global__ void extendPartialFaces(OcTreeDeviceView tree, LbvhView surfaces,
-                                   const unsigned* neighbors, const Byte* state,
-                                   const Hit* hits, const Byte* seeds, unsigned* marked, Byte* split,
-                                   unsigned* queue, unsigned first, unsigned end, unsigned* count) {
-    const std::size_t t = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (t/8 >= end-first) return;
-    const unsigned i = queue[first+t/8];
-    if (state[i] != Top || hits[i].multiple) return;
-    const auto level = tree.levels[i];
-    unsigned inside = seeds[i];
-    for (int face = 0; face < 6; ++face) {
-        const unsigned j = neighbors[std::size_t(face)*tree.count+i];
-        if (tree.levels[j] <= level && holeNeighbor(tree, state, hits, j, hits[i].top)) {
-            inside |= faceChildren(face);
-        }
-    }
-    if (!inside) return;
-    // Eight consecutive lanes test one parent. All early exits above are
-    // uniform within that group, including the last, partially filled warp.
-    const unsigned c = t%8;
-    const auto code = octree::childCode(tree.grid, tree.codes[i], level, c);
-    const bool hit = surface::boxIntersectsSurface(surfaces, octree::cellBox(tree.grid, code, level+1));
-    const unsigned shift = (threadIdx.x % 32u) & ~7u;
-    const unsigned top = (__ballot_sync(0xffu << shift, hit) >> shift) & 0xffu;
-    if (c) return;
-    inside &= ~top;
-    if (!inside) return;
-    for (int face = 0; face < 6; ++face) {
-        const auto mask = faceChildren(face);
-        if (!(inside & mask) || !(top & mask)) continue;
-        const unsigned j = neighbors[std::size_t(face)*tree.count+i];
-        if (tree.levels[j] == level && state[j] == Top && !hits[j].multiple &&
-            hits[j].top == hits[i].top && !atomicExch(marked+j, 1u)) {
-            split[j] = 1;
-            queue[atomicAdd(count, 1u)] = j;
-        }
-    }
-}
-
 __global__ void packNeighbors(unsigned n, const unsigned* neighbors, unsigned count,
                               const unsigned* active, unsigned* packed) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -430,7 +327,7 @@ __global__ void packNeighbors(unsigned n, const unsigned* neighbors, unsigned co
     for (int f = 0; f < 6; ++f) packed[6ull*i+f] = neighbors[std::size_t(f)*n+active[i]];
 }
 
-std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
+Background partition(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
                      const std::vector<mesh::Vec3d>& seeds, bool cacheDmhNeighbors,
                      Volumes volumes, coverage::View elements, Timings& times) {
     StageClock clock;
@@ -483,7 +380,7 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
     clock.record(times.zones);
     invalid.fillBytes(0);
     checkCoverage<<<grid, threads>>>(tree.deviceView(), volumes, elements, state.data(),
-                                      embedded.data(), invalid.data(), tree.deviceFlags());
+                                      embedded.data(), invalid.data());
     gpu::check(cudaGetLastError(), "verify near-wall volume coverage");
     times.covered = invalid.download()[0];
     clock.record(times.coverage);
@@ -492,30 +389,6 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
     finish<<<grid, threads>>>(n, hits.data(), state.data(), embedded.data(), owners.data(), invalid.data());
     gpu::check(cudaGetLastError(), "finalize OverSet cells");
     if (!invalid.download()[0]) throw std::runtime_error("no Top reachable from fluid seeds");
-    invalid.fillBytes(0);
-    selected.fillBytes(0);
-    faceOccupancy<<<grid, threads>>>(tree.deviceView(), neighbors.data(), state.data(), hits.data(), selected.data());
-    markPartialFaces<<<grid, threads>>>(n, selected.data(), barriers.data(), embedded.data(),
-                                        active.data(), invalid.data());
-    gpu::check(cudaGetLastError(), "check partial OverSet faces");
-    unsigned partial = invalid.download()[0];
-    if (partial) {
-        // Reuse the compaction indices as a queue. Each leaf is appended once.
-        unsigned first = 0;
-        while (first < partial) {
-            extendPartialFaces<<<gridSize(8ull*(partial-first)), threads>>>(
-                tree.deviceView(), surfaces.tree, neighbors.data(), state.data(), hits.data(),
-                embedded.data(), selected.data(), barriers.data(), active.data(), first, partial, invalid.data());
-            gpu::check(cudaGetLastError(), "extend partial OverSet faces");
-            first = partial;
-            partial = invalid.download()[0];
-        }
-        hits.reset();
-        times.partialSplits += partial;
-        tree.splitLeaves(barriers.data());
-        clock.record(times.compact);
-        return std::nullopt;
-    }
     hits.reset();
     const auto first = thrust::counting_iterator<unsigned>(0);
     const auto end = thrust::copy_if(thrust::device, first, first+n, state.data(), active.data(), Retained{});
@@ -592,7 +465,6 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
     gpu::check(cudaDeviceSynchronize(), "prepare near-wall index");
     clock.record(times.index);
     DeviceArray<Byte> split;
-    tree.clearFlags(kChecked | kCovered);
     tree.setFlags(octree::LeafPending);
     while (true) {
         while (true) {
@@ -612,15 +484,12 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
         }
         tree.clearFlags(octree::LeafFresh);
         clock.record(times.balance);
-        if (tree.leafCount() != before) continue;
-        auto result = partition(tree, surfaces, blocks.size(), seeds, opt.cacheDmhNeighbors,
-                                cells, elements.view(), times);
-        clock.last = StageClock::Clock::now();
-        if (result) {
-            tree.clearFlags(kChecked | kCovered);
-            return std::move(*result);
-        }
+        if (tree.leafCount() == before) break;
     }
+    // Mixed coarse faces are handled by interpolation at export. Hole
+    // cutting no longer changes the balanced tree or restarts refinement.
+    return partition(tree, surfaces, blocks.size(), seeds, opt.cacheDmhNeighbors,
+                     cells, elements.view(), times);
 }
 
 } // namespace overset

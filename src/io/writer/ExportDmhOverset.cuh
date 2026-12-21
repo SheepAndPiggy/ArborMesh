@@ -320,7 +320,7 @@ bool assemble(const std::filesystem::path& file, const octree::OcTreeData& tree,
     std::vector<DmxObjHandle> cells;
     cells.reserve(total);
     std::vector<Face> receivers;
-    foundation::addBackground(context, tree, bg.mesh.data(), cells, &bg, receivers);
+    times.mixedFaces = foundation::addBackground(context, tree, bg.mesh.data(), cells, &bg, receivers);
     if (receivers.empty()) throw std::invalid_argument("OverSet background has no hole faces");
     for (std::size_t b = 0; b < blocks.size(); ++b) {
         addBlock(context.get(), blocks[b], 7 + b, cells, receivers, parentTop[b]);

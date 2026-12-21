@@ -477,8 +477,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     row("  adjacency and seed lookup", times.adjacency);
     row("  zone classification", times.zones, std::to_string(times.partitions) + " passes");
     row("  near-wall coverage", times.coverage, std::to_string(times.covered) + " extra holes");
-    row("  face repair and compaction", times.compact,
-        std::to_string(times.partialSplits) + " partial-face splits");
+    row("  background compaction", times.compact);
     const auto top = std::count_if(bg.topBlock.begin(), bg.topBlock.end(), [](auto id) { return id != 0; });
     std::cout << "  background: outer " << bg.mesh.cellCount()-top << ", top " << top
               << ", embedded " << bg.embedded << ", cut " << bg.cut << ", solid " << bg.solid
@@ -498,7 +497,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     if (o.dmh || o.foundationVtu) {
         overset::exportFoundation(o.out, tree, bg, blocks, o.dmh, o.repairOverlap, &times);
         if (o.dmh) {
-            row("  DMH face topology", times.topology);
+            row("  DMH face topology", times.topology, std::to_string(times.mixedFaces) + " mixed faces");
             row("  donor search and checks", times.donors, std::to_string(times.links) +
                 " links, max receivers/donor " + std::to_string(times.peakReceivers));
             row("  DMH assembly and write", times.nativeWrite);
