@@ -4,6 +4,7 @@
 #include "ExportDmh.hpp"
 #include <memory>
 #include <set>
+#include <map>
 #endif
 
 #include <algorithm>
@@ -141,7 +142,59 @@ void verifyDmh() {
         }
     }
 }
+
+void verifyRepair() {
+    octree::OcTreeData tree;
+    tree.buildOversetGrid({{-3,-2,-2},{3,2,2}}, {1,1,1});
+    const std::vector<overset::Block> blocks{shell(0)};
+    const auto region = refine::RefineRegion::box({{-1,-1,-1},{1,1,1}}, 5, refine::RefineMode::Surface);
+    const auto bg = overset::generate(tree, blocks, {{-2.8,1.8,1.8}}, {5,0,0,4,true}, nullptr, {region});
+    char scratch[] = "/tmp/meshrefine-repair.XXXXXX";
+    check(mkdtemp(scratch) != nullptr, "temporary directory");
+    const auto file = std::filesystem::path(scratch) / "mesh.dmh";
+    bool rejected = false;
+    try {
+        overset::writeDmh(file, tree, bg, blocks);
+    } catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()).find("--repair-overlap") != std::string::npos;
+    }
+    check(rejected && !std::filesystem::exists(file), "overloaded donor published");
+    overset::exportFoundation(scratch, tree, bg, blocks, true, true);
+    auto fluid = overset::readVolume(file.parent_path() / "FluidZone.vtu");
+    check(blocks[0].volume.types.size() == 26 && fluid.types.size() == bg.leaves.size()+208,
+          "repair must subdivide the output block only");
+    std::unique_ptr<void, decltype(&dmxDestroyMeshObject)> object(
+        dmxReadMeshObjectFromFile(file.c_str()), dmxDestroyMeshObject);
+    const auto mesh = object.get();
+    check(mesh && dmxGetMeshObjHexK1Number(mesh) == 208, "missing repaired near-wall cells");
+    std::map<DmxObjId, unsigned> fanIn;
+    std::set<std::pair<DmxObjId,int>> receivers;
+    for (long long i = 0; i < dmxGetMeshObjOversetConnectivityNumber(mesh); ++i) {
+        DmxObjId receiver, donor;
+        int side;
+        dmxGetOversetConnectivityParam(dmxGetMeshObjOversetConnectivity(mesh, i), &receiver, &side, &donor);
+        check(++fanIn[donor] <= 128, "donor still overloaded");
+        receivers.emplace(receiver, side);
+    }
+    check(receivers.size() == 6*26*26 + 4*54, "lost receiver faces during repair");
+}
 #endif
+
+void verifyNarrowOverlap() {
+    // Put both Top surfaces in a single leaf across x=0. In the second
+    // configuration the same leaf contains a real 0.01-wide fluid slit.
+    for (double separation : {1.6, 1.71}) {
+        octree::OcTreeData tree;
+        tree.buildOversetGrid({{-3.125,-2,-2},{2.875,2,2}}, {1,1,1});
+        const std::vector<overset::Block> blocks{shell(-separation/2), shell(separation/2)};
+        overset::Timings times;
+        const auto bg = overset::generate(tree, blocks, {{-2.8,1.5,1.5}}, {3}, nullptr, {}, &times);
+        const auto center = tree.locateSeed({0,0.1,0.1});
+        const bool active = std::binary_search(bg.leaves.begin(), bg.leaves.end(), center);
+        check(active == (separation > 1.7), "wrong coverage at thin overlap or slit");
+        check(times.covered == (active ? 0u : 36u), "unexpected union coverage count");
+    }
+}
 
 void verifyRegion() {
     octree::OcTreeData tree({{-2,-2,-2},{2,2,2}}, {1,1,1});
@@ -178,9 +231,11 @@ int main() {
     try {
 #ifdef MESHREFINE_FOUNDATION_EXPORT
         verifyDmh();
+        verifyRepair();
 #endif
         verify({shell(0)});
         verifyRegion();
+        verifyNarrowOverlap();
         verify({shell(-1.25), shell(1.25)});
         // A single Top inside another shell is removed. Cells at the
         // intersection of two Top surfaces are retained exactly once.

@@ -1,4 +1,5 @@
 #include "Overset.hpp"
+#include "Coverage.cuh"
 #include "OctreeNeighbors.cuh"
 #include "OcTreeVtuWriter.hpp"
 #include "SizeField.hpp"
@@ -152,7 +153,7 @@ __global__ void markRefinement(OcTreeDeviceView tree, Surfaces surfaces, Volumes
         return;
     }
     if (field.bvh.triangleCount && level < opt.level) {
-        const double edge = ldexp(field.hMax, int(octree::kBaseLevel) - int(level));
+        const double edge = octree::longestEdge(tree.grid, tree.codes[i], tree.levels[i]);
         if (hit.wall) {
             bool cut = false;
             if (edge > field.onSurfaceInBox(box, cut)) split[i] = 1;
@@ -286,6 +287,40 @@ __global__ void recordEmbedded(unsigned n, const unsigned* labels, const unsigne
     if (i < n && !blocked[i] && selected[labels[i]]) embedded[i] = 1;
 }
 
+// Unsplit leaves retain these two flags across partial-face repair passes.
+// splitMarked gives new children fresh flags, invalidating the parent's proof.
+constexpr Byte kChecked = 1u << 3;
+constexpr Byte kCovered = 1u << 4;
+
+// Topology can leave a pocket between overlapping Top surfaces, including
+// two sheets in the same block. Only remove it when the volume union covers
+// the entire box. Keep the overlap layer where a Top is exactly grid-aligned.
+__global__ void checkCoverage(OcTreeDeviceView tree, Volumes volumes, coverage::View elements,
+                              const Byte* state, Byte* embedded, unsigned* removed, Byte* flags) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tree.count || embedded[i] || (state[i] != Residual && state[i] != Top)) return;
+    if (flags[i] & kChecked) {
+        if (flags[i] & kCovered) {
+            embedded[i] = 1;
+            atomicAdd(removed, 1u);
+        }
+        return;
+    }
+    flags[i] |= kChecked;
+    auto box = octree::cellBox(tree.grid, tree.codes[i], tree.levels[i]);
+    if (state[i] == Top) {
+        for (int a = 0; a < 3; ++a) {
+            box.lo[a] = nextafter(box.lo[a], -CUDART_INF);
+            box.hi[a] = nextafter(box.hi[a], CUDART_INF);
+        }
+    }
+    if (coverage::covered(elements, volumes.tree, volumes.ids, volumes.bounds, box)) {
+        flags[i] |= kCovered;
+        embedded[i] = 1;
+        atomicAdd(removed, 1u);
+    }
+}
+
 __global__ void finish(unsigned n, const Hit* hits, Byte* state, const Byte* embedded,
                        unsigned* owners, unsigned* hasTop) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -330,7 +365,10 @@ __global__ void packNeighbors(unsigned n, const unsigned* neighbors, unsigned co
 }
 
 std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
-                     const std::vector<mesh::Vec3d>& seeds, bool cacheDmhNeighbors) {
+                     const std::vector<mesh::Vec3d>& seeds, bool cacheDmhNeighbors,
+                     Volumes volumes, coverage::View elements, Timings& times) {
+    StageClock clock;
+    ++times.partitions;
     const auto n = tree.leafCount();
     const auto grid = gridSize(n);
     DeviceArray<Hit> hits(n);
@@ -348,6 +386,7 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
     std::vector<unsigned> seedIds;
     for (const auto& p : seeds) seedIds.push_back(tree.locateSeed(p));
     indices.upload(seedIds);
+    clock.record(times.adjacency);
     const unsigned* labels = nullptr;
     for (bool exterior : {false, true}) {
         labels = tree.labelComponents(barriers.data(), neighbors.data());
@@ -374,6 +413,14 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
         recordEmbedded<<<grid, threads>>>(n, labels, selected.data(), barriers.data(), embedded.data());
         gpu::check(cudaGetLastError(), "identify covered background");
     }
+    gpu::check(cudaDeviceSynchronize(), "OverSet connected regions");
+    clock.record(times.zones);
+    invalid.fillBytes(0);
+    checkCoverage<<<grid, threads>>>(tree.deviceView(), volumes, elements, state.data(),
+                                      embedded.data(), invalid.data(), tree.deviceFlags());
+    gpu::check(cudaGetLastError(), "verify near-wall volume coverage");
+    times.covered = invalid.download()[0];
+    clock.record(times.coverage);
     DeviceArray<unsigned> owners(n), active(n);
     invalid.fillBytes(0);
     finish<<<grid, threads>>>(n, hits.data(), state.data(), embedded.data(), owners.data(), invalid.data());
@@ -387,6 +434,7 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
     gpu::check(cudaGetLastError(), "check partial OverSet faces");
     if (invalid.download()[0]) {
         tree.splitLeaves(barriers.data());
+        clock.record(times.compact);
         return std::nullopt;
     }
     const auto first = thrust::counting_iterator<unsigned>(0);
@@ -412,6 +460,7 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
     bg.cut = thrust::count(thrust::device, state.data(), state.data()+n, Cut);
     bg.solid = n - bg.cut - bg.embedded - bg.leaves.size();
     bg.mesh = octree::extractLeafMesh(tree, active.data(), active.size());
+    clock.record(times.compact);
     return bg;
 }
 
@@ -420,7 +469,10 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
 Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
                     const std::vector<mesh::Vec3d>& seeds, const Refinement& opt,
                     const feature::SizeField* field,
-                    const std::vector<refine::RefineRegion>& regions) {
+                    const std::vector<refine::RefineRegion>& regions, Timings* timings) {
+    StageClock clock;
+    Timings scratch;
+    auto& times = timings ? *timings : scratch;
     if (tree.hasZones()) throw std::invalid_argument("OverSet requires an unclassified background tree");
     if (!tree.leafCount() || blocks.empty() || seeds.empty()) {
         throw std::invalid_argument("OverSet requires a base grid, near-wall blocks and a fluid seed");
@@ -442,19 +494,25 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
         tags.upload(host);
     }
     const Surfaces surfaces{interfaces.view(), interfaces.sortedTriangleIds().data(), tags.data()};
+    clock.record(times.index);
     if (!regions.empty()) {
         // Region refinement propagates the parent intersection bit to its
         // children. Initialize that bit for both surfaces before the first split.
         tree.refineToSurface(interfaces, octree::kBaseLevel);
         refine::applyRefineRegions(tree, interfaces, regions);
     }
+    clock.record(times.refinement);
     std::vector<BoxD> bounds;
     for (const auto& block : blocks) appendVolume(bounds, block.volume);
     surface::BoxTree volume(bounds);
     DeviceArray<BoxD> boxes;
     boxes.upload(bounds);
     const Volumes cells{volume.view(), volume.sortedIds(), boxes.data()};
+    const coverage::Data elements(blocks);
+    gpu::check(cudaDeviceSynchronize(), "prepare near-wall index");
+    clock.record(times.index);
     DeviceArray<Byte> split;
+    tree.clearFlags(kChecked | kCovered);
     tree.setFlags(octree::LeafPending);
     while (true) {
         while (true) {
@@ -465,6 +523,7 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
             gpu::check(cudaGetLastError(), "refine near-wall cells");
             if (!tree.splitLeaves(split.data())) break;
         }
+        clock.record(times.refinement);
         const auto before = tree.leafCount();
         tree.balanceFrom(octree::LeafFresh, interfaces);
         if (opt.layers) {
@@ -472,9 +531,15 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
             if (tree.leafCount() != before) tree.setFlags(octree::LeafPending);
         }
         tree.clearFlags(octree::LeafFresh);
+        clock.record(times.balance);
         if (tree.leafCount() != before) continue;
-        auto result = partition(tree, surfaces, blocks.size(), seeds, opt.cacheDmhNeighbors);
-        if (result) return std::move(*result);
+        auto result = partition(tree, surfaces, blocks.size(), seeds, opt.cacheDmhNeighbors,
+                                cells, elements.view(), times);
+        clock.last = StageClock::Clock::now();
+        if (result) {
+            tree.clearFlags(kChecked | kCovered);
+            return std::move(*result);
+        }
     }
 }
 

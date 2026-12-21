@@ -362,9 +362,12 @@ __global__ void classifyKernel(surface::LbvhView bvh, const FaceAdjacency* adjac
 }
 
 __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls) {
-    const unsigned i = blockDim.x * blockIdx.x + threadIdx.x;
-    const int face = i / 2;
+    // Nearby Morton faces on the same side tend to traverse similar BVH
+    // branches. Keep opposite directions in separate warps while retaining
+    // the interleaved output order used by classification and sizing.
+    const int face = blockDim.x * blockIdx.x + threadIdx.x;
     if (face >= bvh.triangleCount) return;
+    const unsigned i = 2u * face + blockIdx.y;
     const TriangleD& tri = bvh.triangles[face];
     Frame frame;
     frame.base = load(tri.v[0]);
@@ -418,7 +421,8 @@ void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* ball
     // Host downloads include struct padding around the classification enum.
     gpu::check(cudaMemset(balls, 0, static_cast<std::size_t>(count) * sizeof(MedialBall)),
                "initialize medial records");
-    medialKernel<<<(count + block - 1) / block, block>>>(bvh, radiusCap, balls);
+    const dim3 grid((bvh.triangleCount + block - 1) / block, 2);
+    medialKernel<<<grid, block>>>(bvh, radiusCap, balls);
     gpu::check(cudaGetLastError(), "medialKernel");
     classifyKernel<<<(count + block - 1) / block, block>>>(bvh, adjacency, sharpAngleDegrees, balls);
     gpu::check(cudaGetLastError(), "classify medial contacts");

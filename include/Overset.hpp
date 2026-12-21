@@ -5,6 +5,7 @@
 #include "VolumeMesh.hpp"
 
 #include <array>
+#include <chrono>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -46,6 +47,26 @@ struct Background {
     std::size_t cut = 0;
 };
 
+// Accumulate times over all passes (including partial-face repair).
+struct Timings {
+    double index = 0, refinement = 0, balance = 0, adjacency = 0;
+    double zones = 0, coverage = 0, compact = 0;
+    double topology = 0, donors = 0, nativeWrite = 0, vtu = 0;
+    unsigned partitions = 0, peakReceivers = 0;
+    std::size_t covered = 0, links = 0, repairedBlocks = 0, nearCells = 0;
+};
+
+struct StageClock {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point last = Clock::now();
+
+    void record(double& seconds) {
+        const auto now = Clock::now();
+        seconds += std::chrono::duration<double>(now - last).count();
+        last = now;
+    }
+};
+
 struct Refinement {
     unsigned level;
     unsigned extra = 0;
@@ -57,7 +78,7 @@ struct Refinement {
 Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
                     const std::vector<mesh::Vec3d>& seeds, const Refinement& options,
                     const feature::SizeField* field = nullptr,
-                    const std::vector<refine::RefineRegion>& regions = {});
+                    const std::vector<refine::RefineRegion>& regions = {}, Timings* timings = nullptr);
 
 Volume readVolume(const std::filesystem::path& path);
 void writeVtu(const std::filesystem::path& path, const Background& bg,
@@ -80,7 +101,8 @@ std::vector<Connection> findDonors(const octree::OcTreeData& tree, const Backgro
                                    const std::vector<Block>& blocks, const std::vector<Face>& faces);
 
 void exportFoundation(const std::filesystem::path& directory, const octree::OcTreeData& tree,
-                      const Background& bg, const std::vector<Block>& blocks, bool native);
+                      const Background& bg, const std::vector<Block>& blocks, bool native,
+                      bool repairOverlap = false, Timings* timings = nullptr);
 
 // Optional Foundation target. Writes into an already allocated staging directory.
 void writeDmh(const std::filesystem::path& file, const octree::OcTreeData& tree,

@@ -1,4 +1,5 @@
 #include "OcTreeData.hpp"
+#include "OcTreeVtuWriter.hpp"
 #include "RefineRegion.hpp"
 
 #include <algorithm>
@@ -174,6 +175,64 @@ void testBaseGrid() {
     check(threw, "a non-positive base size must be rejected");
 }
 
+void testOversetGrid() {
+    octree::OcTreeData tree;
+    const octree::Domain domain{{-2.0, 0.0, 0.0}, {3.5, 5.4, 5.3}};
+    tree.buildOversetGrid(domain, {1.0, 1.0, 1.0});
+    const auto& grid = tree.grid();
+    const auto units = octree::unitsPerRoot(grid);
+    const auto h = tree.download();
+    checkPartition(grid, h);
+    check(grid.rootCount[0] == 6 && grid.rootCount[1] == 5 && grid.rootCount[2] == 5,
+          "OverSet half-step root counts");
+    check(std::abs(grid.maxRootSize() - 1.2) < 1e-14, "OverSet longest boundary root");
+    check(std::abs(octree::longestEdge(grid, 0, 2) - 0.6) < 1e-14,
+          "OverSet boundary child size");
+    check(octree::longestEdge(grid, morton::encode(units, units, units), 2) == 0.5,
+          "OverSet interior child used the largest boundary width");
+    const double first[] = {0.5, 1.2, 1.15};
+    const double last[] = {1.0, 1.2, 1.15};
+    for (int a = 0; a < 3; ++a) {
+        for (unsigned i = 0; i < grid.rootCount[a]; ++i) {
+            const auto u = i * units;
+            const double lo = octree::worldCoordinate(grid, a, u);
+            const double hi = octree::worldCoordinate(grid, a, u + units);
+            const double width = i == 0 ? first[a] : i + 1 == grid.rootCount[a] ? last[a] : 1.0;
+            check(std::abs(hi - lo - width) < 1e-14, "OverSet incorrect boundary or interior width");
+            for (unsigned p : {u, u + 1, u + units / 2, u + units - 1, u + units}) {
+                const double x = octree::worldCoordinate(grid, a, p);
+                check(octree::unitCoordinate(grid, a, x) == p, "OverSet lattice round trip");
+            }
+            const double x = lo + 0.25 * width / units;
+            check(std::abs(octree::unitCoordinate(grid, a, x) - u - 0.25) < 1e-8,
+                  "OverSet inverse lost fractional units");
+        }
+    }
+    check(h.codes[tree.locateSeed({-1.5, 1.1, 1.1})] == morton::encode(units, 0, 0),
+          "OverSet seed at low-end root boundary");
+    const auto end = tree.locateSeed(domain.max);
+    const auto box = octree::cellBox(grid, h.codes[end], h.levels[end]);
+    check(box.hi[0] == 3.5 && box.hi[1] == 5.4 && box.hi[2] == 5.3, "OverSet domain max");
+    tree.classifyZones(domain.min);
+    const auto volume = octree::toVolumeMesh(tree);
+    const auto& data = volume.data();
+    for (std::size_t i = 0; i < h.codes.size(); ++i) {
+        const auto cell = octree::cellBox(grid, h.codes[i], h.levels[i]);
+        for (int a = 0; a < 3; ++a) {
+            check(std::abs(data.points[3 * data.connectivity[8 * i] + a] - cell.lo[a]) < 1e-14,
+                  "OverSet exported corner disagrees with cell box");
+        }
+    }
+
+    tree.buildOversetGrid({{0, 0, 0}, {0.3, 1.4, 0.2}}, {0.1, 1.0, 1.0});
+    check(grid.rootCount[0] == 3 && grid.rootCount[1] == 1 && grid.rootCount[2] == 1,
+          "OverSet decimal multiple or single-root count");
+    check(grid.maxRootSize() == 1.4 && grid.rootSize[2] == 0.2, "OverSet single-root widths");
+    tree.buildBaseGrid(domain, {1.0, 1.0, 1.0});
+    check(grid.rootCount[0] == 5 && grid.maxRootSize() == 1.1,
+          "IBM rebuild retained OverSet layout");
+}
+
 void testCutNeighborBalance() {
     const octree::Domain domain{{0.0, 0.0, 0.0}, {2.0, 2.0, 2.0}};
     const double lo[3] = {0.8, 0.8, 0.8};
@@ -195,6 +254,19 @@ void testCutNeighborBalance() {
     check(stats.splitCount == 6 && h.codes.size() == 57, "unexpected level-2 CUT balance splits");
     checkPartition(grid, h);
     check(tree.balance().splitCount == 0, "CUT balance is not idempotent");
+
+    tree.buildOversetGrid(domain, {1.0, 1.0, 1.0});
+    tree.refineToSurface(surface, 2);
+    check(tree.balance().splitCount == 3, "OverSet should only split the three face neighbors");
+    const auto os = tree.download();
+    check(os.levels[findLeaf(os.codes, morton::encode(unit, 0, 0))] == 2,
+          "OverSet left a face neighbor too coarse");
+    check(os.levels[findLeaf(os.codes, morton::encode(unit, unit, 0))] == 1,
+          "OverSet split an edge-only neighbor");
+    tree.refineToSurface(surface, 5);
+    tree.balance();
+    check(countBalanceViolations(grid, tree.download()) == 0, "OverSet face 2:1 balance");
+    check(tree.balance().splitCount == 0, "OverSet balance is not idempotent");
 }
 
 void testCutLayers(unsigned layers) {
@@ -331,6 +403,7 @@ void testRefineAndBalance(Level target) {
 int main() {
     try {
         testBaseGrid();
+        testOversetGrid();
         testCutNeighborBalance();
         for (unsigned layers : {0u, 1u, 2u, 3u}) testCutLayers(layers);
         for (const Level target : {Level{1}, Level{2}, Level{4}, Level{7}}) {

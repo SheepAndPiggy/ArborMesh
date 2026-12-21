@@ -92,6 +92,7 @@ if(BUILD_TESTING)
     endif()
     foreach(test_name
         overset_test:tests/OversetTest.cu
+        overset_coverage_test:tests/OversetCoverageTest.cu
         overset_donors_test:tests/OversetDonorsTest.cu
         overset_io_test:tests/OversetIOTest.cpp
         vtu_reader_test:tests/VtuReaderTest.cpp

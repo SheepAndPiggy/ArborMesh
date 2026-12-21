@@ -52,20 +52,29 @@ inline constexpr Level kBaseLevel = 1;
 
 // Integer layout of the anisotropic octree forest.
 //
-// The domain is tiled by rootCount[0] x rootCount[1] x rootCount[2] base
-// (level-1) cells; along axis a the count is floor(extent / d) for the
-// requested base size d (at least 1), so the actual base cell size
-// rootSize[a] = extent / rootCount[a] is >= d (Foundation's convertDx).
-// A level-L cell spans 2^(unitLevel - L) integer units on every axis, so its
-// world size along axis a is rootSize[a] / 2^(L - 1). All base cells share
-// one 63-bit Morton space over the integer unit coordinates; every base cell
-// and every subtree therefore occupies one contiguous Morton range.
+// A level-L cell spans 2^(unitLevel - L) integer units on every axis.
+// Roots are uniform in integer space, including the OverSet boundary
+// roots whose physical widths can differ. Each subtree is one Morton range.
 struct GridGeometry {
     double origin[3] = {0.0, 0.0, 0.0};
-    double rootSize[3] = {1.0, 1.0, 1.0};    // actual base (level-1) cell size
+    double rootSize[3] = {1.0, 1.0, 1.0};    // uniform or interior root size
     std::uint32_t rootCount[3] = {1, 1, 1};
     std::uint32_t unitCount[3] = {1, 1, 1};  // rootCount * unitsPerRoot
     std::uint32_t unitLevel = 1;              // deepest representable level
+    bool overset = false;
+    double firstRootSize[3] = {};
+    double lastRootSize[3] = {};
+    double upper[3] = {};
+
+    OCTREE_HD double maxRootSize() const {
+        double longest = 0.0;
+        for (int a = 0; a < 3; ++a) {
+            if (rootSize[a] > longest) longest = rootSize[a];
+            if (firstRootSize[a] > longest) longest = firstRootSize[a];
+            if (lastRootSize[a] > longest) longest = lastRootSize[a];
+        }
+        return longest;
+    }
 };
 
 // Integer units spanned by a base (level-1) cell along each axis.
@@ -73,8 +82,58 @@ OCTREE_HD std::uint32_t unitsPerRoot(const GridGeometry& grid) {
     return 1u << (grid.unitLevel - kBaseLevel);
 }
 
+OCTREE_HD double worldCoordinate(const GridGeometry& grid, int a, std::uint32_t unit) {
+    const auto units = unitsPerRoot(grid);
+    if (!grid.overset) return grid.origin[a] + unit * (grid.rootSize[a] / units);
+    if (unit == grid.unitCount[a]) return grid.upper[a];
+    if (unit <= units) return grid.origin[a] + unit * (grid.firstRootSize[a] / units);
+    const auto remaining = grid.unitCount[a] - unit;
+    if (remaining < units) return grid.upper[a] - remaining * (grid.lastRootSize[a] / units);
+    return grid.origin[a] + grid.firstRootSize[a] + (unit - units) * (grid.rootSize[a] / units);
+}
+
+// Continuous inverse. Snap exact lattice points back to their integer unit
+// so floor() selects the high-side leaf even after floating-point cancellation.
+OCTREE_HD double unitCoordinate(const GridGeometry& grid, int a, double world) {
+    const double units = unitsPerRoot(grid);
+    const double x = world - grid.origin[a];
+    if (!grid.overset) return x / (grid.rootSize[a] / units);
+    double t;
+    if (world == grid.upper[a]) return grid.unitCount[a];
+    if (x <= grid.firstRootSize[a]) {
+        t = x / (grid.firstRootSize[a] / units);
+    } else if (grid.upper[a] - world < grid.lastRootSize[a]) {
+        t = grid.unitCount[a] - (grid.upper[a] - world) / (grid.lastRootSize[a] / units);
+    } else {
+        t = units + (x - grid.firstRootSize[a]) / (grid.rootSize[a] / units);
+    }
+    if (t >= 0.0 && t <= grid.unitCount[a]) {
+        const auto nearest = static_cast<std::uint32_t>(t + 0.5);
+        if (worldCoordinate(grid, a, nearest) == world) return nearest;
+    }
+    return t;
+}
+
 OCTREE_HD std::uint32_t cellUnits(const GridGeometry& grid, Level level) {
     return 1u << (grid.unitLevel - level);
+}
+
+// Use the local root widths, avoiding subtraction of rounded world coordinates.
+OCTREE_HD double longestEdge(const GridGeometry& grid, MortonCode code, Level level) {
+    double longest = 0.0;
+    if (grid.overset) {
+        std::uint32_t u[3];
+        morton::decode(code, u[0], u[1], u[2]);
+        const auto units = unitsPerRoot(grid);
+        for (int a = 0; a < 3; ++a) {
+            const double width = u[a] < units ? grid.firstRootSize[a] :
+                u[a] >= grid.unitCount[a] - units ? grid.lastRootSize[a] : grid.rootSize[a];
+            if (width > longest) longest = width;
+        }
+    } else {
+        longest = grid.maxRootSize();
+    }
+    return longest / (1u << (level - kBaseLevel));
 }
 
 // Last finest-unit Morton code covered by the cell.
@@ -107,12 +166,10 @@ OCTREE_HD surface::BoxD cellBox(
     std::uint32_t u[3];
     morton::decode(code, u[0], u[1], u[2]);
     const std::uint32_t size = cellUnits(grid, level);
-    const double units = static_cast<double>(unitsPerRoot(grid));
     surface::BoxD box;
     for (int a = 0; a < 3; ++a) {
-        const double scale = grid.rootSize[a] / units;
-        box.lo[a] = grid.origin[a] + static_cast<double>(u[a]) * scale;
-        box.hi[a] = grid.origin[a] + static_cast<double>(u[a] + size) * scale;
+        box.lo[a] = worldCoordinate(grid, a, u[a]);
+        box.hi[a] = worldCoordinate(grid, a, u[a] + size);
     }
     return box;
 }
@@ -176,6 +233,10 @@ public:
     // than the requested size.
     void buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize);
 
+    // OverSet retains the requested interior spacing and absorbs the
+    // remainder at the domain boundaries. Balance uses face neighbors only.
+    void buildOversetGrid(const Domain& domain, const mesh::Vec3d& baseSize);
+
     // Repeatedly finds leaves that intersect the surface and splits those
     // below targetLevel (>= kBaseLevel), until every intersecting leaf has
     // targetLevel.
@@ -191,8 +252,8 @@ public:
     RefineStats refineToSizeField(const surface::SurfaceData& surface,
                                   const feature::SizeField& field, Level maxLevel);
 
-    // Wavefront face 2:1 and CUT face/edge balance after fixed-level surface
-    // refinement. Non-CUT neighbors must be at least as fine as the CUT leaf.
+    // Face 2:1, plus non-CUT face neighbors at least as fine as the CUT
+    // leaf. The IBM grid also applies the latter rule across edges.
     BalanceStats balance();
 
     // Raise N face-neighbor layers to at least the corresponding CUT level.
@@ -255,6 +316,8 @@ public:
     OcTreeHostData download() const;
 
 private:
+    void buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset);
+
     // Splits every leaf with split[i] != 0 into its eight children, keeping
     // Morton order. In local balance, bvh re-tests children of CUT leaves
     // before the next balance round.

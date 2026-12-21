@@ -157,7 +157,7 @@ __global__ void applySizeFieldFront(
     if (cut) flags[i] |= LeafSurface;
     if (level == maxLevel) return;
 
-    const double edge = ldexp(field.hMax, kBaseLevel - level);
+    const double edge = longestEdge(tree.grid, tree.codes[i], level);
     if (cut) {
         for (unsigned c = 0; c < 8 && edge <= target; ++c) {
             const double p[3] = {c & 1 ? box.hi[0] : box.lo[0],
@@ -228,7 +228,7 @@ __global__ void setFlagsKernel(std::uint32_t count, std::uint8_t mask, std::uint
 }
 
 // One wavefront round: ordinary 2:1 on faces, and a stricter lower bound
-// on non-CUT neighbors of CUT leaves, across faces and the 12 edges.
+// on non-CUT neighbors of CUT leaves, across faces and (IBM only) edges.
 // Only coarser neighbors can violate either rule; dyadic alignment means
 // one probe per face/edge suffices to find them.
 __global__ void balanceFront(
@@ -270,7 +270,7 @@ __global__ void balanceFront(
             if (cut && levels[j] < level) revisit = true;
         }
     }
-    if (cut) {
+    if (cut && !grid.overset) {
         for (int a = 0; a < 3; ++a) {
             const int b = (a + 1) % 3;
             for (int sa = 0; sa < 2; ++sa) {
@@ -470,12 +470,21 @@ OcTreeData::OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize) {
 }
 
 void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize) {
+    buildGrid(domain, baseSize, false);
+}
+
+void OcTreeData::buildOversetGrid(const Domain& domain, const mesh::Vec3d& baseSize) {
+    buildGrid(domain, baseSize, true);
+}
+
+void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset) {
     const double lo[3] = {domain.min.x, domain.min.y, domain.min.z};
     const double hi[3] = {domain.max.x, domain.max.y, domain.max.z};
     const double size[3] = {baseSize.x, baseSize.y, baseSize.z};
     const char* axisName = "xyz";
 
     GridGeometry grid;
+    grid.overset = overset;
     std::uint32_t maxCount = 1;
     std::uint64_t rootTotal = 1;
     for (int a = 0; a < 3; ++a) {
@@ -486,15 +495,26 @@ void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize
                 std::string("OcTreeData: invalid domain or base size along ") + axisName[a]
             );
         }
-        // Foundation FinalMeshGenerater::convertDx: nx = floor(L / dx) >= 1,
-        // split evenly.
-        const double count = std::max(1.0, std::floor(extent / size[a]));
+        // IBM uses Foundation convertDx (floor, then split evenly).
+        // OverSet adds a low-end root for remainders of at least half a
+        // spacing. Allow for division roundoff at the half-step threshold.
+        const double ratio = extent / size[a];
+        const double tol = 8.0 * std::numeric_limits<double>::epsilon() * ratio;
+        const double count = std::max(1.0, std::floor(overset ? ratio + 0.5 + tol : ratio));
         if (count > static_cast<double>(1u << (morton::kBitsPerAxis - 1))) {
             throw std::invalid_argument("OcTreeData: too many base cells along one axis");
         }
         grid.origin[a] = lo[a];
+        grid.upper[a] = hi[a];
         grid.rootCount[a] = static_cast<std::uint32_t>(count);
         grid.rootSize[a] = extent / count;
+        if (overset) {
+            const double dx = count == 1 ? extent : size[a];
+            const double remainder = std::abs(ratio - count) <= tol ? 0.0 : extent - count * dx;
+            grid.rootSize[a] = dx;
+            grid.firstRootSize[a] = dx + (remainder < 0.0 ? remainder : 0.5 * remainder);
+            grid.lastRootSize[a] = dx + 0.5 * std::max(0.0, remainder);
+        }
         maxCount = grid.rootCount[a] > maxCount ? grid.rootCount[a] : maxCount;
         rootTotal *= grid.rootCount[a];
     }
@@ -668,7 +688,7 @@ RefineStats OcTreeData::refineToSizeField(const surface::SurfaceData& surface,
     if (view.bvh.triangles != bvh.triangles || view.bvh.triangleCount != bvh.triangleCount) {
         throw std::invalid_argument("OcTreeData: size field belongs to a different surface");
     }
-    const double longest = std::max({grid_.rootSize[0], grid_.rootSize[1], grid_.rootSize[2]});
+    const double longest = grid_.maxRootSize();
     if (view.hMax != longest || view.hMin != std::ldexp(longest, kBaseLevel - maxLevel)) {
         throw std::invalid_argument("OcTreeData: size field bounds disagree with grid and maxLevel");
     }
@@ -845,10 +865,9 @@ std::uint32_t OcTreeData::locateSeed(const mesh::Vec3d& seed) const {
     const auto n = leafCount();
     // Leaf holding the seed point.
     const double point[3] = {seed.x, seed.y, seed.z};
-    const double units = static_cast<double>(unitsPerRoot(grid_));
     std::uint32_t u[3];
     for (int a = 0; a < 3; ++a) {
-        const double t = (point[a] - grid_.origin[a]) / (grid_.rootSize[a] / units);
+        const double t = unitCoordinate(grid_, a, point[a]);
         if (!(t >= 0.0) || !(t <= static_cast<double>(grid_.unitCount[a]))) {
             throw std::invalid_argument("OcTreeData: the seed point lies outside the domain");
         }

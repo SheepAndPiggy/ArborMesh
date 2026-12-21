@@ -127,9 +127,8 @@ __global__ void computePoints(
     const std::uint64_t nz = grid.unitCount[2] + 1ull;
     const std::uint64_t key = keys[i];
     const std::uint64_t u[3] = {key / (ny * nz), (key / nz) % ny, key % nz};
-    const double units = static_cast<double>(unitsPerRoot(grid));
     for (int a = 0; a < 3; ++a) {
-        xyz[3 * i + a] = grid.origin[a] + static_cast<double>(u[a]) * (grid.rootSize[a] / units);
+        xyz[3 * i + a] = worldCoordinate(grid, a, static_cast<std::uint32_t>(u[a]));
     }
 }
 
@@ -422,8 +421,7 @@ VtuWriteStats writeVtuSlice(
         throw std::invalid_argument("OcTreeVtuWriter: slice axis must be 0, 1 or 2");
     }
     const GridGeometry& grid = tree.grid();
-    const double scale = grid.rootSize[axis] / static_cast<double>(unitsPerRoot(grid));
-    const double unit = (value - grid.origin[axis]) / scale;
+    const double unit = unitCoordinate(grid, axis, value);
     if (!(unit >= 0.0) || unit > static_cast<double>(grid.unitCount[axis])) {
         throw std::invalid_argument("OcTreeVtuWriter: slice plane lies outside the domain");
     }

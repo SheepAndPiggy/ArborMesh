@@ -324,7 +324,7 @@ struct Hit {
     bool strict;
 };
 
-__device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t excludedBlock) {
+__device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver) {
     const double xyz[] = {p.x, p.y, p.z};
     uint32_t best = kMissing;
     double error = kRelaxed;
@@ -342,8 +342,13 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t excludedBlock) {
         }
         const auto index = s.sortedIds[node - base];
         const auto cell = s.cells[index];
-        if (cell.block == excludedBlock) continue;
+        if (s.backgroundCount + index == receiver) continue;
         const double e = inverseError(cell, p);
+        // A merged block may contain two overlapping shells. Only a true
+        // interior match may supply a face from the same block; do not
+        // extrapolate across adjacent faces of the receiver itself.
+        if (receiver != kMissing && cell.block == s.cells[receiver-s.backgroundCount].block &&
+            e > 1.e-10) continue;
         const auto id = s.backgroundCount + index;
         if (e < kRelaxed && (e < error || (e == error && id < best))) {
             error = e;
@@ -374,21 +379,20 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i) {
     double xyz[] = {p.x, p.y, p.z};
     uint32_t u[3];
     for (int d = 0; d < 3; ++d) {
-        const double lo = grid.origin[d], hi = lo + grid.rootSize[d] * grid.rootCount[d];
+        const double lo = grid.origin[d], hi = octree::worldCoordinate(grid, d, grid.unitCount[d]);
         if (xyz[d] < lo || xyz[d] > hi) {
             // Match adjustPointToBBox only for samples just beyond a domain face.
             const double edge = xyz[d] < lo ? lo : hi;
             if (fabs(xyz[d] - edge) >= 0.05 * meanEdge(cell)) return {kMissing, false};
             xyz[d] = edge;
         }
-        const double scale = grid.rootSize[d] / octree::unitsPerRoot(grid);
-        const double t = (xyz[d] - lo) / scale;
+        const double t = octree::unitCoordinate(grid, d, xyz[d]);
         u[d] = t >= grid.unitCount[d] ? grid.unitCount[d] - 1 : static_cast<uint32_t>(t);
     }
     const auto code = morton::encode(u[0], u[1], u[2]);
     const auto leaf = octree::findLeaf(s.tree.codes, s.tree.count, code);
     if (s.compact[leaf] != kMissing) return {s.compact[leaf], true};
-    return volumeDonor(s, {xyz[0], xyz[1], xyz[2]}, cell.block);
+    return volumeDonor(s, {xyz[0], xyz[1], xyz[2]}, face.cell);
 }
 
 __global__ void searchSamples(Search s, const Face* faces, std::size_t count, Hit* hits) {

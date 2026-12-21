@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <fstream>
 #include <functional>
@@ -10,6 +11,7 @@
 #include <locale>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace overset {
 namespace {
@@ -70,14 +72,50 @@ std::ofstream openOutput(const std::filesystem::path& path) {
     return out;
 }
 
+// Format directly into a bounded chunk, with the same precision as openOutput.
+class AsciiBuffer {
+public:
+    explicit AsciiBuffer(std::ostream& out) : out_(out) {}
+
+    template <typename T>
+    void put(T value, char separator) {
+        // Leave room for a signed 64-bit integer or a double and its separator.
+        if (sizeof(data_) - size_ < 32) flush();
+        auto* first = data_ + size_;
+        auto* last = data_ + sizeof(data_) - 1;
+        std::to_chars_result result;
+        if constexpr (std::is_floating_point_v<T>) {
+            result = std::to_chars(first, last, value, std::chars_format::general,
+                                   std::numeric_limits<double>::max_digits10);
+        } else {
+            result = std::to_chars(first, last, value);
+        }
+        if (result.ec != std::errc{}) throw std::runtime_error("Overset: cannot format value");
+        *result.ptr = separator;
+        size_ = result.ptr - data_ + 1;
+    }
+
+    void flush() {
+        out_.write(data_, size_);
+        size_ = 0;
+    }
+
+private:
+    std::ostream& out_;
+    char data_[65536];
+    std::size_t size_ = 0;
+};
+
 // Generate rebased indices and cell fields in bounded chunks, without building
 // a second copy of the combined mesh.
 template <typename T, typename Get>
 void values(std::ostream& out, bool ascii, std::size_t count, Get get) {
     if (ascii) {
+        AsciiBuffer buffer(out);
         for (std::size_t i = 0; i < count; ++i) {
-            out << +get(i) << (i % 8 == 7 || i + 1 == count ? '\n' : ' ');
+            buffer.put(get(i), i % 8 == 7 || i + 1 == count ? '\n' : ' ');
         }
+        buffer.flush();
         return;
     }
     std::array<T, 8192> buffer;
@@ -133,16 +171,26 @@ void writeVtu(const std::filesystem::path& path, const Background& bg,
         << totals.cells << "\">\n      <Points>\n";
     array("Float64", "Points", 3, totals.points * 3 * sizeof(double), [&] {
         if (ascii) {
+            AsciiBuffer buffer(out);
             for (std::size_t i = 0; i < data.points.size(); i += 3) {
-                out << data.points[i] << ' ' << data.points[i + 1] << ' ' << data.points[i + 2] << '\n';
+                buffer.put(data.points[i], ' ');
+                buffer.put(data.points[i + 1], ' ');
+                buffer.put(data.points[i + 2], '\n');
             }
+            buffer.flush();
         } else {
             arrayValues(out, false, data.points);
         }
         for (const auto& block : blocks) {
             const auto& points = block.volume.points;
             if (ascii) {
-                for (const auto& p : points) out << p.x << ' ' << p.y << ' ' << p.z << '\n';
+                AsciiBuffer buffer(out);
+                for (const auto& p : points) {
+                    buffer.put(p.x, ' ');
+                    buffer.put(p.y, ' ');
+                    buffer.put(p.z, '\n');
+                }
+                buffer.flush();
             } else {
                 static_assert(sizeof(mesh::Vec3d) == 3 * sizeof(double));
                 out.write(reinterpret_cast<const char*>(points.data()), points.size() * sizeof(mesh::Vec3d));
@@ -166,11 +214,13 @@ void writeVtu(const std::filesystem::path& path, const Background& bg,
             const auto& v = block.volume;
             const auto index = [&](auto i) { return base + v.connectivity[i]; };
             if (ascii) {
+                AsciiBuffer buffer(out);
                 for (std::size_t i = 0; i < v.types.size(); ++i) {
                     for (auto j = v.offsets[i]; j < v.offsets[i + 1]; ++j) {
-                        out << index(j) << (j + 1 == v.offsets[i + 1] ? '\n' : ' ');
+                        buffer.put(index(j), j + 1 == v.offsets[i + 1] ? '\n' : ' ');
                     }
                 }
+                buffer.flush();
             } else if (wide) {
                 values<std::int64_t>(out, false, v.connectivity.size(), index);
             } else {

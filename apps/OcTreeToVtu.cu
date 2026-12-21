@@ -114,6 +114,7 @@ struct Options {
     unsigned extra = 0;
     unsigned seamExtra = 4;
     bool foundationVtu = false;
+    bool repairOverlap = false;
     int level = -1;
     bool featureSizing = false;
     feature::SizeFieldOptions sizing;
@@ -144,7 +145,7 @@ struct Options {
         "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
         "          or --overset-config blocks.json; --seed is mandatory for OverSet\n"
-        "          [--co-resident-extra-level N] [--seam-extra-level N]\n"
+        "          [--co-resident-extra-level N] [--seam-extra-level N] [--repair-overlap (DMH only)]\n"
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          --root <dx> <dy> <dz> --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
@@ -286,6 +287,8 @@ Options parse(int argc, char** argv) {
             o.slice = std::make_pair(axis, number());
         } else if (key == "--wall-distance") {
             o.wallDistance = true;
+        } else if (key == "--repair-overlap") {
+            o.repairOverlap = true;
         } else if (key == "--dmh") {
             o.dmh = true;
         } else if (key == "--foundation-vtu") {
@@ -334,6 +337,9 @@ Options parse(int argc, char** argv) {
         o.blocks.push_back({o.surfacePath, *nearWall, *top});
     } else if (!o.blocks.empty() && !o.surfacePath.empty()) {
         throw std::invalid_argument("IBM and OverSet blocks cannot be mixed");
+    }
+    if (o.repairOverlap && (o.blocks.empty() || !o.dmh)) {
+        throw std::invalid_argument("--repair-overlap requires Full OverSet and --dmh");
     }
     if (o.blocks.empty() && oversetOptions) throw std::invalid_argument("extra levels require OverSet");
     if (!o.blocks.empty()) {
@@ -441,9 +447,11 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     }
     row("Full OverSet input", lap(mark), std::to_string(blocks.size()) + " blocks, " +
         std::to_string(nearCells) + " near-wall cells");
-    octree::OcTreeData tree(domain, rootSize);
+    octree::OcTreeData tree;
+    tree.buildOversetGrid(domain, rootSize);
     const auto& grid = tree.grid();
     if (unsigned(o.level) > grid.unitLevel) throw std::invalid_argument("level exceeds Morton depth");
+    row("base grid", lap(mark));
     surface::SurfaceData wall;
     if (!walls.geometry.triangles.empty()) {
         const auto& normals = walls.attributes.corner_normals;
@@ -451,15 +459,24 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
         wall.build(walls.geometry, normals);
         walls = {};
     }
+    if (!wall.empty()) row("wall LBVH", lap(mark));
     std::optional<feature::SizeField> field;
     if (o.featureSizing) {
-        const double bulk = std::max({grid.rootSize[0], grid.rootSize[1], grid.rootSize[2]});
+        const double bulk = grid.maxRootSize();
         field.emplace(wall, std::ldexp(bulk, octree::kBaseLevel - o.level), bulk, o.sizing);
     }
-    row("base grid and sizing", lap(mark));
+    if (field) row("feature size field", lap(mark));
+    overset::Timings times;
     const overset::Refinement opt{unsigned(o.level), o.extra, o.cutLayers, o.seamExtra, o.dmh};
-    auto bg = overset::generate(tree, blocks, o.seeds, opt, field ? &*field : nullptr, o.regions);
+    auto bg = overset::generate(tree, blocks, o.seeds, opt, field ? &*field : nullptr, o.regions, &times);
     row("refine, cut holes and compact", lap(mark), std::to_string(tree.leafCount()) + " leaves");
+    row("  interface and volume LBVH", times.index);
+    row("  adaptive and region refine", times.refinement);
+    row("  balance and layers", times.balance);
+    row("  adjacency and seed lookup", times.adjacency);
+    row("  zone classification", times.zones, std::to_string(times.partitions) + " passes");
+    row("  near-wall coverage", times.coverage, std::to_string(times.covered) + " extra holes");
+    row("  face repair and compaction", times.compact);
     const auto top = std::count_if(bg.topBlock.begin(), bg.topBlock.end(), [](auto id) { return id != 0; });
     std::cout << "  background: outer " << bg.mesh.cellCount()-top << ", top " << top
               << ", embedded " << bg.embedded << ", cut " << bg.cut << ", solid " << bg.solid
@@ -476,7 +493,21 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
         }
     }
 #if defined(MESHREFINE_FOUNDATION_EXPORT)
-    if (o.dmh || o.foundationVtu) overset::exportFoundation(o.out, tree, bg, blocks, o.dmh);
+    if (o.dmh || o.foundationVtu) {
+        overset::exportFoundation(o.out, tree, bg, blocks, o.dmh, o.repairOverlap, &times);
+        if (o.dmh) {
+            row("  DMH face topology", times.topology);
+            row("  donor search and checks", times.donors, std::to_string(times.links) +
+                " links, max receivers/donor " + std::to_string(times.peakReceivers));
+            row("  DMH assembly and write", times.nativeWrite);
+            if (times.repairedBlocks) {
+                std::cout << "  repaired blocks: " << times.repairedBlocks
+                          << ", final near-wall cells: " << times.nearCells
+                          << ", final fluid cells: " << bg.mesh.cellCount()+times.nearCells << '\n';
+            }
+        }
+        row("  Foundation VTU files", times.vtu);
+    }
 #endif
     if (o.full) overset::writeVtu(o.out + ".vtu", bg, blocks);
     if (o.dat) overset::writeTecplot(o.out + ".dat", bg, blocks);

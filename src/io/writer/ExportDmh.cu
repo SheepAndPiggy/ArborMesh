@@ -298,10 +298,32 @@ void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData&
 
 void overset::exportFoundation(const std::filesystem::path& directory,
                                const octree::OcTreeData& tree, const Background& bg,
-                               const std::vector<Block>& blocks, bool native) {
+                               const std::vector<Block>& blocks, bool native,
+                               bool repairOverlap, Timings* timings) {
+    Timings scratch;
+    auto& times = timings ? *timings : scratch;
     foundation::publishDirectory(directory, [&](const std::filesystem::path& staging) {
-        if (native) writeDmh(staging / "mesh.dmh", tree, bg, blocks);
-        writeVtu(staging / "FluidZone.vtu", bg, blocks, true);
+        std::vector<Block> repaired;
+        TopMasks parentTop(blocks.size());
+        times.peakReceivers = 0;
+        while (native) {
+            TopMasks nextTop(blocks.size());
+            const auto& current = repaired.empty() ? blocks : repaired;
+            if (assemble(staging / "mesh.dmh", tree, bg, current, times, parentTop,
+                         repairOverlap ? &nextTop : nullptr)) break;
+
+            StageClock retry;
+            if (repaired.empty()) repaired = blocks;
+            for (std::size_t b = 0; b < blocks.size(); ++b) {
+                if (nextTop[b].empty()) continue;
+                if (parentTop[b].empty()) ++times.repairedBlocks;
+                parentTop[b] = std::move(nextTop[b]);
+                repaired[b].volume = refineBlock(repaired[b].volume);
+            }
+            retry.record(times.topology);
+        }
+        StageClock clock;
+        writeVtu(staging / "FluidZone.vtu", bg, repaired.empty() ? blocks : repaired, true);
         for (int face = 0; face < mesh::kDomainBoundaryCount; ++face) {
             const auto patch = bg.mesh.extractBoundary(static_cast<mesh::DomainBoundary>(face));
             foundation::ascii_vtu_detail::writeFlatPart(
@@ -312,5 +334,6 @@ void overset::exportFoundation(const std::filesystem::path& directory,
             mesh::writeVtu((staging / ("geom" + suffix + ".vtu")).string(), blocks[i].wall);
             mesh::writeVtu((staging / ("top" + suffix + ".vtu")).string(), blocks[i].top);
         }
+        clock.record(times.vtu);
     });
 }
