@@ -350,11 +350,11 @@ __global__ void faceOccupancy(OcTreeDeviceView tree, const unsigned* neighbors,
     }
 }
 
-__global__ void markPartialFaces(unsigned n, const unsigned* masks, Byte* split, unsigned* any) {
+__global__ void markPartialFaces(unsigned n, const unsigned* masks, Byte* split, unsigned* count) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     split[i] = (masks[i] & (masks[i] >> 1) & 0x555u) != 0;
-    if (split[i]) atomicExch(any, 1u);
+    if (split[i]) atomicAdd(count, 1u);
 }
 
 __global__ void packNeighbors(unsigned n, const unsigned* neighbors, unsigned count,
@@ -432,7 +432,9 @@ std::optional<Background> partition(octree::OcTreeData& tree, Surfaces surfaces,
     faceOccupancy<<<grid, threads>>>(tree.deviceView(), neighbors.data(), state.data(), selected.data());
     markPartialFaces<<<grid, threads>>>(n, selected.data(), barriers.data(), invalid.data());
     gpu::check(cudaGetLastError(), "check partial OverSet faces");
-    if (invalid.download()[0]) {
+    const unsigned partial = invalid.download()[0];
+    if (partial) {
+        times.partialSplits += partial;
         tree.splitLeaves(barriers.data());
         clock.record(times.compact);
         return std::nullopt;

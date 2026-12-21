@@ -53,6 +53,7 @@ struct Timings {
     double zones = 0, coverage = 0, compact = 0;
     double topology = 0, donors = 0, nativeWrite = 0, vtu = 0;
     unsigned partitions = 0, peakReceivers = 0;
+    std::size_t partialSplits = 0;
     std::size_t covered = 0, links = 0, repairedBlocks = 0, nearCells = 0;
 };
 

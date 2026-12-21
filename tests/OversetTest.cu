@@ -196,6 +196,39 @@ void verifyNarrowOverlap() {
     }
 }
 
+void verifyPartialFaces() {
+    // Unlike r=0.78 below, the first retained layer starts at 0.75 at L4
+    // and 0.8125 at L5. A local split therefore exposes a mixed coarse face.
+    octree::OcTreeData tree;
+    tree.buildOversetGrid({{-2,-2,-2},{2,2,2}}, {1,1,1});
+    const auto patch = refine::RefineRegion::box({{0.84,-0.1,-0.1},{0.86,0.1,0.1}}, 5,
+                                                  refine::RefineMode::Surface);
+    overset::Timings times;
+    const auto bg = overset::generate(tree, {shell(0)}, {{1.8,1.8,1.8}}, {5}, nullptr, {patch}, &times);
+    const auto data = tree.download();
+    double volume = 0;
+    unsigned top = 0;
+    for (std::size_t k = 0; k < bg.leaves.size(); ++k) {
+        const auto i = bg.leaves[k];
+        const auto box = octree::cellBox(tree.grid(), data.codes[i], data.levels[i]);
+        double cell = 1;
+        bool outside = false, touches = true;
+        for (int a = 0; a < 3; ++a) {
+            cell *= box.hi[a]-box.lo[a];
+            outside |= box.lo[a] >= 0.8125 || box.hi[a] <= -0.8125;
+            touches &= box.lo[a] <= 0.85 && box.hi[a] >= -0.85;
+        }
+        check(outside && bg.topBlock[k] == unsigned(touches), "wrong shell boundary or Top owner");
+        if (touches) check(data.levels[i] == 5, "mixed-face propagation stopped early");
+        volume += cell;
+        top += bg.topBlock[k] != 0;
+    }
+    check(times.partialSplits > 0, "expected mixed-face repair");
+    check(top == 28*28*28 - 26*26*26, "incorrect Top shell count");
+    check(volume == 64 - 1.625*1.625*1.625, "wrong fluid volume after face repair");
+    check(tree.leafCount() == 23136 && bg.leaves.size() == 18104, "unexpected shell refinement");
+}
+
 void verifyRegion() {
     octree::OcTreeData tree({{-2,-2,-2},{2,2,2}}, {1,1,1});
     // With r=0.78 the hole boundary is x=0.75 at both L4 and L5.
@@ -235,6 +268,7 @@ int main() {
 #endif
         verify({shell(0)});
         verifyRegion();
+        verifyPartialFaces();
         verifyNarrowOverlap();
         verify({shell(-1.25), shell(1.25)});
         // A single Top inside another shell is removed. Cells at the

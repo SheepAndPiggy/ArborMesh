@@ -477,7 +477,8 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     row("  adjacency and seed lookup", times.adjacency);
     row("  zone classification", times.zones, std::to_string(times.partitions) + " passes");
     row("  near-wall coverage", times.coverage, std::to_string(times.covered) + " extra holes");
-    row("  face repair and compaction", times.compact);
+    row("  face repair and compaction", times.compact,
+        std::to_string(times.partialSplits) + " partial-face splits");
     const auto top = std::count_if(bg.topBlock.begin(), bg.topBlock.end(), [](auto id) { return id != 0; });
     std::cout << "  background: outer " << bg.mesh.cellCount()-top << ", top " << top
               << ", embedded " << bg.embedded << ", cut " << bg.cut << ", solid " << bg.solid
