@@ -285,7 +285,7 @@ void writeTecplot(const std::filesystem::path& path, const Background& bg,
                   const std::vector<Block>& blocks) {
     const auto totals = validate(bg, blocks);
     auto out = openOutput(path);
-    out << "TITLE = \"MeshRefineCUDA Overset\"\nVARIABLES = \"X\" \"Y\" \"Z\"";
+    out << "TITLE = \"ArborMesh Overset\"\nVARIABLES = \"X\" \"Y\" \"Z\"";
     if (totals.distance) out << " \"wall_distance\"";
     out << " \"level\" \"overset_state\" \"block_id\"\n";
     const auto zone = [&](const std::string& name, std::size_t nodes, std::size_t cells, bool hex) {

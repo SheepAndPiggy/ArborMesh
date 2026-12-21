@@ -341,7 +341,7 @@ std::vector<std::string> VolumeMesh::writeParts(const std::string& prefix) const
 TecplotZone toTecplotZone(const VolumeMesh& volume, const std::string& zoneName) {
     const VolumeData& d = volume.data();
     TecplotZone zone;
-    zone.title = "MeshRefineCUDA octree";
+    zone.title = "ArborMesh octree";
     zone.zoneName = zoneName;
     zone.points = d.points;
     zone.connectivity = d.connectivity;

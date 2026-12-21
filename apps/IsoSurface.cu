@@ -1,8 +1,8 @@
 // Extracts the zero (or any) iso-surface of a point field from a Tecplot
-// ASCII .dat volume written by octree_to_vtu --dat, on the GPU.
+// ASCII .dat volume written by arbormesh3d --dat, on the GPU.
 //
 // Usage:
-//   dat_isosurface <input.dat> <output.stl|output.vtu> [--iso <value>]
+//   arbormesh_iso <input.dat> <output.stl|output.vtu> [--iso <value>]
 //                  [--variable <name>]   (default wall_distance)
 
 #include "IsoSurface.hpp"
@@ -15,10 +15,11 @@
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr,
+        const bool help = argc == 2 && std::string(argv[1]) == "--help";
+        std::fprintf(help ? stdout : stderr,
                      "usage: %s <input.dat> <output.stl|output.vtu> [--iso <value>] [--variable <name>]\n",
                      argv[0]);
-        return 2;
+        return help ? 0 : 2;
     }
     try {
         const std::string input = argv[1];
@@ -47,7 +48,7 @@ int main(int argc, char** argv) {
         std::printf("  extraction (GPU + weld)      %.4f s\n", stats.seconds);
         std::printf("  total incl. read/write       %.4f s\n", total);
     } catch (const std::exception& error) {
-        std::cerr << "dat_isosurface failed: " << error.what() << '\n';
+        std::cerr << "arbormesh_iso failed: " << error.what() << '\n';
         return 1;
     }
     return 0;

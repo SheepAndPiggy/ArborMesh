@@ -71,7 +71,7 @@ void testExport() {
     wall.positions = {{-10, -10, 10.25}, {10, -10, 0.25}, {10, 10, -9.75}, {-10, 10, 0.25}};
     wall.triangles = {{0, 1, 2}, {0, 2, 3}};
 
-    char scratch[] = "/tmp/meshrefine-foundation.XXXXXX";
+    char scratch[] = "/tmp/arbormesh-foundation.XXXXXX";
     require(mkdtemp(scratch) != nullptr, "mkdtemp failed");
     const std::filesystem::path out = scratch;
     foundation::exportDmh(out, tree, wall);

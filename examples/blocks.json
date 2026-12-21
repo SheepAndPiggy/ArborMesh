@@ -1,0 +1,5 @@
+{
+  "blocks": [
+    {"type": "full_overset", "geometry": "wall.vtu", "near_wall": "near-wall.vtu", "top": "top.vtu"}
+  ]
+}

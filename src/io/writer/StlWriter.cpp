@@ -114,7 +114,7 @@ void writeBinaryStl(const std::string& path, const MeshIR& mesh) {
     }
 
     std::array<char, 80> header{};
-    constexpr char description[] = "MeshRefineCUDA Binary STL";
+    constexpr char description[] = "ArborMesh Binary STL";
     std::copy(
         description,
         description + sizeof(description) - 1,

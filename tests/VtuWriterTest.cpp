@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -44,6 +45,23 @@ mesh::MeshIR makeMesh() {
         {0.0, 0.0, 1.0},
     };
     return mesh;
+}
+
+// The surface reader accepts legacy PolyData and header-inclusive lengths.
+// Check the VTU container separately so a round trip cannot mask either bug.
+void checkVtu(const std::filesystem::path& path, bool raw) {
+    std::ifstream input(path, std::ios::binary);
+    const std::string xml{std::istreambuf_iterator<char>(input), {}};
+    check(xml.find(R"(<VTKFile type="UnstructuredGrid")") != std::string::npos &&
+          xml.find("<Cells>") != std::string::npos &&
+          xml.find(R"(Name="types")") != std::string::npos, "expected VTU cells");
+    if (raw) {
+        const auto marker = xml.find("<AppendedData encoding=\"raw\">\n_");
+        check(marker != std::string::npos, "missing appended data");
+        const auto start = xml.find('_', marker) + 1;
+        check(xml.substr(start, 4) == std::string("\x60\0\0\0", 4),
+              "expected 4 points x 3 coordinates x 8 bytes, excluding header");
+    }
 }
 
 void compare(const mesh::MeshIR& original, const mesh::MeshIR& loaded) {
@@ -117,6 +135,7 @@ int main() {
             original,
             mesh::VtuOutputEncoding::Ascii
         );
+        checkVtu(asciiPath, false);
         const mesh::MeshIR asciiLoaded = mesh::readVtu(asciiPath.string());
         check(asciiLoaded.metadata.source_format == "VTU ASCII",
               "ASCII output was not detected");
@@ -127,6 +146,7 @@ int main() {
             original,
             mesh::VtuOutputEncoding::AppendedRaw
         );
+        checkVtu(rawPath, true);
         const mesh::MeshIR rawLoaded = mesh::readVtu(rawPath.string());
         check(rawLoaded.metadata.source_format == "VTU Appended Raw",
               "appended-raw output was not detected");

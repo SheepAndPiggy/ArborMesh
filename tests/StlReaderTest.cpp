@@ -199,9 +199,9 @@ int main(int argc, char** argv) {
         const std::filesystem::path directory =
             std::filesystem::temp_directory_path();
         const std::filesystem::path asciiPath =
-            directory / ("meshrefine_ascii_" + suffix + ".stl");
+            directory / ("arbormesh_ascii_" + suffix + ".stl");
         const std::filesystem::path binaryPath =
-            directory / ("meshrefine_binary_" + suffix + ".stl");
+            directory / ("arbormesh_binary_" + suffix + ".stl");
 
         testAsciiStl(asciiPath);
         testBinaryStl(binaryPath);

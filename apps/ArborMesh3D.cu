@@ -3,7 +3,7 @@
 // wall-clock time per stage.
 //
 // Usage:
-//   octree_to_vtu --stl <surface.stl> --level <L>
+//   arbormesh3d --stl <surface.stl> --level <L>
 //                 --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>
 //                 --root <dx> <dy> <dz> --out <prefix>
 //
@@ -25,7 +25,7 @@
 //                 [--iso <value>]           also extract that iso-surface to <prefix>_iso.stl
 //                                           (off by default; needs --wall-distance)
 
-#if defined(MESHREFINE_FOUNDATION_EXPORT)
+#if defined(ARBORMESH_FOUNDATION_EXPORT)
 #include "ExportDmh.hpp"
 #endif
 
@@ -130,22 +130,18 @@ struct Options {
     std::vector<refine::RefineRegion> regions;
     bool wallDistance = false;
     bool dat = false;
-#if defined(MESHREFINE_DMH_DEFAULT)
-    bool dmh = true;
-#else
     bool dmh = false;
-#endif
     std::optional<double> iso;
 };
 
-[[noreturn]] void usage(const char* program) {
+[[noreturn]] void usage(const char* program, int status = 2) {
     std::fprintf(
-        stderr,
+        status == 0 ? stdout : stderr,
         "usage: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
         "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
         "          or --overset-config blocks.json; --seed is mandatory for OverSet\n"
-        "          [--co-resident-extra-level N] [--seam-extra-level N] [--repair-overlap (DMH only)]\n"
+        "          [--co-resident-extra-level N] [--seam-extra-level N]\n"
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          --root <dx> <dy> <dz> --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
@@ -156,10 +152,15 @@ struct Options {
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
         "          [--medial-points path.vtp]  export retained medial points and sizes (requires --feature-size)\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
-        "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n",
+#if defined(ARBORMESH_FOUNDATION_EXPORT)
+        "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n"
+        "          [--repair-overlap]  repair overloaded HEX8 blocks during OverSet --dmh export\n",
+#else
+        "          Foundation export unavailable in this build.\n",
+#endif
         program
     );
-    std::exit(2);
+    std::exit(status);
 }
 
 Options parse(int argc, char** argv) {
@@ -394,7 +395,7 @@ Options parse(int argc, char** argv) {
         }
     }
     if (o.dmh || o.foundationVtu) {
-#if !defined(MESHREFINE_FOUNDATION_EXPORT)
+#if !defined(ARBORMESH_FOUNDATION_EXPORT)
         throw std::invalid_argument("Foundation output mode requires the Foundation SDK at build time");
 #endif
         if (!o.seed) throw std::invalid_argument("Foundation output requires --seed");
@@ -492,7 +493,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
             block.volume.pointDistance = walldist::computeSignedDistance(wall, xyz);
         }
     }
-#if defined(MESHREFINE_FOUNDATION_EXPORT)
+#if defined(ARBORMESH_FOUNDATION_EXPORT)
     if (o.dmh || o.foundationVtu) {
         overset::exportFoundation(o.out, tree, bg, blocks, o.dmh, o.repairOverlap, &times);
         if (o.dmh) {
@@ -524,6 +525,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string(argv[1]) == "--help") usage(argv[0], 0);
         const Options o = parse(argc, argv);
         const Clock::time_point start = Clock::now();
         Clock::time_point mark = start;
@@ -610,7 +612,7 @@ int main(int argc, char** argv) {
         }
 
         double tDmh = 0.0;
-#if defined(MESHREFINE_FOUNDATION_EXPORT)
+#if defined(ARBORMESH_FOUNDATION_EXPORT)
         if (o.dmh || o.foundationVtu) {
             foundation::exportDmh(o.out, tree, surfaceMesh.geometry, o.dmh);
             tDmh = lap(mark);

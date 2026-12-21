@@ -27,7 +27,7 @@ struct Options {
     bool feature = false, distance = false, tecplot = false;
 };
 void usage() {
-    std::cout << "quadtree_to_vtu --geometry outline.xy --domain xmin ymin xmax ymax\n"
+    std::cout << "arbormesh2d --geometry outline.xy --domain xmin ymin xmax ymax\n"
                  "  --root dx dy --level L --seed x y --out prefix\n"
                  "  [--feature-size] [--gradation A] [--gap-layers N]\n"
                  "  [--circle-points N] [--sharp-angle degrees] [--wall-distance] [--tecplot]\n"
@@ -246,7 +246,7 @@ int main(int argc, char** argv) {
                   << " s, wall distance " << seconds(meshEnd, distanceEnd) << " s, write " << seconds(distanceEnd, end)
                   << " s, total " << seconds(start, end) << " s\n";
     } catch (const std::exception& error) {
-        std::cerr << "quadtree_to_vtu failed: " << error.what() << '\n';
+        std::cerr << "arbormesh2d failed: " << error.what() << '\n';
         return 1;
     }
 }

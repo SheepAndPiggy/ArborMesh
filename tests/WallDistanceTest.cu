@@ -284,7 +284,7 @@ void testPipelineAndIso(bool uniform) {
     }
 
     // DAT round trip.
-    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "meshrefine_walldistance_test";
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "arbormesh_walldistance_test";
     std::filesystem::create_directories(dir);
     const std::string dat = (dir / (uniform ? "uniform.dat" : "adaptive.dat")).string();
     mesh::writeTecplotDat(dat, mesh::toTecplotZone(volume));

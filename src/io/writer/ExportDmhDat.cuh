@@ -92,7 +92,7 @@ std::uintmax_t datFileSize(long long hexCells, long long tetraCells, int pointsP
 class TemporaryDat {
 public:
     explicit TemporaryDat(const std::filesystem::path& directory)
-        : path_((directory / ".meshrefine-dat-XXXXXX").string()) {
+        : path_((directory / ".arbormesh-dat-XXXXXX").string()) {
         const int fd = mkstemp(path_.data());
         if (fd < 0) {
             throw std::system_error(errno, std::generic_category(),

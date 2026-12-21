@@ -106,7 +106,7 @@ void rejectInvalid(const std::filesystem::path& file) {
 int main() {
     try {
         const auto directory = std::filesystem::temp_directory_path() /
-            ("meshrefine_overset_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            ("arbormesh_overset_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         check(std::filesystem::create_directory(directory), "test directory");
         roundTrip(directory);
         rejectInvalid(directory / "invalid.vtu");

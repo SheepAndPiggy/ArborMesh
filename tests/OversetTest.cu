@@ -1,5 +1,5 @@
 #include "Overset.hpp"
-#ifdef MESHREFINE_FOUNDATION_EXPORT
+#ifdef ARBORMESH_FOUNDATION_EXPORT
 #include "dmx_mesh_api.h"
 #include "ExportDmh.hpp"
 #include <memory>
@@ -81,12 +81,12 @@ void verify(const std::vector<overset::Block>& blocks) {
     check(active == bg.leaves.size(), "retained covered leaves");
 }
 
-#ifdef MESHREFINE_FOUNDATION_EXPORT
+#ifdef ARBORMESH_FOUNDATION_EXPORT
 void verifyDmh() {
     octree::OcTreeData tree({{-3,-2,-2},{3,2,2}}, {1,1,1});
     const std::vector<overset::Block> blocks{shell(0)};
     const auto bg = overset::generate(tree, blocks, {{-2.8,1.8,1.8}}, {5,0,0,4,true});
-    char scratch[] = "/tmp/meshrefine-overset.XXXXXX";
+    char scratch[] = "/tmp/arbormesh-overset.XXXXXX";
     check(mkdtemp(scratch) != nullptr, "temporary directory");
     const auto file = std::filesystem::path(scratch) / "mesh.dmh";
     overset::writeDmh(file, tree, bg, blocks);
@@ -149,7 +149,7 @@ void verifyRepair() {
     const std::vector<overset::Block> blocks{shell(0)};
     const auto region = refine::RefineRegion::box({{-1,-1,-1},{1,1,1}}, 5, refine::RefineMode::Surface);
     const auto bg = overset::generate(tree, blocks, {{-2.8,1.8,1.8}}, {5,0,0,4,true}, nullptr, {region});
-    char scratch[] = "/tmp/meshrefine-repair.XXXXXX";
+    char scratch[] = "/tmp/arbormesh-repair.XXXXXX";
     check(mkdtemp(scratch) != nullptr, "temporary directory");
     const auto file = std::filesystem::path(scratch) / "mesh.dmh";
     bool rejected = false;
@@ -229,7 +229,7 @@ void mustFail(F fn) {
 
 int main() {
     try {
-#ifdef MESHREFINE_FOUNDATION_EXPORT
+#ifdef ARBORMESH_FOUNDATION_EXPORT
         verifyDmh();
         verifyRepair();
 #endif

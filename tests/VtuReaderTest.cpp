@@ -251,9 +251,9 @@ int main() {
         const std::filesystem::path directory =
             std::filesystem::temp_directory_path();
         const std::filesystem::path asciiPath =
-            directory / ("meshrefine_ascii_" + suffix + ".vtu");
+            directory / ("arbormesh_ascii_" + suffix + ".vtu");
         const std::filesystem::path rawPath =
-            directory / ("meshrefine_raw_" + suffix + ".vtu");
+            directory / ("arbormesh_raw_" + suffix + ".vtu");
 
         testAsciiPolyData(asciiPath);
         testAppendedRawUnstructuredGrid(rawPath);

@@ -266,7 +266,7 @@ void testSeedErrors() {
 int main() {
     try {
         const std::filesystem::path outDir =
-            std::filesystem::temp_directory_path() / "meshrefine_zone_test";
+            std::filesystem::temp_directory_path() / "arbormesh_zone_test";
         std::filesystem::create_directories(outDir);
 
         // Seed outside a solid box.

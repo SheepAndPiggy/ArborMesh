@@ -55,17 +55,17 @@ Vec3d triangleNormal(const Vec3d& a, const Vec3d& b, const Vec3d& c) {
     });
 }
 
-struct PreparedPolyData {
+struct PreparedSurface {
     std::vector<double> points;
     std::vector<std::uint64_t> connectivity;
-    std::vector<std::uint64_t> offsets{0};
+    std::vector<std::uint64_t> offsets;
     std::vector<std::uint32_t> regionIds;
     std::vector<std::uint64_t> sourceFaceIds;
     std::vector<double> cornerNormals;
     double lengthScale = 1.0;
 };
 
-PreparedPolyData preparePolyData(
+PreparedSurface prepareSurface(
     const MeshIR& mesh,
     const std::string& path
 ) {
@@ -90,11 +90,11 @@ PreparedPolyData preparePolyData(
         fail(path, "corner_normals count does not match triangle count");
     }
 
-    PreparedPolyData prepared;
+    PreparedSurface prepared;
     prepared.lengthScale = mesh.metadata.length_scale;
     prepared.points.reserve(mesh.geometry.positions.size() * 3);
     prepared.connectivity.reserve(triangleCount * 3);
-    prepared.offsets.reserve(triangleCount + 1);
+    prepared.offsets.reserve(triangleCount);
     prepared.regionIds.reserve(triangleCount);
     prepared.sourceFaceIds.reserve(triangleCount);
     prepared.cornerNormals.reserve(triangleCount * 3);
@@ -172,10 +172,10 @@ void writeAsciiArray(
         output << " Name=\"" << name << '"';
     }
     output << " NumberOfComponents=\"" << components
-           << "\" format=\"ascii\">\n";
+           << "\" NumberOfTuples=\"" << values.size() / components << "\" format=\"ascii\">\n";
 
     for (std::size_t index = 0; index < values.size(); ++index) {
-        output << "        " << values[index];
+        output << "        " << +values[index];
         if ((index + 1) % components == 0) {
             output << '\n';
         } else {
@@ -200,7 +200,9 @@ void appendUInt64(std::vector<char>& output, std::uint64_t value) {
 
 template <typename Value>
 void appendValue(std::vector<char>& output, Value value) {
-    if constexpr (sizeof(Value) == 4) {
+    if constexpr (sizeof(Value) == 1) {
+        output.push_back(static_cast<char>(value));
+    } else if constexpr (sizeof(Value) == 4) {
         appendUInt32(output, static_cast<std::uint32_t>(value));
     } else {
         appendUInt64(output, static_cast<std::uint64_t>(value));
@@ -220,9 +222,8 @@ std::uint64_t appendRawArray(
     const std::string& path,
     std::string_view description
 ) {
-    const std::uint64_t byteCount =
+    const std::uint64_t blockSize =
         static_cast<std::uint64_t>(values.size()) * sizeof(Value);
-    const std::uint64_t blockSize = byteCount + sizeof(std::uint32_t);
     if (blockSize > std::numeric_limits<std::uint32_t>::max()) {
         fail(path, std::string(description) +
             " is too large for UInt32 VTU appended blocks");
@@ -261,8 +262,10 @@ void writeVtu(
         fail(path, "output path is empty");
     }
 
-    const PreparedPolyData prepared = preparePolyData(mesh, path);
+    const PreparedSurface prepared = prepareSurface(mesh, path);
     const std::size_t triangleCount = mesh.geometry.triangles.size();
+    constexpr std::uint8_t vtkTriangle = 5;
+    const std::vector<std::uint8_t> types(triangleCount, vtkTriangle);
     std::ofstream output(path, std::ios::binary);
     if (!output) {
         fail(path, "unable to open output file");
@@ -271,9 +274,9 @@ void writeVtu(
 
     if (encoding == VtuOutputEncoding::Ascii) {
         output << "<?xml version=\"1.0\"?>\n"
-               << "<VTKFile type=\"PolyData\" version=\"1.0\" "
+               << "<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" "
                   "byte_order=\"LittleEndian\" header_type=\"UInt32\">\n"
-               << "  <PolyData>\n"
+               << "  <UnstructuredGrid>\n"
                << "    <FieldData>\n";
         writeAsciiArray(
             output,
@@ -319,24 +322,25 @@ void writeVtu(
             prepared.points
         );
         output << "      </Points>\n"
-               << "      <Polys>\n";
+               << "      <Cells>\n";
         writeAsciiArray(
             output,
-            "UInt64",
+            "Int64",
             "connectivity",
             1,
             prepared.connectivity
         );
         writeAsciiArray(
             output,
-            "UInt64",
+            "Int64",
             "offsets",
             1,
             prepared.offsets
         );
-        output << "      </Polys>\n"
+        writeAsciiArray(output, "UInt8", "types", 1, types);
+        output << "      </Cells>\n"
                << "    </Piece>\n"
-               << "  </PolyData>\n"
+               << "  </UnstructuredGrid>\n"
                << "</VTKFile>\n";
     } else {
         std::vector<char> appendedData;
@@ -376,6 +380,7 @@ void writeVtu(
             path,
             "offsets"
         );
+        const auto typesOffset = appendRawArray(appendedData, types, path, "types");
         const std::uint64_t lengthScaleOffset = appendRawArray(
             appendedData,
             std::vector<double>{prepared.lengthScale},
@@ -384,12 +389,12 @@ void writeVtu(
         );
 
         output << "<?xml version=\"1.0\"?>\n"
-               << "<VTKFile type=\"PolyData\" version=\"1.0\" "
+               << "<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" "
                   "byte_order=\"LittleEndian\" header_type=\"UInt32\">\n"
-               << "  <PolyData>\n"
+               << "  <UnstructuredGrid>\n"
                << "    <FieldData>\n"
                << "      <DataArray type=\"Float64\" Name=\"length_scale\" "
-                  "NumberOfComponents=\"1\" format=\"appended\" offset=\""
+                  "NumberOfComponents=\"1\" NumberOfTuples=\"1\" format=\"appended\" offset=\""
                << lengthScaleOffset << "\"/>\n"
                << "    </FieldData>\n"
                << "    <Piece NumberOfPoints=\""
@@ -413,16 +418,18 @@ void writeVtu(
                   "NumberOfComponents=\"3\" format=\"appended\" offset=\""
                << pointsOffset << "\"/>\n"
                << "      </Points>\n"
-               << "      <Polys>\n"
-               << "        <DataArray type=\"UInt64\" Name=\"connectivity\" "
+               << "      <Cells>\n"
+               << "        <DataArray type=\"Int64\" Name=\"connectivity\" "
                   "format=\"appended\" offset=\""
                << connectivityOffset << "\"/>\n"
-               << "        <DataArray type=\"UInt64\" Name=\"offsets\" "
+               << "        <DataArray type=\"Int64\" Name=\"offsets\" "
                   "format=\"appended\" offset=\""
                << offsetsOffset << "\"/>\n"
-               << "      </Polys>\n"
+               << "        <DataArray type=\"UInt8\" Name=\"types\" format=\"appended\" offset=\""
+               << typesOffset << "\"/>\n"
+               << "      </Cells>\n"
                << "    </Piece>\n"
-               << "  </PolyData>\n"
+               << "  </UnstructuredGrid>\n"
                << "  <AppendedData encoding=\"raw\">\n_";
 
         output.write(

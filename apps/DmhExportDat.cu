@@ -11,8 +11,9 @@
 
 int main(int argc, char** argv) {
     if (argc != 6 || std::string_view(argv[4]) != "--order") {
-        std::cerr << "usage: octree_export_dat <mesh.dmh> <wall.stl|wall.vtu> <output.dmh.dat> --order <1|3|4|7>\n";
-        return 2;
+        const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
+        (help ? std::cout : std::cerr) << "usage: arbormesh_dmh_dat <mesh.dmh> <wall.stl|wall.vtu> <output.dmh.dat> --order <1|3|4|7>\n";
+        return help ? 0 : 2;
     }
     try {
         const std::string_view number(argv[5]);
@@ -31,7 +32,7 @@ int main(int argc, char** argv) {
         foundation::exportDat(argv[1], argv[3], surface, order);
         std::cout << "wrote " << argv[3] << '\n';
     } catch (const std::exception& error) {
-        std::cerr << "octree_export_dat failed: " << error.what() << '\n';
+        std::cerr << "arbormesh_dmh_dat failed: " << error.what() << '\n';
         return 1;
     }
 }

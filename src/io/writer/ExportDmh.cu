@@ -260,7 +260,7 @@ void publishDirectory(const std::filesystem::path& directory, Writer write) {
     }
     // Stage beside the destination so publishing the complete set is one
     // rename on the same filesystem. A failed export leaves the target empty.
-    std::string staging = (destination.parent_path() / ".meshrefine-dmh-XXXXXX").string();
+    std::string staging = (destination.parent_path() / ".arbormesh-dmh-XXXXXX").string();
     if (mkdtemp(staging.data()) == nullptr) {
         throw std::system_error(errno, std::generic_category(), "create DMH staging directory");
     }

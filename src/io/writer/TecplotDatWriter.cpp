@@ -138,7 +138,7 @@ std::uint64_t writeTecplotDat(const std::string& path, const TecplotZone& zone) 
     }
     {
         Buffer buffer(out);
-        std::string header = "TITLE = " + quoted(zone.title.empty() ? "MeshRefineCUDA" : zone.title) + "\n";
+        std::string header = "TITLE = " + quoted(zone.title.empty() ? "ArborMesh" : zone.title) + "\n";
         header += "VARIABLES = \"X\" \"Y\" \"Z\"";
         for (const std::string& name : zone.pointVariableNames) header += " " + quoted(name);
         for (const std::string& name : zone.cellVariableNames) header += " " + quoted(name);
