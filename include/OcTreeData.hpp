@@ -208,6 +208,12 @@ public:
     // not intersect the surface. Any later split invalidates the zones.
     ZoneStats classifyZones(const mesh::Vec3d& seed);
 
+    // GPU connected components for an arbitrary per-leaf barrier array.
+    // Only bit LeafSurface blocks a leaf. Labels live until the next pass/split.
+    const std::uint32_t* labelComponents(const std::uint8_t* barriers,
+                                         const std::uint32_t* faceCache = nullptr);
+    std::uint32_t locateSeed(const mesh::Vec3d& seed) const;
+
     bool hasZones() const noexcept {
         return zonesValid_;
     }

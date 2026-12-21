@@ -28,6 +28,9 @@ constexpr int kApiVersion = 9356;
 constexpr int kVariableCount = 6;
 constexpr int kEquationDataCount = 1;
 constexpr int kCuboidType = 10;
+constexpr int kHexK1Type = 20;
+constexpr int kHexK2Type = 30;
+constexpr int kTetraK1Type = 2;
 constexpr long long kBatchPoints = 65536;
 
 void checkDatStorage(const std::filesystem::path& directory, std::uintmax_t bytes) {
@@ -62,7 +65,7 @@ void checkDmx(const char* operation) {
 // API 9356 pads float point arrays to 32 entries and aligns the DAT header,
 // names and cell records to 4096-byte sections. dmhGetDataSizeInByte returns
 // the scalar size, so check the full record arithmetic before calling the allocator.
-std::uintmax_t datFileSize(long long cells, int pointsPerCell) {
+std::uintmax_t datFileSize(long long hexCells, long long tetraCells, int pointsPerCell) {
     constexpr std::uintmax_t page = 4096;
     constexpr std::uintmax_t headerBytes = 2 * page;
     constexpr std::uintmax_t allocationPadding = 136;
@@ -74,12 +77,16 @@ std::uintmax_t datFileSize(long long cells, int pointsPerCell) {
     const auto capacity = (static_cast<std::uintmax_t>(pointsPerCell) + 31) / 32 * 32;
     const auto recordBytes = sizeof(DMHCellData) + capacity * sizeof(float) *
         (kVariableCount + kEquationDataCount);
-    if (static_cast<std::uintmax_t>(cells) >
-        (maxBytes - headerBytes - allocationPadding - (page - 1)) / recordBytes) {
+    // Hex and tetra records occupy independently page-aligned sections.
+    // At order 1 both shapes use 32 padded entries per variable.
+    if (static_cast<std::uintmax_t>(hexCells + tetraCells) >
+        (maxBytes - headerBytes - allocationPadding - 2 * (page - 1)) / recordBytes) {
         throw std::length_error("Foundation DAT exceeds the supported memory or file size");
     }
-    const auto dataBytes = static_cast<std::uintmax_t>(cells) * recordBytes;
-    return headerBytes + (dataBytes + page - 1) / page * page;
+    const auto section = [recordBytes](long long count) {
+        return (static_cast<std::uintmax_t>(count) * recordBytes + page - 1) / page * page;
+    };
+    return headerBytes + section(hexCells) + section(tetraCells);
 }
 
 class TemporaryDat {
@@ -152,19 +159,62 @@ void exportDat(const std::filesystem::path& dmhPath, const std::filesystem::path
     checkDmx("dmxGetMeshObjTotalCellNumber");
     const long long cuboidCount = dmxGetMeshObjCuboidsNumber(mesh.get());
     checkDmx("dmxGetMeshObjCuboidsNumber");
-    // API 9356's total-cell getter can omit TetraK2 records.
-    const auto unsupported = dmxGetMeshObjHexK1Number(mesh.get()) != 0 ||
-        dmxGetMeshObjHexK2Number(mesh.get()) != 0 || dmxGetMeshObjHexK3Number(mesh.get()) != 0 ||
-        dmxGetMeshObjTetraK1Number(mesh.get()) != 0 || dmxGetMeshObjTetraK2Number(mesh.get()) != 0;
+    const auto hexK1 = dmxGetMeshObjHexK1Number(mesh.get());
+    const auto hexK2 = dmxGetMeshObjHexK2Number(mesh.get());
+    const auto tetraCount = dmxGetMeshObjTetraK1Number(mesh.get());
+    const auto overset = dmxGetMeshObjOversetConnectivityNumber(mesh.get());
+    // API 9356 omits TetraK2 from the total and aborts in its location dispatcher.
+    const auto unsupported = dmxGetMeshObjHexK3Number(mesh.get()) != 0 ||
+                             dmxGetMeshObjTetraK2Number(mesh.get()) != 0;
     checkDmx("read native DMH cell types");
+    if (unsupported) {
+        throw std::invalid_argument("Foundation DAT 9356 does not support TET10 or HEX64");
+    }
+    if (cuboidCount <= 0 || cuboidCount > cellCount ||
+        hexK1 < 0 || hexK1 > cellCount - cuboidCount ||
+        hexK2 < 0 || hexK2 > cellCount - cuboidCount - hexK1 ||
+        tetraCount != cellCount - cuboidCount - hexK1 - hexK2 ||
+        (cuboidCount != cellCount && overset <= 0)) {
+        throw std::invalid_argument("Foundation DAT requires a cuboid background and OverSet connectivity for mixed cells");
+    }
+    // Higher orders return invalid TET4 coordinates and equation data without
+    // reporting an API error. Never dispatch them to this SDK.
+    if (tetraCount && order != 1) {
+        throw std::invalid_argument("Foundation DAT 9356 supports TET4 only at order 1");
+    }
+    const auto hexCount = cellCount - tetraCount;
     const bool doubleMesh = dmxIsMeshObjectUseDouble(mesh.get());
     checkDmx("dmxIsMeshObjectUseDouble");
-    const auto cuboidBytes = doubleMesh ? dmxGetCuboidMemorySize() : dmxGetCuboidMemorySizeFloat();
-    checkDmx("dmxGetCuboidMemorySize");
-    if (unsupported || cellCount <= 0 || cellCount != cuboidCount || cuboidBytes == 0 ||
-        static_cast<std::uintmax_t>(cellCount) > meshBytes / cuboidBytes) {
-        throw std::invalid_argument("Foundation DAT requires a nonempty cuboid-only DMH");
+    // dmxGetMeshObjCell uses continuous section indices, not mesh object IDs.
+    struct CellSection {
+        long long end;
+        int type;
+        std::uintmax_t bytes;
+    };
+    const CellSection sections[] = {
+        {cuboidCount, kCuboidType, doubleMesh ? dmxGetCuboidMemorySize() : dmxGetCuboidMemorySizeFloat()},
+        {cuboidCount + hexK1, kHexK1Type, doubleMesh ? dmxGetHexK1MemorySize() : dmxGetHexK1MemorySizeFloat()},
+        {hexCount, kHexK2Type, doubleMesh ? dmxGetHexK2MemorySize() : dmxGetHexK2MemorySizeFloat()},
+        {cellCount, kTetraK1Type, doubleMesh ? dmxGetTetraK1MemorySize() : dmxGetTetraK1MemorySizeFloat()},
+    };
+    checkDmx("read native DMH record sizes");
+    auto remaining = meshBytes;
+    const auto account = [&](long long count, std::uintmax_t bytes) {
+        if (!bytes || static_cast<std::uintmax_t>(count) > remaining / bytes) {
+            throw std::invalid_argument("Foundation DMH cell records exceed the file size");
+        }
+        remaining -= count * bytes;
+    };
+    long long previous = 0;
+    for (const auto& section : sections) {
+        account(section.end - previous, section.bytes);
+        previous = section.end;
     }
+    if (overset < 0) {
+        throw std::invalid_argument("Invalid Foundation DMH OverSet count");
+    }
+    account(overset, dmxGetOversetConnectivityMemorySize());
+    checkDmx("dmxGetOversetConnectivityMemorySize");
     const auto expectedMeshBytes = dmxGetMeshObjectMemorySize(mesh.get());
     checkDmx("dmxGetMeshObjectMemorySize");
     if (expectedMeshBytes != meshBytes) {
@@ -176,10 +226,15 @@ void exportDat(const std::filesystem::path& dmhPath, const std::filesystem::path
     if (pointsPerCell <= 0 || pointsPerCell > kBatchPoints) {
         throw std::runtime_error("Invalid Foundation cuboid solution-point count");
     }
-    const auto expectedFileBytes = datFileSize(cellCount, pointsPerCell);
+    const int tetraPoints = tetraCount ? dmhGetTetraCellSolutionPointsNum(order) : 0;
+    checkDmx("dmhGetTetraCellSolutionPointsNum");
+    if (tetraCount && tetraPoints != 4) {
+        throw std::runtime_error("Invalid Foundation TET4 solution-point count");
+    }
+    const auto expectedFileBytes = datFileSize(hexCount, tetraCount, pointsPerCell);
     checkDatStorage(directory, expectedFileBytes);
     const std::unique_ptr<void, decltype(&dmhDestroyDat)> dat(
-        dmhCreateDatGeneral(cellCount, cellCount, cellCount, 0, order, order,
+        dmhCreateDatGeneral(cellCount, cellCount, hexCount, tetraCount, order, order,
                             kVariableCount, 0, kEquationDataCount, 0.0, false), dmhDestroyDat
     );
     checkDmx("dmhCreateDatGeneral");
@@ -198,32 +253,38 @@ void exportDat(const std::filesystem::path& dmhPath, const std::filesystem::path
     coordinates.reserve(3 * static_cast<std::size_t>(std::min(cellCount, cellsPerBatch)) * pointsPerCell);
     const auto meshAddress = reinterpret_cast<std::uintptr_t>(mesh.get());
     const double nan = std::numeric_limits<double>::quiet_NaN();
+    const CellSection* section = sections;
     for (long long first = 0; first < cellCount;) {
-        const long long end = first + std::min(cellsPerBatch, cellCount - first);
+        // Keep each GPU batch within a single shape and solution-point count.
+        while (first == section->end) ++section;
+        const int points = section->type == kTetraK1Type ? tetraPoints : pointsPerCell;
+        const long long end = first + std::min(cellsPerBatch, section->end - first);
         coordinates.clear();
         for (long long index = first; index < end; ++index) {
-            const auto cell = dmxGetMeshObjCuboid(mesh.get(), index);
-            checkDmx("dmxGetMeshObjCuboid");
+            const auto cell = dmxGetMeshObjCell(mesh.get(), index);
+            checkDmx("dmxGetMeshObjCell");
             const auto address = reinterpret_cast<std::uintptr_t>(cell);
-            if (!cell || address < meshAddress || address - meshAddress > meshBytes - cuboidBytes) {
-                throw std::runtime_error("Invalid Foundation cuboid handle at cell " + std::to_string(index));
+            if (!cell || address < meshAddress || address - meshAddress > meshBytes - section->bytes) {
+                throw std::runtime_error("Invalid Foundation handle at cell " + std::to_string(index));
             }
             const int type = dmxGetCellType(cell);
             checkDmx("dmxGetCellType");
-            if (type != kCuboidType) {
-                throw std::runtime_error("Invalid Foundation cuboid type at cell " + std::to_string(index));
+            if (type != section->type) {
+                throw std::runtime_error("Invalid Foundation type at cell " + std::to_string(index));
             }
-            double lo[3] = {nan, nan, nan};
-            double hi[3] = {nan, nan, nan};
-            dmxGetCuboidGeometry(cell, &lo[0], &hi[0], &lo[1], &hi[1], &lo[2], &hi[2]);
-            checkDmx("dmxGetCuboidGeometry");
-            for (int axis = 0; axis < 3; ++axis) {
-                const double extent = hi[axis] - lo[axis];
-                if (!std::isfinite(extent) || extent <= 0.0) {
-                    throw std::runtime_error("Invalid Foundation cuboid extent at cell " + std::to_string(index));
+            if (type == kCuboidType) {
+                double lo[3] = {nan, nan, nan};
+                double hi[3] = {nan, nan, nan};
+                dmxGetCuboidGeometry(cell, &lo[0], &hi[0], &lo[1], &hi[1], &lo[2], &hi[2]);
+                checkDmx("dmxGetCuboidGeometry");
+                for (int axis = 0; axis < 3; ++axis) {
+                    const double extent = hi[axis] - lo[axis];
+                    if (!std::isfinite(extent) || extent <= 0.0) {
+                        throw std::runtime_error("Invalid Foundation cuboid extent at cell " + std::to_string(index));
+                    }
                 }
             }
-            for (int point = 0; point < pointsPerCell; ++point) {
+            for (int point = 0; point < points; ++point) {
                 double x = nan, y = nan, z = nan;
                 dmhGetCellSolutionPointLocationK(order, cell, point, &x, &y, &z);
                 checkDmx("dmhGetCellSolutionPointLocationK");
@@ -237,7 +298,7 @@ void exportDat(const std::filesystem::path& dmhPath, const std::filesystem::path
         const auto distances = walldist::computeSignedDistance(surface, coordinates);
         std::size_t offset = 0;
         for (long long index = first; index < end; ++index) {
-            for (int point = 0; point < pointsPerCell; ++point) {
+            for (int point = 0; point < points; ++point) {
                 const double distance = std::abs(distances[offset++]);
                 if (!std::isfinite(distance) || distance > std::numeric_limits<float>::max()) {
                     throw std::runtime_error("Wall distance exceeds Foundation DAT float range at cell " +
@@ -261,6 +322,9 @@ void exportDat(const std::filesystem::path& dmhPath, const std::filesystem::path
     );
     checkDmx("dmhReadDatHeaderFromFile");
     if (!header || dmhGetReconstructionOrder(header.get()) != order ||
+        dmhGetHexElemLocalNum(header.get()) != hexCount ||
+        dmhGetTetraElemLocalNum(header.get()) != tetraCount ||
+        (tetraCount && dmhGetTetraReconstructionOrder(header.get()) != order) ||
         dmhGetElemLocalNum(header.get()) != cellCount || dmhGetUseDouble(header.get()) ||
         dmhGetVariableNumber(header.get()) != kVariableCount ||
         dmhGetEquationDataNumber(header.get()) != kEquationDataCount) {

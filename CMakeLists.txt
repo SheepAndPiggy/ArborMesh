@@ -91,6 +91,9 @@ if(BUILD_TESTING)
         add_test(NAME export_dmh_test COMMAND export_dmh_test)
     endif()
     foreach(test_name
+        overset_test:tests/OversetTest.cu
+        overset_donors_test:tests/OversetDonorsTest.cu
+        overset_io_test:tests/OversetIOTest.cpp
         vtu_reader_test:tests/VtuReaderTest.cpp
         medial_points_test:tests/MedialPointsTest.cpp
         quadtree_test:tests/QuadTreeTest.cu
@@ -114,4 +117,8 @@ if(BUILD_TESTING)
         meshrefine_executable(${name} ${source})
         add_test(NAME ${name} COMMAND ${name})
     endforeach()
+    if(TARGET meshrefine_foundation)
+        target_compile_definitions(overset_test PRIVATE MESHREFINE_FOUNDATION_EXPORT)
+        target_link_libraries(overset_test PRIVATE meshrefine_foundation)
+    endif()
 endif()

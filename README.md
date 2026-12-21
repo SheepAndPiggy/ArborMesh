@@ -56,6 +56,63 @@ src/tools/          共用 CUDA 工具
 tests/              CTest 测试
 ```
 
+## 三维静态 Full OverSet
+
+每个物体需要三个输入文件，依次为真实壁面、现有近壁体网格和显式提供的近壁外壳 Top。
+普通单物面命令走 IBM。OverSet 只允许完整近壁块，拒绝 IBM 混合、Half NW 和缺少 Top 的输入。
+物面和 Top 可用 STL 或 VTU，体网格使用 VTK 顺序的 HEX8、HEX27、TET4 或 TET10。
+VTU 支持 ASCII 和未压缩的 appended raw。所有文件和计算域使用同一坐标系与单位。
+
+```bash
+./build-release/octree_to_vtu \
+  --surface wall.vtu --near-wall volume.vtu --near-wall-top top.vtu \
+  --domain -3 -2 -2 3 2 2 --root 1 1 1 --level 7 --seed -2.8 1.8 1.8 \
+  --co-resident-extra-level 2 --wall-distance --parts --dat --out sphere
+```
+
+多个物体共享同一棵 Morton 树。用重复的 `--overset-block` 替换上面的三个输入选项。
+种子点放在待保留的背景流体中，应远离壁面和 Top，可重复指定以保留多个流体连通域。
+
+```bash
+./build-release/octree_export_dmh \
+  --overset-block body1.stl nw1.vtu top1.vtu \
+  --overset-block body2.stl nw2.vtu top2.vtu \
+  --domain -3 -2 -2 3 2 2 --root 1 1 1 --level 7 --seed -2.8 1.8 1.8 \
+  --out pair_dmh
+```
+
+构建环境有 Boost.PropertyTree 头文件时，也可用 `--overset-config blocks.json` 替换输入选项。
+相对路径以配置所在目录为基准，编号按输入顺序从 1 开始。
+
+```json
+{
+  "blocks": [
+    {"type": "full_overset", "geometry": "body1.stl", "near_wall": "nw1.vtu", "top": "top1.vtu"},
+    {"type": "full_overset", "geometry": "body2.stl", "near_wall": "nw2.vtu", "top": "top2.vtu"}
+  ]
+}
+```
+
+也可从 Foundation JSON 的 `final_mesh_info.block_mesh_list` 或顶层 `block_mesh_list` 读取块。
+要求每块 `block_mesh_type=2`，`surface_mesh_list`、`volume_mesh_list`、`top_face_mesh_list`
+各提供一条带 `file_path` 的记录。计算域、种子点、层级和输出仍由命令行指定。
+
+- GPU 通过近壁体单元的包围盒查询控制背景尺寸。背景单元最短边大于相交包围盒最短边的一半时，细分至满足要求或达到 `--level`。
+- `--feature-size`、`--medial-points` 和壁距使用真实物面。Top 参与界面平衡和 `--cut-layers`。局部加密区的 `surface` 模式同时检查物面和 Top，`volume` 模式检查整个区域。
+- 同块物面和 Top 落在同一叶节点时，`--co-resident-extra-level` 允许额外细分，默认 0。单元跨物面分区时 `--seam-extra-level` 默认 4。层级耗尽仍有物面与 Top 共存时报告错误，避免导出有缺口的网格。
+- 第一次面连通搜索以物面为屏障，第二次同时阻挡物面和 Top。逐块从物面邻域识别被近壁网格覆盖的区域。其他块的单一 Top 可穿过，多 Top 相交单元保留一次，显示最小块号。
+- 输出阶段仅提取有效背景叶节点，再追加原始近壁体网格。粗面同时连接活动区和挖洞区时会细分并重新判定。若相邻层级的挖洞边界错位，修复可能沿平坦的 Top 扩展到指定加密区之外。
+
+在 ParaView 中打开 `sphere.vtu`，按 `overset_state` 着色，1 为外部背景，2 为 Top 相交背景，3 为近壁体网格。
+`block_id` 的 0 代表公共背景，`level` 的 0 代表近壁体单元。
+`--parts` 额外输出 `_background.vtu` 和 `_near_wall.vtu`。Tecplot `--dat` 按块和单元类型分区，使用高阶单元的角点，VTU 保留全部节点。
+
+启用 Foundation SDK 后，`--foundation-vtu` 输出 ASCII `FluidZone.vtu`、六个外边界、物面和 Top。
+`--dmh` 另外组装 `mesh.dmh`，输出目录须新建或为空。流体 zone 为 1，计算域边界编号为 1–6，物面编号为 7 起。
+DMH 要求近壁外露面角点与对应的物面或 Top 匹配。重叠面通过 37 个六面体面采样点或 21 个四面体面采样点搜索供体，允许一面对多单元，无供体时报错。
+原生 `octree_export_dat` 的 SDK 9356 路径支持 HEX8/HEX27 的 1、3、4、7 阶和 TET4 的 1 阶，TET10 暂不可用。
+混合单元的切片与等值面可在 ParaView 中处理。
+
 ## 可选的几何特征尺寸场
 
 在 `octree_to_vtu` 或 `octree_export_dmh` 的现有命令上添加 `--feature-size`，`--level` 即为全局层级上限。默认命令仍将 CUT 单元统一细分到指定层级。示例（坐标与 STL 单位一致）：

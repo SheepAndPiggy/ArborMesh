@@ -1,4 +1,5 @@
 #include "VtuReader.hpp"
+#include "Overset.hpp"
 
 #include <algorithm>
 #include <array>
@@ -502,6 +503,7 @@ struct ParseContext {
     bool hasAppendedData = false;
     bool hasAsciiArrays = false;
     bool hasRawArrays = false;
+    bool legacyBlockSize = false;
 };
 
 std::uint64_t readUnsignedInteger(
@@ -552,12 +554,13 @@ std::string_view appendedBlock(
         context.headerSize,
         context.littleEndian
     );
-    if (blockSize < context.headerSize) {
+    const std::size_t includedHeader = context.legacyBlockSize ? context.headerSize : 0;
+    if (blockSize < includedHeader) {
         fail(context.path, std::string(label) +
             " has an invalid appended-data block size");
     }
 
-    const std::uint64_t dataSize = blockSize - context.headerSize;
+    const std::uint64_t dataSize = blockSize - includedHeader;
     const std::size_t dataBegin = blockOffset + context.headerSize;
     if (dataSize > context.appendedData.size() - dataBegin) {
         fail(context.path, std::string(label) +
@@ -1056,12 +1059,17 @@ std::optional<std::uint64_t> optionalCountAttribute(
     return result;
 }
 
-void appendPiece(
+struct PieceCells {
+    NumericArray connectivity;
+    std::vector<std::uint64_t> offsets;
+    NumericArray types;
+};
+
+PieceCells readPiece(
     const XmlNode& piece,
     bool unstructured,
     ParseContext& context,
-    MeshIR& result,
-    std::uint64_t& nextSourceFaceId
+    std::vector<Vec3d>& positions
 ) {
     const XmlNode* points = findChild(piece, "Points");
     if (points == nullptr) {
@@ -1091,21 +1099,22 @@ void appendPiece(
         }
     }
 
-    const std::size_t vertexOffset = result.geometry.positions.size();
+    const std::size_t vertexOffset = positions.size();
     if (vertexOffset > std::numeric_limits<VertexID>::max() ||
         localPointCount >
             std::numeric_limits<VertexID>::max() - vertexOffset) {
         fail(context.path, "vertex count exceeds VertexID range");
     }
 
-    result.geometry.positions.reserve(vertexOffset + localPointCount);
+    positions.reserve(vertexOffset + localPointCount);
     for (std::size_t point = 0; point < localPointCount; ++point) {
-        result.geometry.positions.push_back({
+        positions.push_back({
             valueAsDouble(pointArray, point * 3, context.path, "Points"),
             valueAsDouble(pointArray, point * 3 + 1, context.path, "Points"),
             valueAsDouble(pointArray, point * 3 + 2, context.path, "Points"),
         });
     }
+    pointArray = {};
 
     std::string_view cellSectionName;
     if (unstructured) {
@@ -1183,6 +1192,21 @@ void appendPiece(
         fail(context.path, "UnstructuredGrid cells require a types array");
     }
 
+    return {std::move(connectivity), std::move(parsedOffsets), std::move(types)};
+}
+
+void appendPiece(
+    const XmlNode& piece,
+    bool unstructured,
+    ParseContext& context,
+    MeshIR& result,
+    std::uint64_t& nextSourceFaceId
+) {
+    const std::size_t vertexOffset = result.geometry.positions.size();
+    auto [connectivity, parsedOffsets, types] =
+        readPiece(piece, unstructured, context, result.geometry.positions);
+    const std::size_t localPointCount = result.geometry.positions.size() - vertexOffset;
+    const std::size_t localCellCount = parsedOffsets.size() - 1;
     const XmlNode* cellData = findChild(piece, "CellData");
     const XmlNode* pointData = findChild(piece, "PointData");
 
@@ -1504,12 +1528,84 @@ void appendPiece(
     nextSourceFaceId += localCellCount;
 }
 
-}  // namespace
+void appendVolumePiece(const XmlNode& piece, ParseContext& context, overset::Volume& volume) {
+    const auto& path = context.path;
+    const auto base = volume.points.size();
+    auto [connectivity, offsets, types] = readPiece(piece, true, context, volume.points);
+    const auto pointCount = volume.points.size() - base;
+    for (std::size_t i = base; i < volume.points.size(); ++i) {
+        const auto& p = volume.points[i];
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+            fail(path, "volume contains a non-finite coordinate");
+        }
+    }
+    if (!types.floatingValues.empty() || !connectivity.floatingValues.empty()) {
+        fail(path, "volume types and connectivity must be integer arrays");
+    }
+    if (connectivity.valueCount() > std::numeric_limits<std::uint32_t>::max() -
+            volume.connectivity.size()) {
+        fail(path, "volume connectivity exceeds UInt32 offset range");
+    }
+    volume.connectivity.reserve(volume.connectivity.size() + connectivity.valueCount());
+    volume.types.reserve(volume.types.size() + types.valueCount());
+    volume.offsets.reserve(volume.offsets.size() + types.valueCount());
+    for (std::size_t cell = 0; cell < types.valueCount(); ++cell) {
+        const auto type = valueAsUnsigned(types, cell, path, "types");
+        const auto count = offsets[cell + 1] - offsets[cell];
+        std::size_t expected;
+        switch (type) {
+        case 10: expected = 4; break;   // VTK_TETRA
+        case 12: expected = 8; break;   // VTK_HEXAHEDRON
+        case 24: expected = 10; break;  // VTK_QUADRATIC_TETRA
+        case 29: expected = 27; break;  // VTK_TRIQUADRATIC_HEXAHEDRON
+        default: fail(path, "unsupported volume VTK cell type " + std::to_string(type));
+        }
+        if (count != expected) {
+            fail(path, "wrong node count for volume VTK cell type " + std::to_string(type));
+        }
+        const auto start = volume.connectivity.size();
+        for (auto i = offsets[cell]; i < offsets[cell + 1]; ++i) {
+            const auto id = valueAsUnsigned(connectivity, i, path, "connectivity");
+            if (id >= pointCount) {
+                fail(path, "volume connectivity references a missing point");
+            }
+            const auto globalId = static_cast<std::uint32_t>(base + id);
+            if (std::find(volume.connectivity.begin() + start, volume.connectivity.end(),
+                          globalId) != volume.connectivity.end()) {
+                fail(path, "volume cell contains a repeated point index");
+            }
+            volume.connectivity.push_back(globalId);
+        }
+        volume.offsets.push_back(static_cast<std::uint32_t>(volume.connectivity.size()));
+        volume.types.push_back(static_cast<std::uint8_t>(type));
+    }
 
-MeshIR readVtu(const std::string& path) {
-    const std::string contents = readTextFile(path, path);
-    XmlParser parser(contents, path);
-    const XmlNode root = parser.parseDocument();
+    const auto distance = parseArrayInSection(findChild(piece, "PointData"), {"wall_distance"},
+                                              context, "PointData/wall_distance", false);
+    if (distance.valueCount() != 0) {
+        if (distance.components != 1 || volume.pointDistance.size() != base) {
+            fail(path, "expected scalar wall_distance on all pieces");
+        }
+        requireValueCount(distance, pointCount, path, "wall_distance");
+        for (std::size_t i = 0; i < pointCount; ++i) {
+            volume.pointDistance.push_back(valueAsDouble(distance, i, path, "wall_distance"));
+        }
+    } else if (!volume.pointDistance.empty()) {
+        fail(path, "missing wall_distance on a volume piece");
+    }
+}
+
+// Older surface writers counted the header itself in the block size.
+// Standard VTK only counts the payload. The next block starts after both.
+void findNextBlock(const XmlNode& node, const std::string& path, std::uint64_t& next) {
+    if (localName(node.name) == "DataArray" && findAttribute(node, "offset")) {
+        const auto offset = parseUnsignedAttribute(node, "offset", path, "DataArray");
+        if (offset != 0) next = std::min(next, offset);
+    }
+    for (const auto& child : node.children) findNextBlock(child, path, next);
+}
+
+ParseContext readHeader(const std::string& path, const XmlParser& parser, const XmlNode& root) {
     if (localName(root.name) != "VTKFile") {
         fail(path, "root XML element must be <VTKFile>");
     }
@@ -1551,6 +1647,14 @@ MeshIR readVtu(const std::string& path) {
             fail(path, "AppendedData encoding '" + encoding +
                 "' is not supported; only raw is supported");
         }
+        if (context.appendedData.size() >= context.headerSize) {
+            std::uint64_t next = std::numeric_limits<std::uint64_t>::max();
+            findNextBlock(root, path, next);
+            const auto firstSize = readUnsignedInteger(
+                context.appendedData, 0, context.headerSize, context.littleEndian
+            );
+            context.legacyBlockSize = next == firstSize;
+        }
     }
 
     const XmlNode* polyData = findChild(root, "PolyData");
@@ -1559,6 +1663,18 @@ MeshIR readVtu(const std::string& path) {
         fail(path, "expected exactly one <PolyData> or <UnstructuredGrid>");
     }
 
+    return context;
+}
+
+}  // namespace
+
+MeshIR readVtu(const std::string& path) {
+    const std::string contents = readTextFile(path, path);
+    XmlParser parser(contents, path);
+    const XmlNode root = parser.parseDocument();
+    ParseContext context = readHeader(path, parser, root);
+    const XmlNode* polyData = findChild(root, "PolyData");
+    const XmlNode* unstructuredData = findChild(root, "UnstructuredGrid");
     const bool unstructured = unstructuredData != nullptr;
     const XmlNode& dataset = unstructured ? *unstructuredData : *polyData;
 
@@ -1621,3 +1737,21 @@ MeshIR readVtu(const std::string& path) {
 }
 
 }  // namespace mesh
+
+overset::Volume overset::readVolume(const std::filesystem::path& file) {
+    const auto path = file.string();
+    const auto contents = mesh::readTextFile(path, path);
+    mesh::XmlParser parser(contents, path);
+    const auto root = parser.parseDocument();
+    auto context = mesh::readHeader(path, parser, root);
+    const auto* grid = mesh::findChild(root, "UnstructuredGrid");
+    if (!grid) mesh::fail(path, "expected an UnstructuredGrid volume");
+    Volume result;
+    for (const auto& child : grid->children) {
+        if (mesh::localName(child.name) == "Piece") {
+            mesh::appendVolumePiece(child, context, result);
+        }
+    }
+    if (result.types.empty()) mesh::fail(path, "volume contains no cells");
+    return result;
+}

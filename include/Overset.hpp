@@ -1,0 +1,89 @@
+#pragma once
+
+#include "OcTreeData.hpp"
+#include "RefineRegion.hpp"
+#include "VolumeMesh.hpp"
+
+#include <array>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace overset {
+
+// VTU point and cell ordering, including all high-order nodes.
+struct Volume {
+    std::vector<mesh::Vec3d> points;
+    std::vector<std::uint32_t> connectivity;
+    std::vector<std::uint32_t> offsets{0};
+    std::vector<std::uint8_t> types;
+    std::vector<double> pointDistance;
+};
+
+struct BlockFiles {
+    std::string wall, volume, top;
+};
+
+std::vector<BlockFiles> readBlockList(const std::filesystem::path& path);
+
+struct Block {
+    mesh::MeshIR wall;
+    Volume volume;
+    mesh::MeshIR top;
+};
+
+// Compact background cells follow increasing Morton order. Keep the original
+// indices for topology queries on the complete, unperforated tree.
+struct Background {
+    mesh::VolumeMesh mesh;
+    std::vector<std::uint32_t> leaves;
+    std::vector<std::uint32_t> topBlock; // 0 exterior, otherwise 1-based block
+    // Optional DMH acceleration. Each face stores the original leaf at
+    // its minimum corner on the other side, in xmin..zmax order.
+    std::vector<std::array<std::uint32_t, 6>> faceNeighbors;
+    std::size_t embedded = 0;
+    std::size_t solid = 0;
+    std::size_t cut = 0;
+};
+
+struct Refinement {
+    unsigned level;
+    unsigned extra = 0;
+    unsigned layers = 0;
+    unsigned seamExtra = 4;
+    bool cacheDmhNeighbors = false;
+};
+
+Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
+                    const std::vector<mesh::Vec3d>& seeds, const Refinement& options,
+                    const feature::SizeField* field = nullptr,
+                    const std::vector<refine::RefineRegion>& regions = {});
+
+Volume readVolume(const std::filesystem::path& path);
+void writeVtu(const std::filesystem::path& path, const Background& bg,
+              const std::vector<Block>& blocks, bool ascii = false);
+void writeTecplot(const std::filesystem::path& path, const Background& bg,
+                  const std::vector<Block>& blocks);
+
+// Global cell indices: compact background first, then each near-wall block.
+// Side indices follow Foundation order. One receptor can have multiple donors.
+struct Face {
+    std::uint32_t cell;
+    int side;
+};
+struct Connection {
+    Face receiver;
+    std::uint32_t donor;
+};
+
+std::vector<Connection> findDonors(const octree::OcTreeData& tree, const Background& bg,
+                                   const std::vector<Block>& blocks, const std::vector<Face>& faces);
+
+void exportFoundation(const std::filesystem::path& directory, const octree::OcTreeData& tree,
+                      const Background& bg, const std::vector<Block>& blocks, bool native);
+
+// Optional Foundation target. Writes into an already allocated staging directory.
+void writeDmh(const std::filesystem::path& file, const octree::OcTreeData& tree,
+              const Background& bg, const std::vector<Block>& blocks);
+
+} // namespace overset

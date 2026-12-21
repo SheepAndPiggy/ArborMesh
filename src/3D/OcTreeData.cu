@@ -1,4 +1,5 @@
 #include "OcTreeData.hpp"
+#include "OctreeNeighbors.cuh"
 #include "SizeField.hpp"
 
 #include <thrust/binary_search.h>
@@ -57,57 +58,6 @@ struct ChildCount {
         return split != 0 ? 8u : 1u;
     }
 };
-
-// Index of the leaf containing finest-unit code p: the last leaf whose code
-// is <= p. Valid because the leaves partition the domain and p lies in it.
-__device__ std::uint32_t findLeaf(
-    const MortonCode* codes,
-    std::uint32_t count,
-    MortonCode p
-) {
-    std::uint32_t lo = 0;
-    std::uint32_t hi = count;
-    while (lo < hi) {
-        const std::uint32_t mid = lo + (hi - lo) / 2;
-        if (codes[mid] <= p) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo - 1;
-}
-
-// Leaf across one face of the leaf with min corner u and edge length size
-// (integer units): the leaf holding the unit cell just outside the face at
-// the min corner. It always shares a face with the leaf, and when it is not
-// finer it is the only leaf across that face. Returns false on the domain
-// boundary.
-__device__ bool faceNeighbor(
-    const GridGeometry& grid,
-    const MortonCode* codes,
-    std::uint32_t count,
-    const std::uint32_t u[3],
-    std::uint32_t size,
-    int axis,
-    int side,
-    std::uint32_t& neighbor
-) {
-    std::uint32_t p[3] = {u[0], u[1], u[2]};
-    if (side == 0) {
-        if (u[axis] == 0) {
-            return false;
-        }
-        p[axis] = u[axis] - 1;
-    } else {
-        if (u[axis] + size >= grid.unitCount[axis]) {
-            return false;
-        }
-        p[axis] = u[axis] + size;
-    }
-    neighbor = findLeaf(codes, count, morton::encode(p[0], p[1], p[2]));
-    return true;
-}
 
 __global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCode* codes) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -453,60 +403,29 @@ __device__ void uniteSets(std::uint32_t* labels, std::uint32_t a, std::uint32_t 
     }
 }
 
-// Joins every non-cut leaf with its non-cut face neighbors. Each adjacent
-// pair is seen from its finer (or equal) side, so the six probes of
-// faceNeighbor cover the whole adjacency without requiring a balanced tree.
-__global__ void uniteFaceNeighbors(
-    GridGeometry grid,
-    const MortonCode* codes,
-    const Level* levels,
-    const std::uint8_t* flags,
-    std::uint32_t count,
-    std::uint32_t* labels
-) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count || (flags[i] & LeafSurface) != 0) {
-        return;
-    }
-    std::uint32_t u[3];
-    morton::decode(codes[i], u[0], u[1], u[2]);
-    const std::uint32_t size = cellUnits(grid, levels[i]);
-    for (int axis = 0; axis < 3; ++axis) {
-        for (int side = 0; side < 2; ++side) {
-            std::uint32_t j = 0;
-            if (faceNeighbor(grid, codes, count, u, size, axis, side, j) &&
-                (flags[j] & LeafSurface) == 0) {
-                uniteSets(labels, i, j);
-            }
+// Every face is visited from the finer side. The optional six-probe
+// cache amortizes Morton lookup across multiple OverSet barrier passes.
+template<bool verify>
+__global__ void visitComponents(OcTreeDeviceView tree, const std::uint8_t* flags,
+                                const unsigned* cache, unsigned* labels, unsigned* mismatches) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= tree.count || (flags[i] & LeafSurface)) return;
+    unsigned u[3];
+    if (!cache) morton::decode(tree.codes[i], u[0], u[1], u[2]);
+    const auto size = cellUnits(tree.grid, tree.levels[i]);
+    for (int face = 0; face < 6; ++face) {
+        unsigned j;
+        if (cache) {
+            j = cache[std::size_t(face) * tree.count + i];
+            if (j == i) continue;
+        } else if (!faceNeighbor(tree.grid, tree.codes, tree.count, u, size, face / 2, face % 2, j)) {
+            continue;
         }
-    }
-}
-
-// Counts face-adjacent non-cut pairs that still carry different (flattened)
-// labels; zero means the components are final.
-__global__ void countSplitPairs(
-    GridGeometry grid,
-    const MortonCode* codes,
-    const Level* levels,
-    const std::uint8_t* flags,
-    std::uint32_t count,
-    const std::uint32_t* labels,
-    std::uint32_t* mismatches
-) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count || (flags[i] & LeafSurface) != 0) {
-        return;
-    }
-    std::uint32_t u[3];
-    morton::decode(codes[i], u[0], u[1], u[2]);
-    const std::uint32_t size = cellUnits(grid, levels[i]);
-    for (int axis = 0; axis < 3; ++axis) {
-        for (int side = 0; side < 2; ++side) {
-            std::uint32_t j = 0;
-            if (faceNeighbor(grid, codes, count, u, size, axis, side, j) &&
-                (flags[j] & LeafSurface) == 0 && labels[i] != labels[j]) {
-                atomicAdd(mismatches, 1u);
-            }
+        if (flags[j] & LeafSurface) continue;
+        if constexpr (verify) {
+            if (labels[i] != labels[j]) atomicExch(mismatches, 1u);
+        } else {
+            uniteSets(labels, i, j);
         }
     }
 }
@@ -921,13 +840,9 @@ void OcTreeData::clearFlags(std::uint8_t mask) {
     checkLaunch("clearFlags");
 }
 
-ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
-    const std::size_t n = leafCount();
-    if (n == 0) {
-        throw std::logic_error("OcTreeData: classifyZones needs a base grid");
-    }
-    const auto count = static_cast<std::uint32_t>(n);
-
+std::uint32_t OcTreeData::locateSeed(const mesh::Vec3d& seed) const {
+    if (!leafCount()) throw std::logic_error("OcTreeData: locateSeed needs a base grid");
+    const auto n = leafCount();
     // Leaf holding the seed point.
     const double point[3] = {seed.x, seed.y, seed.z};
     const double units = static_cast<double>(unitsPerRoot(grid_));
@@ -947,6 +862,50 @@ ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
         thrust::device, codes_.data(), codes_.data() + n, seedCode
     );
     const auto seedLeaf = static_cast<std::size_t>(upper - codes_.data()) - 1;
+    return static_cast<std::uint32_t>(seedLeaf);
+}
+
+const std::uint32_t* OcTreeData::labelComponents(const std::uint8_t* barriers,
+                                                 const std::uint32_t* faceCache) {
+    if (!leafCount() || !barriers) throw std::invalid_argument("missing leaves or barriers");
+    const auto n = leafCount();
+    const auto count = static_cast<std::uint32_t>(n);
+    labels_.resizeDiscard(n);
+    initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+    checkLaunch("initLabels");
+    // Union passes until no adjacent non-cut pair has different labels.
+    // One pass normally suffices; the check makes the result independent of
+    // how concurrent hooks interleave.
+    gpu::DeviceArray<std::uint32_t> mismatches(1);
+    for (int pass = 0;; ++pass) {
+        visitComponents<false><<<blocksFor(n), kBlockSize>>>(
+            deviceView(), barriers, faceCache, labels_.data(), nullptr);
+        checkLaunch("uniteFaceNeighbors");
+        flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+        checkLaunch("flattenLabels");
+        mismatches.fillBytes(0);
+        visitComponents<true><<<blocksFor(n), kBlockSize>>>(
+            deviceView(), barriers, faceCache, labels_.data(), mismatches.data());
+        checkLaunch("countSplitPairs");
+        if (mismatches.download()[0] == 0) {
+            break;
+        }
+        if (pass == 32) {
+            throw std::runtime_error("OcTreeData: zone union-find did not converge");
+        }
+    }
+
+    return labels_.data();
+}
+
+ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
+    const std::size_t n = leafCount();
+    if (n == 0) {
+        throw std::logic_error("OcTreeData: classifyZones needs a base grid");
+    }
+    const auto count = static_cast<std::uint32_t>(n);
+
+    const auto seedLeaf = locateSeed(seed);
     std::uint8_t seedFlags = 0;
     gpu::check(
         cudaMemcpy(&seedFlags, flags_.data() + seedLeaf, sizeof(seedFlags), cudaMemcpyDeviceToHost),
@@ -959,34 +918,7 @@ ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
         );
     }
 
-    labels_.resizeDiscard(n);
-    initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
-    checkLaunch("initLabels");
-    // Union passes until no adjacent non-cut pair has different labels.
-    // One pass normally suffices; the check makes the result independent of
-    // how concurrent hooks interleave.
-    gpu::DeviceArray<std::uint32_t> mismatches(1);
-    for (int pass = 0;; ++pass) {
-        uniteFaceNeighbors<<<blocksFor(n), kBlockSize>>>(
-            grid_, codes_.data(), levels_.data(), flags_.data(), count, labels_.data()
-        );
-        checkLaunch("uniteFaceNeighbors");
-        flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
-        checkLaunch("flattenLabels");
-        mismatches.fillBytes(0);
-        countSplitPairs<<<blocksFor(n), kBlockSize>>>(
-            grid_, codes_.data(), levels_.data(), flags_.data(), count, labels_.data(),
-            mismatches.data()
-        );
-        checkLaunch("countSplitPairs");
-        if (mismatches.download()[0] == 0) {
-            break;
-        }
-        if (pass == 32) {
-            throw std::runtime_error("OcTreeData: zone union-find did not converge");
-        }
-    }
-
+    labelComponents(flags_.data());
     std::uint32_t fluidLabel = 0;
     gpu::check(
         cudaMemcpy(&fluidLabel, labels_.data() + seedLeaf, sizeof(fluidLabel), cudaMemcpyDeviceToHost),

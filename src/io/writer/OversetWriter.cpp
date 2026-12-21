@@ -1,0 +1,308 @@
+#include "Overset.hpp"
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cstdint>
+#include <fstream>
+#include <functional>
+#include <limits>
+#include <locale>
+#include <stdexcept>
+#include <string>
+
+namespace overset {
+namespace {
+
+struct Counts {
+    std::size_t points;
+    std::size_t cells;
+    std::size_t indices;
+    bool distance;
+};
+
+Counts validate(const Background& bg, const std::vector<Block>& blocks) {
+    const auto& data = bg.mesh.data();
+    Counts result{bg.mesh.pointCount(), bg.mesh.cellCount(), data.connectivity.size(),
+                  bg.mesh.empty() || bg.mesh.hasPointDistance()};
+    if (bg.topBlock.size() != result.cells ||
+        (!blocks.empty() && std::any_of(bg.topBlock.begin(), bg.topBlock.end(),
+                    [&](auto id) { return id > blocks.size(); }))) {
+        throw std::invalid_argument("Overset: invalid background block indices");
+    }
+    for (const auto& block : blocks) {
+        const auto& v = block.volume;
+        if (v.types.empty() || v.offsets.size() != v.types.size() + 1 ||
+            v.offsets.front() != 0 || v.offsets.back() != v.connectivity.size()) {
+            throw std::invalid_argument("Overset: inconsistent volume arrays");
+        }
+        for (std::size_t i = 0; i < v.types.size(); ++i) {
+            const auto type = v.types[i];
+            const unsigned count = type == 10 ? 4 : type == 12 ? 8 : type == 24 ? 10 : type == 29 ? 27 : 0;
+            if (!count || v.offsets[i + 1] < v.offsets[i] ||
+                v.offsets[i + 1] - v.offsets[i] != count) {
+                throw std::invalid_argument("Overset: inconsistent volume cell type or size");
+            }
+        }
+        for (auto id : v.connectivity) {
+            if (id >= v.points.size()) {
+                throw std::invalid_argument("Overset: missing volume point");
+            }
+        }
+        if (!v.pointDistance.empty() && v.pointDistance.size() != v.points.size()) {
+            throw std::invalid_argument("Overset: inconsistent volume wall distances");
+        }
+        result.points += v.points.size();
+        result.cells += v.types.size();
+        result.indices += v.connectivity.size();
+        result.distance = result.distance && !v.pointDistance.empty();
+    }
+    if (!result.cells) throw std::invalid_argument("Overset: no cells to write");
+    return result;
+}
+
+std::ofstream openOutput(const std::filesystem::path& path) {
+    std::ofstream out(path, std::ios::binary);
+    if (!out) throw std::runtime_error("Overset: cannot open " + path.string());
+    out.exceptions(std::ios::badbit | std::ios::failbit);
+    out.imbue(std::locale::classic());
+    out.precision(std::numeric_limits<double>::max_digits10);
+    return out;
+}
+
+// Generate rebased indices and cell fields in bounded chunks, without building
+// a second copy of the combined mesh.
+template <typename T, typename Get>
+void values(std::ostream& out, bool ascii, std::size_t count, Get get) {
+    if (ascii) {
+        for (std::size_t i = 0; i < count; ++i) {
+            out << +get(i) << (i % 8 == 7 || i + 1 == count ? '\n' : ' ');
+        }
+        return;
+    }
+    std::array<T, 8192> buffer;
+    for (std::size_t start = 0; start < count; start += buffer.size()) {
+        const auto size = std::min(count - start, buffer.size());
+        for (std::size_t i = 0; i < size; ++i) buffer[i] = get(start + i);
+        out.write(reinterpret_cast<const char*>(buffer.data()), size * sizeof(T));
+    }
+}
+
+template <typename T>
+void arrayValues(std::ostream& out, bool ascii, const std::vector<T>& data) {
+    if (data.empty()) return;
+    if (!ascii) {
+        out.write(reinterpret_cast<const char*>(data.data()), data.size() * sizeof(T));
+    } else {
+        values<T>(out, true, data.size(), [&](auto i) { return data[i]; });
+    }
+}
+
+}  // namespace
+
+void writeVtu(const std::filesystem::path& path, const Background& bg,
+              const std::vector<Block>& blocks, bool ascii) {
+    static_assert(std::endian::native == std::endian::little);
+    const auto totals = validate(bg, blocks);
+    const auto& data = bg.mesh.data();
+    auto out = openOutput(path);
+    std::uint64_t offset = 0;
+    std::vector<std::function<void()>> payload;
+    const auto array = [&](const char* type, const char* name, int components,
+                           std::uint64_t bytes, auto write) {
+        out << "        <DataArray type=\"" << type << "\" Name=\"" << name
+            << "\" NumberOfComponents=\"" << components << "\"";
+        if (ascii) {
+            out << " format=\"ascii\">\n";
+            write();
+            out << "        </DataArray>\n";
+        } else {
+            out << " format=\"appended\" offset=\"" << offset << "\"/>\n";
+            offset += sizeof(bytes) + bytes;
+            payload.emplace_back([&out, bytes, write] {
+                out.write(reinterpret_cast<const char*>(&bytes), sizeof(bytes));
+                write();
+            });
+        }
+    };
+
+    out << "<?xml version=\"1.0\"?>\n"
+        << "<VTKFile type=\"UnstructuredGrid\" version=\"1.0\" byte_order=\"LittleEndian\" "
+           "header_type=\"UInt64\">\n  <UnstructuredGrid>\n"
+        << "    <Piece NumberOfPoints=\"" << totals.points << "\" NumberOfCells=\""
+        << totals.cells << "\">\n      <Points>\n";
+    array("Float64", "Points", 3, totals.points * 3 * sizeof(double), [&] {
+        if (ascii) {
+            for (std::size_t i = 0; i < data.points.size(); i += 3) {
+                out << data.points[i] << ' ' << data.points[i + 1] << ' ' << data.points[i + 2] << '\n';
+            }
+        } else {
+            arrayValues(out, false, data.points);
+        }
+        for (const auto& block : blocks) {
+            const auto& points = block.volume.points;
+            if (ascii) {
+                for (const auto& p : points) out << p.x << ' ' << p.y << ' ' << p.z << '\n';
+            } else {
+                static_assert(sizeof(mesh::Vec3d) == 3 * sizeof(double));
+                out.write(reinterpret_cast<const char*>(points.data()), points.size() * sizeof(mesh::Vec3d));
+            }
+        }
+    });
+    out << "      </Points>\n      <Cells>\n";
+    // Write the background connectivity directly whenever the combined point
+    // range still fits in its native Int32 representation.
+    const bool wide = totals.points > std::numeric_limits<std::int32_t>::max();
+    array(wide ? "Int64" : "Int32", "connectivity", 1, totals.indices * (wide ? 8 : 4), [&] {
+        if (wide) {
+            values<std::int64_t>(out, ascii, data.connectivity.size(), [&](auto i) {
+                return data.connectivity[i];
+            });
+        } else {
+            arrayValues(out, ascii, data.connectivity);
+        }
+        auto base = bg.mesh.pointCount();
+        for (const auto& block : blocks) {
+            const auto& v = block.volume;
+            const auto index = [&](auto i) { return base + v.connectivity[i]; };
+            if (ascii) {
+                for (std::size_t i = 0; i < v.types.size(); ++i) {
+                    for (auto j = v.offsets[i]; j < v.offsets[i + 1]; ++j) {
+                        out << index(j) << (j + 1 == v.offsets[i + 1] ? '\n' : ' ');
+                    }
+                }
+            } else if (wide) {
+                values<std::int64_t>(out, false, v.connectivity.size(), index);
+            } else {
+                values<std::int32_t>(out, false, v.connectivity.size(), index);
+            }
+            base += v.points.size();
+        }
+    });
+    array("Int64", "offsets", 1, totals.cells * sizeof(std::int64_t), [&] {
+        values<std::int64_t>(out, ascii, bg.mesh.cellCount(), [](auto i) { return 8 * (i + 1); });
+        auto base = data.connectivity.size();
+        for (const auto& block : blocks) {
+            const auto& v = block.volume;
+            values<std::int64_t>(out, ascii, v.types.size(), [&](auto i) {
+                return base + v.offsets[i + 1];
+            });
+            base += v.connectivity.size();
+        }
+    });
+    array("UInt8", "types", 1, totals.cells, [&] {
+        values<std::uint8_t>(out, ascii, bg.mesh.cellCount(), [](auto) { return 12; });
+        for (const auto& block : blocks) arrayValues(out, ascii, block.volume.types);
+    });
+    out << "      </Cells>\n";
+    if (totals.distance) {
+        out << "      <PointData Scalars=\"wall_distance\">\n";
+        array("Float64", "wall_distance", 1, totals.points * sizeof(double), [&] {
+            arrayValues(out, ascii, data.pointDistance);
+            for (const auto& block : blocks) arrayValues(out, ascii, block.volume.pointDistance);
+        });
+        out << "      </PointData>\n";
+    }
+    out << "      <CellData Scalars=\"overset_state\">\n";
+    const auto nearWallCells = totals.cells - bg.mesh.cellCount();
+    array("UInt8", "level", 1, totals.cells, [&] {
+        arrayValues(out, ascii, data.level);
+        values<std::uint8_t>(out, ascii, nearWallCells, [](auto) { return 0; });
+    });
+    array("UInt8", "overset_state", 1, totals.cells, [&] {
+        values<std::uint8_t>(out, ascii, bg.mesh.cellCount(), [&](auto i) {
+            return bg.topBlock[i] ? 2 : 1;
+        });
+        values<std::uint8_t>(out, ascii, nearWallCells, [](auto) { return 3; });
+    });
+    array("UInt32", "block_id", 1, totals.cells * sizeof(std::uint32_t), [&] {
+        arrayValues(out, ascii, bg.topBlock);
+        for (std::size_t b = 0; b < blocks.size(); ++b) {
+            values<std::uint32_t>(out, ascii, blocks[b].volume.types.size(), [&](auto) { return b + 1; });
+        }
+    });
+    out << "      </CellData>\n    </Piece>\n  </UnstructuredGrid>\n";
+    if (!ascii) {
+        out << "  <AppendedData encoding=\"raw\">\n_";
+        for (const auto& write : payload) write();
+        out << "\n  </AppendedData>\n";
+    }
+    out << "</VTKFile>\n";
+    out.close();
+}
+
+void writeTecplot(const std::filesystem::path& path, const Background& bg,
+                  const std::vector<Block>& blocks) {
+    const auto totals = validate(bg, blocks);
+    auto out = openOutput(path);
+    out << "TITLE = \"MeshRefineCUDA Overset\"\nVARIABLES = \"X\" \"Y\" \"Z\"";
+    if (totals.distance) out << " \"wall_distance\"";
+    out << " \"level\" \"overset_state\" \"block_id\"\n";
+    const auto zone = [&](const std::string& name, std::size_t nodes, std::size_t cells, bool hex) {
+        out << "ZONE T=\"" << name << "\", NODES=" << nodes << ", ELEMENTS=" << cells
+            << ", DATAPACKING=BLOCK, ZONETYPE=" << (hex ? "FEBRICK" : "FETETRAHEDRON")
+            << ", VARLOCATION=([" << (totals.distance ? "5-7" : "4-6") << "]=CELLCENTERED)\n";
+    };
+
+    if (!bg.mesh.empty()) {
+        const auto& data = bg.mesh.data();
+        zone("background", bg.mesh.pointCount(), bg.mesh.cellCount(), true);
+        for (int a = 0; a < 3; ++a) {
+            values<double>(out, true, bg.mesh.pointCount(), [&](auto i) { return data.points[3*i + a]; });
+        }
+        if (totals.distance) arrayValues(out, true, data.pointDistance);
+        arrayValues(out, true, data.level);
+        values<int>(out, true, bg.mesh.cellCount(), [&](auto i) { return bg.topBlock[i] ? 2 : 1; });
+        arrayValues(out, true, bg.topBlock);
+        values<std::int64_t>(out, true, data.connectivity.size(), [&](auto i) {
+            return data.connectivity[i] + 1;
+        });
+    }
+
+    // Tecplot FEBRICK and FETETRAHEDRON are linear. Compact the corner nodes
+    // separately for each shape and block. VTU retains all high-order nodes.
+    for (std::size_t b = 0; b < blocks.size(); ++b) {
+        const auto& v = blocks[b].volume;
+        for (bool hex : {true, false}) {
+            const auto matches = [hex](auto type) { return (type == 12 || type == 29) == hex; };
+            const auto cells = std::count_if(v.types.begin(), v.types.end(), matches);
+            if (!cells) continue;
+            const auto corners = hex ? 8 : 4;
+            std::vector<std::uint32_t> ids(v.points.size(), 0);
+            std::vector<std::uint32_t> nodes;
+            for (std::size_t i = 0; i < v.types.size(); ++i) {
+                if (!matches(v.types[i])) continue;
+                for (int j = 0; j < corners; ++j) {
+                    const auto id = v.connectivity[v.offsets[i] + j];
+                    if (!ids[id]) {
+                        nodes.push_back(id);
+                        ids[id] = nodes.size();
+                    }
+                }
+            }
+            zone("near_wall_" + std::to_string(b + 1) + (hex ? "_hex" : "_tet"),
+                 nodes.size(), cells, hex);
+            for (int a = 0; a < 3; ++a) {
+                values<double>(out, true, nodes.size(), [&](auto i) {
+                    const auto& p = v.points[nodes[i]];
+                    return a == 0 ? p.x : a == 1 ? p.y : p.z;
+                });
+            }
+            if (totals.distance) {
+                values<double>(out, true, nodes.size(), [&](auto i) { return v.pointDistance[nodes[i]]; });
+            }
+            values<int>(out, true, cells, [](auto) { return 0; });
+            values<int>(out, true, cells, [](auto) { return 3; });
+            values<int>(out, true, cells, [&](auto) { return b + 1; });
+            for (std::size_t i = 0; i < v.types.size(); ++i) {
+                if (!matches(v.types[i])) continue;
+                for (int j = 0; j < corners; ++j) {
+                    out << ids[v.connectivity[v.offsets[i] + j]] << (j + 1 == corners ? '\n' : ' ');
+                }
+            }
+        }
+    }
+    out.close();
+}
+
+}  // namespace overset

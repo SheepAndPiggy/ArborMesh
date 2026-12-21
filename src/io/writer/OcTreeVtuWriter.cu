@@ -392,7 +392,13 @@ mesh::VolumeMesh toVolumeMesh(const OcTreeData& tree) {
     if (!tree.hasZones()) {
         throw std::logic_error("OcTreeVtuWriter: toVolumeMesh needs classifyZones first");
     }
-    LeafArrays leaves = extractLeaves(tree, nullptr, tree.leafCount());
+    return extractLeafMesh(tree, nullptr, tree.leafCount());
+}
+
+mesh::VolumeMesh extractLeafMesh(const OcTreeData& tree, const std::uint32_t* selected,
+                                    std::size_t count) {
+    LeafArrays leaves = extractLeaves(tree, selected, count);
+    if (selected) leaves.zone.assign(count, mesh::FLUID_ZONE);
     mesh::VolumeData data;
     data.points = std::move(leaves.points);
     data.connectivity = std::move(leaves.connectivity);

@@ -2,6 +2,8 @@
 
 #include "OcTreeData.hpp"
 #include "OcTreeVtuWriter.hpp"
+#include "Overset.hpp"
+#include "VtuWriter.hpp"
 #include "dmx_mesh_api.h"
 
 #include "ExportDmhVtu.hpp"
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -81,21 +84,25 @@ Coordinate anchor(octree::MortonCode code) {
     return result;
 }
 
-// Use the shared VolumeMesh point IDs to choose the same face orientation
-// on both sides. kFaceCorners uses Morton child bits, whereas connectivity
-// uses VTK corner numbering.
-int facePermutation(const mesh::VolumeData& volume, std::size_t cell, int side) {
-    constexpr int vtkCorner[] = {0, 1, 3, 2, 4, 5, 7, 6};
-    std::array<std::int32_t, 4> ids;
-    for (int i = 0; i < 4; ++i) {
-        ids[i] = volume.connectivity[8 * cell + vtkCorner[kFaceCorners[side][i]]];
-    }
+using Corners = std::array<std::uint32_t, 4>;
+constexpr int kVtkCorner[] = {0, 1, 3, 2, 4, 5, 7, 6};
+
+// Use shared point IDs to choose the same face orientation on both sides.
+int quadPermutation(const Corners& ids) {
     const auto minimum = *std::min_element(ids.begin(), ids.end());
     for (int p = 0; p < 8; ++p) {
         const auto& perm = kQuadPerms[p];
         if (ids[perm[0]] == minimum && ids[perm[1]] < ids[perm[3]]) return p;
     }
     throw std::logic_error("invalid conformal face corner IDs");
+}
+
+int facePermutation(const mesh::VolumeData& volume, std::size_t cell, int side) {
+    Corners ids;
+    for (int i = 0; i < 4; ++i) {
+        ids[i] = volume.connectivity[8 * cell + kVtkCorner[kFaceCorners[side][i]]];
+    }
+    return quadPermutation(ids);
 }
 
 std::size_t containingLeaf(const octree::OcTreeHostData& data,
@@ -110,17 +117,40 @@ std::size_t containingLeaf(const octree::OcTreeHostData& data,
     return i;
 }
 
-void assembleDmh(const std::filesystem::path& file, const octree::OcTreeData& tree,
-                 const mesh::VolumeData& volume) {
+using Context = std::unique_ptr<void, decltype(&dmxDestroyMeshContext)>;
+
+Context makeContext() {
+    return Context(requireHandle(dmxCreateMeshContext(), "create DMH context"), dmxDestroyMeshContext);
+}
+
+// The IBM path uses the full tree. OverSet retains the original tree for
+// neighbor lookup, but point IDs and handles use the compact active index.
+void addBackground(const Context& context, const octree::OcTreeData& tree, const mesh::VolumeData& volume,
+                   std::vector<DmxObjHandle>& cells, const overset::Background* bg,
+                   std::vector<overset::Face>& holes) {
+    const std::vector<std::uint32_t> full;
+    const auto& active = bg ? bg->leaves : full;
     const auto data = tree.download();
     const auto& grid = tree.grid();
-    const auto n = data.codes.size();
-    const std::unique_ptr<void, decltype(&dmxDestroyMeshContext)> context(
-        requireHandle(dmxCreateMeshContext(), "create DMH context"), dmxDestroyMeshContext);
-    std::vector<DmxObjHandle> cells(n);
-    for (int zone = 0; zone < mesh::kZoneCount; ++zone) {
-        for (std::size_t i = 0; i < n; ++i) {
-            if (data.zones[i] != zone) continue;
+    const auto n = volume.level.size();
+    const auto missing = std::numeric_limits<std::uint32_t>::max();
+    std::vector<std::uint32_t> indices;
+    if (!active.empty()) {
+        indices.assign(data.codes.size(), missing);
+        for (std::size_t c = 0; c < n; ++c) {
+            if (active[c] >= indices.size() || (c && active[c] <= active[c - 1])) {
+                throw std::invalid_argument("invalid active Morton leaf indices for DMH");
+            }
+            indices[active[c]] = c;
+        }
+    }
+    const auto index = [&](std::size_t i) { return active.empty() ? std::uint32_t(i) : indices[i]; };
+    cells.resize(n);
+    const int zones = active.empty() ? mesh::kZoneCount : 1;
+    for (int zone = 0; zone < zones; ++zone) {
+        for (std::size_t c = 0; c < n; ++c) {
+            const auto i = active.empty() ? c : active[c];
+            if (active.empty() && data.zones[i] != zone) continue;
             const auto box = octree::cellBox(grid, data.codes[i], data.levels[i]);
             for (int axis = 0; axis < 3; ++axis) {
                 const double extent = box.hi[axis] - box.lo[axis];
@@ -128,14 +158,15 @@ void assembleDmh(const std::filesystem::path& file, const octree::OcTreeData& tr
                     throw std::invalid_argument("Invalid world-space extent of octree leaf " + std::to_string(i));
                 }
             }
-            cells[i] = requireHandle(dmxAddMeshContextCuboidCell(context.get()), "add DMH cuboid");
-            dmxSetCellZoneId(cells[i], zone + 1);
-            dmxSetCuboidGeometry(cells[i], box.lo[0], box.hi[0], box.lo[1], box.hi[1], box.lo[2], box.hi[2]);
+            cells[c] = requireHandle(dmxAddMeshContextCuboidCell(context.get()), "add DMH cuboid");
+            dmxSetCellZoneId(cells[c], zone + 1);
+            dmxSetCuboidGeometry(cells[c], box.lo[0], box.hi[0], box.lo[1], box.hi[1], box.lo[2], box.hi[2]);
         }
     }
     checkDmh("populate DMH cells");
 
-    for (std::size_t i = 0; i < n; ++i) {
+    for (std::size_t c = 0; c < n; ++c) {
+        const auto i = active.empty() ? c : active[c];
         const auto lower = anchor(data.codes[i]);
         const auto size = octree::cellUnits(grid, data.levels[i]);
         for (int boundary = 0; boundary < 6; ++boundary) {
@@ -146,23 +177,30 @@ void assembleDmh(const std::filesystem::path& file, const octree::OcTreeData& tr
             if (high ? lower[axis] + size == grid.unitCount[axis] : lower[axis] == 0) {
                 const auto connection = requireHandle(dmxAddMeshContextBoundaryConnectivity(context.get()),
                                                       "add DMH boundary face");
-                dmxSetBoundaryConnectivityParam(connection, cells[i], side, boundary + 1, boundary + 1);
+                dmxSetBoundaryConnectivityParam(connection, cells[c], side, boundary + 1, boundary + 1);
                 continue;
             }
             auto probe = lower;
             probe[axis] = high ? lower[axis] + size : lower[axis] - 1;
-            const auto other = containingLeaf(data, grid, probe);
+            const auto other = bg && !bg->faceNeighbors.empty()
+                ? bg->faceNeighbors[c][boundary] : containingLeaf(data, grid, probe);
+            if (other >= data.codes.size()) throw std::invalid_argument("invalid cached face neighbor");
+            const auto neighbor = index(other);
+            if (std::abs(int(data.levels[i]) - int(data.levels[other])) > 1) {
+                throw std::invalid_argument("DMH export requires face 2:1 balance");
+            }
+            if (data.levels[i] >= data.levels[other] && neighbor == missing) {
+                holes.push_back({static_cast<std::uint32_t>(c), side});
+                continue;
+            }
             if (data.levels[i] == data.levels[other]) {
                 if (high) {
                     const auto connection = requireHandle(dmxAddMeshContextConformalConnectivity(context.get()),
                                                           "add DMH conformal face");
-                    dmxSetConformalConnectivityParam(connection, cells[i], side, facePermutation(volume, i, side),
-                        cells[other], otherSide, facePermutation(volume, other, otherSide));
+                    dmxSetConformalConnectivityParam(connection, cells[c], side, facePermutation(volume, c, side),
+                        cells[neighbor], otherSide, facePermutation(volume, neighbor, otherSide));
                 }
                 continue;
-            }
-            if (std::abs(int(data.levels[i]) - int(data.levels[other])) != 1) {
-                throw std::invalid_argument("DMH export requires face 2:1 balance");
             }
             if (data.levels[i] > data.levels[other]) continue;
 
@@ -177,13 +215,22 @@ void assembleDmh(const std::filesystem::path& file, const octree::OcTreeData& tr
                 if (data.levels[fine] != data.levels[i] + 1) {
                     throw std::invalid_argument("DMH coarse face requires four level+1 neighbors");
                 }
+                const auto child = index(fine);
+                if ((child == missing) != (neighbor == missing)) {
+                    throw std::invalid_argument("DMH coarse face intersects both active and removed leaves");
+                }
+                if (child == missing) continue;
                 const auto connection = requireHandle(dmxAddMeshContextNonConformalConnectivity(context.get()),
                                                       "add DMH nonconformal face");
-                dmxSetNonConformalConnectivityParam(connection, cells[i], side, cells[fine], otherSide, position);
+                dmxSetNonConformalConnectivityParam(connection, cells[c], side, cells[child], otherSide, position);
             }
+            if (neighbor == missing) holes.push_back({static_cast<std::uint32_t>(c), side});
         }
     }
     checkDmh("populate DMH face connections");
+}
+
+void writeContext(const Context& context, const std::filesystem::path& file) {
     const std::unique_ptr<void, decltype(&dmxDestroyMeshObject)> object(
         requireHandle(dmxConvertMeshContextToMeshObject(context.get()), "convert DMH context"),
         dmxDestroyMeshObject);
@@ -199,12 +246,8 @@ void assembleDmh(const std::filesystem::path& file, const octree::OcTreeData& tr
 
 }  // namespace
 
-void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData& tree,
-               const mesh::Geometry& geometry, bool writeNative) {
-    if (tree.leafCount() == 0 || !tree.hasZones()) {
-        throw std::invalid_argument("DMH export requires a classified octree");
-    }
-    if (dmxGetAPIVersion() != 9356) throw std::runtime_error("DMH export requires dmxMeshAPI 9356");
+template<class Writer>
+void publishDirectory(const std::filesystem::path& directory, Writer write) {
     namespace fs = std::filesystem;
     auto destination = fs::absolute(directory).lexically_normal();
     if (!destination.has_filename() && destination.has_relative_path()) {
@@ -222,15 +265,52 @@ void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData&
         throw std::system_error(errno, std::generic_category(), "create DMH staging directory");
     }
     try {
-        const auto volume = octree::toVolumeMesh(tree);
-        if (writeNative) assembleDmh(fs::path(staging) / "mesh.dmh", tree, volume.data());
-        writeAsciiParts(staging, volume, geometry);
+        write(fs::path(staging));
         fs::rename(staging, destination);
     } catch (const std::exception& error) {
         throw std::runtime_error(std::string(error.what()) + " (staging: " + staging + ")");
     }
 }
 
+void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData& tree,
+               const mesh::Geometry& geometry, bool writeNative) {
+    if (tree.leafCount() == 0 || !tree.hasZones()) {
+        throw std::invalid_argument("DMH export requires a classified octree");
+    }
+    if (dmxGetAPIVersion() != 9356) throw std::runtime_error("DMH export requires dmxMeshAPI 9356");
+    publishDirectory(directory, [&](const std::filesystem::path& staging) {
+        const auto volume = octree::toVolumeMesh(tree);
+        if (writeNative) {
+            const auto context = makeContext();
+            std::vector<DmxObjHandle> cells;
+            std::vector<overset::Face> holes;
+            addBackground(context, tree, volume.data(), cells, nullptr, holes);
+            writeContext(context, staging / "mesh.dmh");
+        }
+        writeAsciiParts(staging, volume, geometry);
+    });
+}
+
 }  // namespace foundation
 
 #include "ExportDmhDat.cuh"
+#include "ExportDmhOverset.cuh"
+
+void overset::exportFoundation(const std::filesystem::path& directory,
+                               const octree::OcTreeData& tree, const Background& bg,
+                               const std::vector<Block>& blocks, bool native) {
+    foundation::publishDirectory(directory, [&](const std::filesystem::path& staging) {
+        if (native) writeDmh(staging / "mesh.dmh", tree, bg, blocks);
+        writeVtu(staging / "FluidZone.vtu", bg, blocks, true);
+        for (int face = 0; face < mesh::kDomainBoundaryCount; ++face) {
+            const auto patch = bg.mesh.extractBoundary(static_cast<mesh::DomainBoundary>(face));
+            foundation::ascii_vtu_detail::writeFlatPart(
+                staging / (patch.name + ".vtu"), patch.points, patch.quads, 4, 9);
+        }
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+            const auto suffix = blocks.size() == 1 ? "" : "_" + std::to_string(i + 1);
+            mesh::writeVtu((staging / ("geom" + suffix + ".vtu")).string(), blocks[i].wall);
+            mesh::writeVtu((staging / ("top" + suffix + ".vtu")).string(), blocks[i].top);
+        }
+    });
+}

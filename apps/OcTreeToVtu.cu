@@ -30,6 +30,8 @@
 #endif
 
 #include "OcTreeData.hpp"
+#include "Overset.hpp"
+#include "SurfaceMesh.hpp"
 #include "OcTreeVtuWriter.hpp"
 #include "RefineRegion.hpp"
 #include "StlReader.hpp"
@@ -107,6 +109,10 @@ void row(const char* name, double seconds, const std::string& detail = "") {
 struct Options {
     std::string surfacePath;
     bool surfaceVtu = false;
+    std::vector<overset::BlockFiles> blocks;
+    std::vector<mesh::Vec3d> seeds;
+    unsigned extra = 0;
+    unsigned seamExtra = 4;
     bool foundationVtu = false;
     int level = -1;
     bool featureSizing = false;
@@ -135,6 +141,10 @@ struct Options {
     std::fprintf(
         stderr,
         "usage: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
+        "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
+        "          or replace surface inputs with repeated --overset-block wall volume top\n"
+        "          or --overset-config blocks.json; --seed is mandatory for OverSet\n"
+        "          [--co-resident-extra-level N] [--seam-extra-level N]\n"
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          --root <dx> <dy> <dz> --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
@@ -153,6 +163,8 @@ struct Options {
 
 Options parse(int argc, char** argv) {
     Options o;
+    std::optional<std::string> nearWall, top;
+    bool oversetOptions = false;
     bool hasSizingParameter = false;
     bool hasDomain = false;
     bool hasRoot = false;
@@ -199,6 +211,26 @@ Options parse(int argc, char** argv) {
             if (!o.surfacePath.empty()) throw std::invalid_argument("specify only one surface input");
             o.surfacePath = argv[++i];
             o.surfaceVtu = key == "--surface";
+        } else if (key == "--near-wall" || key == "--near-wall-top") {
+            need(1);
+            auto& target = key == "--near-wall" ? nearWall : top;
+            if (target) throw std::invalid_argument("for multiple objects repeat --overset-block");
+            target = argv[++i];
+        } else if (key == "--overset-block") {
+            need(3);
+            o.blocks.push_back({argv[i+1], argv[i+2], argv[i+3]});
+            i += 3;
+        } else if (key == "--overset-config") {
+            need(1);
+            const auto files = overset::readBlockList(argv[++i]);
+            o.blocks.insert(o.blocks.end(), files.begin(), files.end());
+        } else if (key == "--co-resident-extra-level" || key == "--seam-extra-level") {
+            need(1);
+            const auto extra = integer();
+            if (extra < 0 || extra > 255) throw std::invalid_argument("invalid extra level");
+            if (key == "--seam-extra-level") o.seamExtra = extra;
+            else o.extra = extra;
+            oversetOptions = true;
         } else if (key == "--feature-size") {
             o.featureSizing = true;
         } else if (key == "--sharp-angle" || key == "--circle-points" ||
@@ -243,6 +275,7 @@ Options parse(int argc, char** argv) {
             s.y = number();
             s.z = number();
             o.seed = s;
+            o.seeds.push_back(s);
         } else if (key == "--parts") {
             o.parts = true;
         } else if (key == "--no-full") {
@@ -293,7 +326,35 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option " + key);
         }
     }
-    if (o.surfacePath.empty() || o.out.empty() || !hasDomain || !hasRoot) {
+    if (nearWall || top) {
+        if (!o.blocks.empty() || o.surfacePath.empty() || !nearWall || nearWall->empty() ||
+            !top || top->empty()) {
+            throw std::invalid_argument("Full OverSet requires wall, --near-wall and --near-wall-top together");
+        }
+        o.blocks.push_back({o.surfacePath, *nearWall, *top});
+    } else if (!o.blocks.empty() && !o.surfacePath.empty()) {
+        throw std::invalid_argument("IBM and OverSet blocks cannot be mixed");
+    }
+    if (o.blocks.empty() && oversetOptions) throw std::invalid_argument("extra levels require OverSet");
+    if (!o.blocks.empty()) {
+        if (!o.seed) throw std::invalid_argument("Full OverSet requires --seed");
+        if (o.slice || o.iso || (!o.full && !o.parts && !o.dat && !o.dmh && !o.foundationVtu)) {
+            throw std::invalid_argument("use full OverSet VTU, --parts, --dat or --dmh for mixed cells");
+        }
+        namespace fs = std::filesystem;
+        for (const auto& block : o.blocks) {
+            for (const auto& path : {block.wall, block.volume, block.top}) {
+                if (!fs::is_regular_file(path)) throw std::invalid_argument("missing OverSet input: " + path);
+                for (const auto& output : {o.out + ".vtu", o.out + ".dat", o.medialPoints,
+                                           o.out + "_background.vtu", o.out + "_near_wall.vtu"}) {
+                    if (fs::exists(output) && fs::equivalent(output, path)) {
+                        throw std::invalid_argument("OverSet output would overwrite input: " + path);
+                    }
+                }
+            }
+        }
+    }
+    if ((o.surfacePath.empty() && o.blocks.empty()) || o.out.empty() || !hasDomain || !hasRoot) {
         usage(argv[0]);
     }
     if (o.level < octree::kBaseLevel || o.level > 255) {
@@ -315,7 +376,7 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("Medial points output parent does not exist");
         }
         const auto destination = fs::absolute(path).lexically_normal();
-        if (destination == fs::absolute(o.surfacePath).lexically_normal()) {
+        if (!o.surfacePath.empty() && destination == fs::absolute(o.surfacePath).lexically_normal()) {
             throw std::invalid_argument("Medial points path must differ from input path");
         }
         if (o.dmh || o.foundationVtu) {
@@ -356,6 +417,78 @@ Options parse(int argc, char** argv) {
     return o;
 }
 
+int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d& rootSize) {
+    auto mark = Clock::now();
+    const auto start = mark;
+    std::vector<overset::Block> blocks;
+    mesh::MeshIR walls;
+    std::size_t nearCells = 0;
+    for (const auto& paths : o.blocks) {
+        auto& block = blocks.emplace_back();
+        block.wall = std::move(mesh::SurfaceMesh(paths.wall).mesh());
+        block.top = std::move(mesh::SurfaceMesh(paths.top).mesh());
+        block.volume = overset::readVolume(paths.volume);
+        nearCells += block.volume.types.size();
+        if (!o.featureSizing && !o.wallDistance) continue;
+        const auto& g = block.wall.geometry;
+        const auto& normals = block.wall.attributes.corner_normals;
+        auto& merged = walls.attributes.corner_normals;
+        merged.insert(merged.end(), normals.begin(), normals.end());
+        if (g.positions.size() > UINT32_MAX - walls.geometry.positions.size()) throw std::length_error("too many points");
+        const unsigned offset = walls.geometry.positions.size();
+        walls.geometry.positions.insert(walls.geometry.positions.end(), g.positions.begin(), g.positions.end());
+        for (auto [a,b,c] : g.triangles) walls.geometry.triangles.push_back({offset+a,offset+b,offset+c});
+    }
+    row("Full OverSet input", lap(mark), std::to_string(blocks.size()) + " blocks, " +
+        std::to_string(nearCells) + " near-wall cells");
+    octree::OcTreeData tree(domain, rootSize);
+    const auto& grid = tree.grid();
+    if (unsigned(o.level) > grid.unitLevel) throw std::invalid_argument("level exceeds Morton depth");
+    surface::SurfaceData wall;
+    if (!walls.geometry.triangles.empty()) {
+        const auto& normals = walls.attributes.corner_normals;
+        if (normals.size() != 3 * walls.geometry.triangles.size()) walls.attributes.corner_normals.clear();
+        wall.build(walls.geometry, normals);
+        walls = {};
+    }
+    std::optional<feature::SizeField> field;
+    if (o.featureSizing) {
+        const double bulk = std::max({grid.rootSize[0], grid.rootSize[1], grid.rootSize[2]});
+        field.emplace(wall, std::ldexp(bulk, octree::kBaseLevel - o.level), bulk, o.sizing);
+    }
+    row("base grid and sizing", lap(mark));
+    const overset::Refinement opt{unsigned(o.level), o.extra, o.cutLayers, o.seamExtra, o.dmh};
+    auto bg = overset::generate(tree, blocks, o.seeds, opt, field ? &*field : nullptr, o.regions);
+    row("refine, cut holes and compact", lap(mark), std::to_string(tree.leafCount()) + " leaves");
+    const auto top = std::count_if(bg.topBlock.begin(), bg.topBlock.end(), [](auto id) { return id != 0; });
+    std::cout << "  background: outer " << bg.mesh.cellCount()-top << ", top " << top
+              << ", embedded " << bg.embedded << ", cut " << bg.cut << ", solid " << bg.solid
+              << "\n  combined fluid cells: " << bg.mesh.cellCount()+nearCells << '\n';
+    if (!o.medialPoints.empty()) exportMedialPoints(o.medialPoints, *field, o.sizing.layersPerGap);
+    field.reset();
+    if (o.wallDistance) {
+        walldist::computeCornerWallDistance(wall, bg.mesh);
+        for (auto& block : blocks) {
+            std::vector<double> xyz;
+            xyz.reserve(3*block.volume.points.size());
+            for (const auto& p : block.volume.points) xyz.insert(xyz.end(), {p.x,p.y,p.z});
+            block.volume.pointDistance = walldist::computeSignedDistance(wall, xyz);
+        }
+    }
+#if defined(MESHREFINE_FOUNDATION_EXPORT)
+    if (o.dmh || o.foundationVtu) overset::exportFoundation(o.out, tree, bg, blocks, o.dmh);
+#endif
+    if (o.full) overset::writeVtu(o.out + ".vtu", bg, blocks);
+    if (o.dat) overset::writeTecplot(o.out + ".dat", bg, blocks);
+    if (o.parts) {
+        overset::writeVtu(o.out + "_background.vtu", bg, {});
+        overset::writeVtu(o.out + "_near_wall.vtu", {}, blocks);
+    }
+    row("diagnostics and export", lap(mark));
+    row("Full OverSet total", std::chrono::duration<double>(mark-start).count());
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -371,6 +504,7 @@ int main(int argc, char** argv) {
 
         gpu::check(cudaFree(nullptr), "CUDA context");
         const double tContext = lap(mark);
+        if (!o.blocks.empty()) return runOverset(o, domain, rootSize);
 
         const mesh::MeshIR surfaceMesh = o.surfaceVtu
             ? mesh::readVtu(o.surfacePath) : mesh::readStl(o.surfacePath);

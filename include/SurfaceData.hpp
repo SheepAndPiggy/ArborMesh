@@ -75,6 +75,22 @@ struct LbvhView {
     std::int32_t triangleCount = 0;
 };
 
+// Box-only LBVH for volume queries. Leaves reference input boxes by sortedIds().
+class BoxTree {
+public:
+    explicit BoxTree(const std::vector<BoxD>& bounds);
+    LbvhView view() const noexcept {
+        return {boxes_.data(), left_.data(), right_.data(), nullptr, nullptr, nullptr,
+                static_cast<std::int32_t>(ids_.size())};
+    }
+    const std::uint32_t* sortedIds() const noexcept { return ids_.data(); }
+
+private:
+    gpu::DeviceArray<std::uint32_t> ids_;
+    gpu::DeviceArray<BoxF> boxes_;
+    gpu::DeviceArray<std::int32_t> left_, right_;
+};
+
 // Owns the surface triangles and the LBVH on the GPU.
 class SurfaceData {
 public:
@@ -95,7 +111,8 @@ public:
     // they cancel out, the normal follows the vertex winding (right hand).
     void build(
         const mesh::Geometry& geometry,
-        const std::vector<mesh::Vec3d>& cornerNormals = {}
+        const std::vector<mesh::Vec3d>& cornerNormals = {},
+        bool computeNormals = true
     );
 
     bool empty() const noexcept {

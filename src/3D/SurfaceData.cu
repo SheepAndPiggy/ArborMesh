@@ -12,6 +12,7 @@
 #include <cmath>
 #include <unordered_map>
 #include <utility>
+#include <type_traits>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -52,8 +53,9 @@ struct BoxUnion {
     }
 };
 
+template <typename Primitive>
 __global__ void computeMortonKeys(
-    const TriangleD* triangles,
+    const Primitive* triangles,
     std::uint32_t count,
     BoxD scene,
     std::uint64_t* keys,
@@ -63,11 +65,16 @@ __global__ void computeMortonKeys(
     if (i >= count) {
         return;
     }
-    const TriangleD& tri = triangles[i];
+    const Primitive& tri = triangles[i];
     constexpr double kCells = static_cast<double>(1u << morton::kBitsPerAxis);
     std::uint32_t q[3];
     for (int a = 0; a < 3; ++a) {
-        const double centroid = (tri.v[0][a] + tri.v[1][a] + tri.v[2][a]) / 3.0;
+        double centroid;
+        if constexpr (std::is_same_v<Primitive, BoxD>) {
+            centroid = 0.5 * (tri.lo[a] + tri.hi[a]);
+        } else {
+            centroid = (tri.v[0][a] + tri.v[1][a] + tri.v[2][a]) / 3.0;
+        }
         const double extent = scene.hi[a] - scene.lo[a];
         double t = extent > 0.0 ? (centroid - scene.lo[a]) / extent : 0.5;
         t = fmin(fmax(t, 0.0), 1.0);
@@ -218,6 +225,50 @@ __global__ void refitInternalBoxes(
     }
 }
 
+__global__ void gatherBoxes(const BoxD* bounds, const std::uint32_t* ids, unsigned n, BoxF* boxes) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) boxes[n - 1 + i] = toBoxF(bounds[ids[i]]);
+}
+
+void buildHierarchy(unsigned n, const gpu::DeviceArray<std::uint64_t>& keys,
+                    const TriangleD* triangles, const BoxD* bounds, const std::uint32_t* ids,
+                    gpu::DeviceArray<BoxF>& boxes_, gpu::DeviceArray<int>& left_,
+                    gpu::DeviceArray<int>& right_) {
+    // 3. Hierarchy (Karras 2012): internal nodes [0, n-1), leaves after.
+    const std::size_t nodes = 2 * n - 1;
+    boxes_.resizeDiscard(nodes);
+    left_.resizeDiscard(n - 1);
+    right_.resizeDiscard(n - 1);
+    gpu::DeviceArray<std::int32_t> parent(nodes);
+    parent.fillBytes(0xff);  // -1: the root has no parent.
+    if (n > 1) {
+        buildInternalNodes<<<blocksFor(n - 1), kBlockSize>>>(
+            keys.data(),
+            static_cast<int>(n),
+            left_.data(),
+            right_.data(),
+            parent.data()
+        );
+        checkLaunch("buildInternalNodes");
+    }
+
+    // 4. Conservative float boxes, refitted bottom-up.
+    if (triangles) {
+        computeLeafBoxes<<<blocksFor(n), kBlockSize>>>(triangles, n, boxes_.data());
+    } else {
+        gatherBoxes<<<blocksFor(n), kBlockSize>>>(bounds, ids, n, boxes_.data());
+    }
+    checkLaunch("computeLeafBoxes");
+    if (n > 1) {
+        gpu::DeviceArray<std::int32_t> arrivals(n - 1);
+        arrivals.fillBytes(0);
+        refitInternalBoxes<<<blocksFor(n), kBlockSize>>>(
+            parent.data(), left_.data(), right_.data(), arrivals.data(), n, boxes_.data()
+        );
+        checkLaunch("refitInternalBoxes");
+    }
+}
+
 // Unit normal per triangle: normalized sum of the corner normals, or the
 // winding normal when no usable corner normals are given.
 std::vector<NormalD> toNormals(
@@ -343,6 +394,23 @@ std::vector<TriangleD> toTriangles(const mesh::Geometry& geometry) {
 
 }  // namespace
 
+BoxTree::BoxTree(const std::vector<BoxD>& bounds) {
+    if (bounds.empty() || bounds.size() > std::numeric_limits<int>::max() / 2) {
+        throw std::invalid_argument("BoxTree: invalid number of volume cells");
+    }
+    BoxD scene = bounds.front();
+    for (const auto& box : bounds) scene = BoxUnion{}(scene, box);
+    const auto n = static_cast<unsigned>(bounds.size());
+    gpu::DeviceArray<BoxD> input;
+    input.upload(bounds);
+    gpu::DeviceArray<std::uint64_t> keys(n);
+    ids_.resizeDiscard(n);
+    computeMortonKeys<<<blocksFor(n), kBlockSize>>>(input.data(), n, scene, keys.data(), ids_.data());
+    checkLaunch("volume Morton keys");
+    thrust::sort_by_key(thrust::device, keys.data(), keys.data() + n, ids_.data());
+    buildHierarchy(n, keys, nullptr, input.data(), ids_.data(), boxes_, left_, right_);
+}
+
 SurfaceData::SurfaceData(const mesh::Geometry& geometry) {
     build(geometry);
 }
@@ -353,11 +421,10 @@ SurfaceData::SurfaceData(const mesh::MeshIR& mesh) {
 
 void SurfaceData::build(
     const mesh::Geometry& geometry,
-    const std::vector<mesh::Vec3d>& cornerNormals
+    const std::vector<mesh::Vec3d>& cornerNormals,
+    bool computeNormals
 ) {
     const std::vector<TriangleD> hostTriangles = toTriangles(geometry);
-    const std::vector<NormalD> hostNormals = toNormals(hostTriangles, cornerNormals);
-    const std::vector<PseudoNormalsD> hostPseudo = toPseudoNormals(geometry, hostNormals);
     if (hostTriangles.size() >
         static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max() / 2)) {
         throw std::length_error("SurfaceData: too many triangles for the LBVH");
@@ -411,7 +478,9 @@ void SurfaceData::build(
         unsorted.data(), sortedIds_.data(), n, triangles_.data()
     );
     checkLaunch("gather triangles");
-    {
+    if (computeNormals) {
+        const auto hostNormals = toNormals(hostTriangles, cornerNormals);
+        const auto hostPseudo = toPseudoNormals(geometry, hostNormals);
         gpu::DeviceArray<NormalD> unsortedNormals;
         unsortedNormals.upload(hostNormals);
         normals_.resizeDiscard(n);
@@ -429,37 +498,7 @@ void SurfaceData::build(
         gpu::check(cudaDeviceSynchronize(), "gather normals");
     }
 
-    // 3. Hierarchy (Karras 2012): internal nodes [0, n-1), leaves after.
-    const std::size_t nodes = nodeCount();
-    boxes_.resizeDiscard(nodes);
-    left_.resizeDiscard(n - 1);
-    right_.resizeDiscard(n - 1);
-    gpu::DeviceArray<std::int32_t> parent(nodes);
-    parent.fillBytes(0xff);  // -1: the root has no parent.
-    if (n > 1) {
-        buildInternalNodes<<<blocksFor(n - 1), kBlockSize>>>(
-            keys.data(),
-            static_cast<int>(n),
-            left_.data(),
-            right_.data(),
-            parent.data()
-        );
-        checkLaunch("buildInternalNodes");
-    }
-
-    // 4. Conservative float boxes, refitted bottom-up.
-    computeLeafBoxes<<<blocksFor(n), kBlockSize>>>(
-        triangles_.data(), n, boxes_.data()
-    );
-    checkLaunch("computeLeafBoxes");
-    if (n > 1) {
-        gpu::DeviceArray<std::int32_t> arrivals(n - 1);
-        arrivals.fillBytes(0);
-        refitInternalBoxes<<<blocksFor(n), kBlockSize>>>(
-            parent.data(), left_.data(), right_.data(), arrivals.data(), n, boxes_.data()
-        );
-        checkLaunch("refitInternalBoxes");
-    }
+    buildHierarchy(n, keys, triangles_.data(), nullptr, nullptr, boxes_, left_, right_);
     gpu::check(cudaDeviceSynchronize(), "SurfaceData::build");
 }
 

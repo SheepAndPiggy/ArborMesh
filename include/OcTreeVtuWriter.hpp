@@ -42,4 +42,8 @@ VtuWriteStats writeVtuSlice(
 // faces) from a classified tree. Corners are merged on the GPU.
 mesh::VolumeMesh toVolumeMesh(const OcTreeData& tree);
 
+// Device-selected active fluid leaves, or all classified leaves for a null selection.
+mesh::VolumeMesh extractLeafMesh(const OcTreeData& tree, const std::uint32_t* selected,
+                                    std::size_t count);
+
 }  // namespace octree
