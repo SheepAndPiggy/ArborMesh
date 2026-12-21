@@ -1,4 +1,5 @@
 #include "Overset.hpp"
+#include "OcTreeVtuWriter.hpp"
 
 #include <iostream>
 #include <numeric>
@@ -60,6 +61,48 @@ overset::Background background() {
     return bg;
 }
 
+void mixedFaces() {
+    // A coarse cell on the left faces the four low-x children of the right root.
+    octree::OcTreeData tree({{0,0,0}, {2,1,1}}, {1,1,1});
+    gpu::DeviceArray<std::uint8_t> split;
+    split.upload(std::vector<std::uint8_t>{0,1});
+    tree.splitLeaves(split.data());
+    for (unsigned mask = 1; mask < 15; ++mask) {
+        overset::Background bg;
+        bg.leaves = {0};
+        std::vector<Face> faces{{0,2}};
+        for (unsigned q = 0; q < 4; ++q) {
+            if (!(mask & (1u << q))) continue;
+            faces.push_back({static_cast<unsigned>(bg.leaves.size()),4});
+            bg.leaves.push_back(1+2*q);
+        }
+        gpu::DeviceArray<unsigned> ids;
+        ids.upload(bg.leaves);
+        bg.mesh = octree::extractLeafMesh(tree, ids.data(), bg.leaves.size());
+        const auto links = overset::findDonors(tree, bg, {hex(1,2,0,1)}, faces);
+        const auto n = bg.leaves.size();
+        if (links.size() != 2*n-1) throw std::runtime_error("wrong mixed face link count");
+        for (std::size_t k = 0; k < n; ++k) {
+            if (links[k].receiver.cell != 0 || links[k].donor != k+1)
+                throw std::runtime_error("missing fine or near-wall donor");
+        }
+        for (std::size_t k = 1; k < n; ++k) {
+            if (links[n+k-1].receiver.cell != k || links[n+k-1].donor != 0)
+                throw std::runtime_error("fine receiver did not use coarse donor");
+        }
+        if (mask == 1) {
+            // The near-wall donor covers only one of the three removed quadrants.
+            try {
+                overset::findDonors(tree, bg, {hex(1,2,0,.5)}, faces);
+            } catch (const std::runtime_error& e) {
+                if (std::string(e.what()).find("quadrant") != std::string::npos) continue;
+                throw;
+            }
+            throw std::runtime_error("uncovered mixed quadrant accepted");
+        }
+    }
+}
+
 void run() {
     octree::OcTreeData tree({{0,0,0}, {3,1,1}}, {1,1,1});
     const auto bg = background();
@@ -111,6 +154,7 @@ void run() {
 int main() {
     try {
         run();
+        mixedFaces();
         std::cout << "OverSet donor checks passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

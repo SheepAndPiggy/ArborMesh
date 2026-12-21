@@ -321,7 +321,8 @@ struct Search {
 
 struct Hit {
     uint32_t id;
-    bool strict;
+    std::uint16_t strict;
+    std::uint16_t holeBit = 0; // background sample facing a removed quadrant
 };
 
 __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver) {
@@ -362,14 +363,36 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i) {
     const auto& grid = s.tree.grid;
     if (face.cell < s.backgroundCount) {
         const auto leaf = s.leaves[face.cell];
-        const auto box = octree::cellBox(grid, s.tree.codes[leaf], s.tree.levels[leaf]);
+        const auto code = s.tree.codes[leaf];
+        const auto level = s.tree.levels[leaf];
+        // Face balance limits the opposite side to four quadrants. Probe in
+        // lattice units so roundoff cannot select the receiver or a side neighbor.
+        constexpr int normal[] = {4, 2, 1, 3, 0, 5}; // xmin..zmax indices by DMH side
+        const int direction = normal[face.side];
+        const int axis = direction / 2;
+        const auto size = octree::cellUnits(grid, level);
+        uint32_t u[3], neighbor;
+        morton::decode(code, u[0], u[1], u[2]);
+        const auto sample = hexPoints[i];
+        const unsigned quadrant = (sample.x >= 0) | ((sample.y >= 0) << 1);
+        if (quadrant & 1) u[axis == 0 ? 1 : 0] += size/2;
+        if (quadrant & 2) u[axis == 2 ? 1 : 2] += size/2;
+        if (octree::faceNeighbor(grid, s.tree.codes, s.tree.count, u, size, axis,
+                                 direction % 2, neighbor) && s.compact[neighbor] != kMissing) {
+            return {s.compact[neighbor], true};
+        }
+        const auto box = octree::cellBox(grid, code, level);
         const Vec3d lo{box.lo[0], box.lo[1], box.lo[2]};
         const Vec3d hi{box.hi[0], box.hi[1], box.hi[2]};
         const Vec3d q = hexSample(face.side, i);
         const Vec3d p = lo + 0.5 * Vec3d{(1.0 + q.x) * (hi.x - lo.x),
                                          (1.0 + q.y) * (hi.y - lo.y),
                                          (1.0 + q.z) * (hi.z - lo.z)};
-        return volumeDonor(s, p, kMissing);
+        auto hit = volumeDonor(s, p, kMissing);
+        // A sample on a quadrant boundary can find a donor belonging only
+        // to the adjacent quadrant. Keep the link but require interior evidence.
+        if (sample.x != 0 && sample.y != 0) hit.holeBit = 1u << quadrant;
+        return hit;
     }
 
     const Cell cell = s.cells[face.cell - s.backgroundCount];
@@ -472,7 +495,8 @@ std::vector<Connection> findDonors(const octree::OcTreeData& tree, const Backgro
                         bvh.view(), bvh.sortedIds(), dCells.data()};
 
     // Keep the tree and volume resident. Bound temporary hit storage even for
-    // large interfaces. A relaxed match is used only if the entire face missed.
+    // large interfaces. On mixed faces each removed quadrant needs its own
+    // volume donor. A strict background hit must not hide an uncovered hole.
     constexpr std::size_t batch = 65536;
     gpu::DeviceArray<Face> receivers;
     gpu::DeviceArray<Hit> hits;
@@ -490,11 +514,26 @@ std::vector<Connection> findDonors(const octree::OcTreeData& tree, const Backgro
             const auto face = faces[first + i];
             const auto* begin = host.data() + i * kSamples;
             const auto* end = begin + kSamples;
-            const bool strict = std::any_of(begin, end, [](Hit h) { return h.strict; });
+            unsigned holes = 0, occupied = 0, strictHoles = 0;
+            bool strict = false;
+            for (auto h = begin; h != end; ++h) {
+                holes |= h->holeBit;
+                if (h->id != kMissing) occupied |= h->holeBit;
+                if (h->strict) {
+                    strict = true;
+                    strictHoles |= h->holeBit;
+                }
+            }
+            const bool mixed = holes != 0 && holes != 0xf;
+            if (mixed && occupied != holes) {
+                throw std::runtime_error("Overset: missing near-wall donor for mixed quadrant on cell " +
+                    std::to_string(face.cell) + " side " + std::to_string(face.side));
+            }
             uint32_t donors[kSamples];
             int n = 0;
             for (auto h = begin; h != end; ++h) {
-                if (h->id != kMissing && h->strict == strict) donors[n++] = h->id;
+                const bool requireStrict = mixed && h->holeBit ? (strictHoles & h->holeBit) != 0 : strict;
+                if (h->id != kMissing && h->strict == requireStrict) donors[n++] = h->id;
             }
             if (!n) {
                 throw std::runtime_error("Overset: no donor for receiver cell " +
