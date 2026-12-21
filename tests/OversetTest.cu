@@ -224,6 +224,9 @@ void verifyPartialFaces() {
         top += bg.topBlock[k] != 0;
     }
     check(times.partialSplits > 0, "expected mixed-face repair");
+    // Splitting one ring at a time takes 26 complete partitions. Allow
+    // several batches because balance exposes new levels around the corners.
+    check(times.partitions <= 16, "mixed-face repair failed to batch neighboring splits");
     check(top == 28*28*28 - 26*26*26, "incorrect Top shell count");
     check(volume == 64 - 1.625*1.625*1.625, "wrong fluid volume after face repair");
     check(tree.leafCount() == 23136 && bg.leaves.size() == 18104, "unexpected shell refinement");
