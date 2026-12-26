@@ -2,6 +2,7 @@
 #include "VtuReader.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -47,6 +48,34 @@ void compare(const OcTreeHostData& a, const OcTreeHostData& b, const GridGeometr
         j += y <= x;
     }
     check(i == a.codes.size() && j == b.codes.size(), "truncated layout");
+}
+
+// Moving just the lid changes the label of the stationary cavity. Checking
+// only cells near the lid would leave a stale zone at the center.
+void movingLid() {
+    mesh::Geometry shell;
+    for (int i=0;i<8;++i)
+        shell.positions.push_back({i&1?.65:-.65,i&2?.65:-.65,i&4?.65:-.65});
+    shell.triangles={{0,2,3},{0,3,1},{0,1,5},{0,5,4},{2,6,7},{2,7,3},
+                     {0,4,6},{0,6,2},{1,3,7},{1,7,5}};
+    mesh::Geometry lid{shell.positions,{{4,5,7},{4,7,6}}};
+    const std::array bodies{shell,lid};
+    for (bool local : {false,true}) for (bool inside : {false,true}) {
+        MotionGrid3D cfg{{{-3,-2,-2},{4,2,2}},{1,1,1},inside?mesh::Vec3d{}:mesh::Vec3d{-2.8,1.8,1.8},
+                         4,{{-.7,-.7,-.7},{3.99,.7,.7}},1};
+        IbmMotion3D motion(cfg,bodies,local);
+        for (double x : {0.,.45,3.32,0.}) {
+            std::array<Pose3D,2> poses{};
+            poses[1].translation.x=x;
+            motion.updateBodies(poses);
+            const auto& tree=motion.tree();
+            const auto data=tree.download();
+            const auto probe=tree.locateSeed(inside?mesh::Vec3d{-2.8,1.8,1.8}:mesh::Vec3d{});
+            check(data.zones[probe]==(x==0?mesh::GEOM_ZONE:mesh::FLUID_ZONE),"stale cavity zone");
+            if (inside || x>3) check(motion.partitionLeafCount()==tree.leafCount(),"missing global fallback");
+            else check(motion.partitionLeafCount()<tree.leafCount(),"missed local partition");
+        }
+    }
 }
 
 void otherPoses(const mesh::Geometry& wall) {
@@ -157,6 +186,7 @@ int main(int argc, char** argv) {
             poses.push_back({{.25,0,0},{0,0,1},degrees*(std::numbers::pi/180),offset});
         }
         check(poses.size() >= 5 && input.eof(), "invalid pitch data");
+        movingLid();
         otherPoses(wall);
         const auto level = std::stoi(argv[3]), repeats = std::stoi(argv[4]);
         check(level > 0 && level <= 255 && repeats > 0, "invalid pitch benchmark settings");

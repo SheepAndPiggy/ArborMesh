@@ -8,6 +8,7 @@
 
 namespace mesh3d { struct DeviceMesh3D; }
 namespace octree {
+class LocalPartition;
 namespace rigid { struct Rigid; }
 
 // Absolute rigid transform of the reference wall. Axis need not be normalized.
@@ -41,6 +42,7 @@ public:
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     mesh3d::DeviceMesh3D deviceMesh() const;
     const OcTreeData& tree() const;
+    std::size_t partitionLeafCount() const;
     feature::SizeFieldView sizeField() const;
 
 private:
@@ -52,7 +54,10 @@ private:
     gpu::DeviceArray<surface::TriangleD> posed_;
     gpu::DeviceArray<surface::BoxF> boxes_;
     gpu::DeviceArray<int> parents_, arrivals_;
-    gpu::DeviceArray<unsigned> neighbors_, invalid_;
+    mutable gpu::DeviceArray<unsigned> neighbors_;
+    gpu::DeviceArray<unsigned> invalid_;
+    std::shared_ptr<LocalPartition> local_;
+    mutable bool neighborsValid_ = false;
     gpu::DeviceArray<std::uint8_t> nextFlags_;
     unsigned seed_;
     std::size_t bodies_;

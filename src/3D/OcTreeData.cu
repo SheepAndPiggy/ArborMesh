@@ -1,5 +1,6 @@
 #include "OcTreeData.hpp"
 #include "AdaptiveLayout3D.hpp"
+#include "LocalPartition.cuh"
 #include "OctreeNeighbors.cuh"
 #include "SizeField.hpp"
 
@@ -441,17 +442,21 @@ __device__ void uniteSets(std::uint32_t* labels, std::uint32_t a, std::uint32_t 
 
 // Every face is visited from the finer side. The optional six-probe
 // cache amortizes Morton lookup across multiple OverSet barrier passes.
-template<bool verify>
+template<bool verify, bool local = false>
 __global__ void visitComponents(OcTreeDeviceView tree, const std::uint8_t* flags,
-                                const unsigned* cache, unsigned* labels, unsigned* mismatches) {
+                                const unsigned* cache, unsigned* labels, unsigned* mismatches,
+                                LocalGraph graph) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count || (flags[i] & LeafSurface)) return;
     unsigned u[3];
-    if (!cache) morton::decode(tree.codes[i], u[0], u[1], u[2]);
-    const auto size = cellUnits(tree.grid, tree.levels[i]);
+    if (!local && !cache) morton::decode(tree.codes[i], u[0], u[1], u[2]);
+    const auto size = local ? 0 : cellUnits(tree.grid, tree.levels[i]);
     for (int face = 0; face < 6; ++face) {
         unsigned j;
-        if (cache) {
+        if (local) {
+            j = graph.neighbor(i,face);
+            if (j == i) continue;
+        } else if (cache) {
             j = cache[std::size_t(face) * tree.count + i];
             if (j == i) continue;
         } else if (!faceNeighbor(tree.grid, tree.codes, tree.count, u, size, face / 2, face % 2, j)) {
@@ -969,8 +974,15 @@ std::uint32_t OcTreeData::locateSeed(const mesh::Vec3d& seed) const {
 
 const std::uint32_t* OcTreeData::labelComponents(const std::uint8_t* barriers,
                                                  const std::uint32_t* faceCache) {
+    return labelGraph(barriers,faceCache,nullptr);
+}
+
+const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
+                                           const std::uint32_t* faceCache, const LocalGraph* local) {
     if (!leafCount() || !barriers) throw std::invalid_argument("missing leaves or barriers");
-    const auto n = leafCount();
+    const auto n = local ? local->count : leafCount();
+    auto view = deviceView();
+    view.count = n;
     const auto count = static_cast<std::uint32_t>(n);
     labels_.resizeDiscard(n);
     initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
@@ -980,14 +992,18 @@ const std::uint32_t* OcTreeData::labelComponents(const std::uint8_t* barriers,
     // how concurrent hooks interleave.
     gpu::DeviceArray<std::uint32_t> mismatches(1);
     for (int pass = 0;; ++pass) {
-        visitComponents<false><<<blocksFor(n), kBlockSize>>>(
-            deviceView(), barriers, faceCache, labels_.data(), nullptr);
+        if (local) visitComponents<false,true><<<blocksFor(n), kBlockSize>>>(
+            view, barriers, nullptr, labels_.data(), nullptr,*local);
+        else visitComponents<false><<<blocksFor(n), kBlockSize>>>(
+            view, barriers, faceCache, labels_.data(), nullptr,{});
         checkLaunch("uniteFaceNeighbors");
         flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
         checkLaunch("flattenLabels");
         mismatches.fillBytes(0);
-        visitComponents<true><<<blocksFor(n), kBlockSize>>>(
-            deviceView(), barriers, faceCache, labels_.data(), mismatches.data());
+        if (local) visitComponents<true,true><<<blocksFor(n), kBlockSize>>>(
+            view, barriers, nullptr, labels_.data(), mismatches.data(),*local);
+        else visitComponents<true><<<blocksFor(n), kBlockSize>>>(
+            view, barriers, faceCache, labels_.data(), mismatches.data(),{});
         checkLaunch("countSplitPairs");
         if (mismatches.download()[0] == 0) {
             break;

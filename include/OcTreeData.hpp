@@ -316,6 +316,9 @@ public:
     OcTreeHostData download() const;
 
 private:
+    friend class LocalPartition;
+    const std::uint32_t* labelGraph(const std::uint8_t* barriers, const std::uint32_t* cache,
+                                    const struct LocalGraph* local);
     friend class IbmMotion3D;
     friend class AdaptiveLayout3D;
     BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers);

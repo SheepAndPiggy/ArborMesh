@@ -12,7 +12,7 @@ unsigned blocks(std::size_t n) { return (n+threads-1)/threads; }
 // depth, including bit 63 for a full-depth Morton key.
 struct Table {
     GridGeometry grid;
-    unsigned capacity, level;
+    unsigned capacity, level, queueSize;
     unsigned long long* keys;
     unsigned *below, *slots, *counts;
     MortonCode* queue;
@@ -45,7 +45,12 @@ struct Table {
         for (unsigned j = 0; j < 128; ++j) {
             const auto old = atomicCAS(keys+s,0ull,key);
             if (old == 0 || old == key) {
-                if (!old) slots[(k&1)*capacity + atomicAdd(counts+k,1u)] = s;
+                if (!old) {
+                    // Adjacent levels occupy opposite ends of one array.
+                    // Together they cannot exceed the occupied hash slots.
+                    const unsigned pos=atomicAdd(counts+k,1u);
+                    slots[(k&1) ? capacity-1-pos : pos]=s;
+                }
                 if (sub) atomicAdd(below+s, sub);
                 return;
             }
@@ -61,8 +66,7 @@ struct Table {
             add(k,x,y,z);
         } else {
             const unsigned i = atomicAdd(counts+pending,1u);
-            if (i >= capacity) atomicExch(counts+overflow,1u);
-            else {
+            if (i < queueSize) {
                 queue[out+i] = code;
                 depths[out+i] = k;
             }
@@ -92,7 +96,7 @@ __global__ void descend(Table t, surface::LbvhView bvh, unsigned start, unsigned
     if (i/8 >= count) return;
     const auto k = t.depths[start+i/8];
     const auto code = childCode(t.grid,t.queue[start+i/8],k,i%8);
-    t.test(bvh,code,k+1,t.capacity-start);
+    t.test(bvh,code,k+1,t.queueSize-start);
 }
 
 // A split needs its parent and the parents across its three exterior
@@ -100,7 +104,7 @@ __global__ void descend(Table t, surface::LbvhView bvh, unsigned start, unsigned
 // request the IBM edge neighbors and the second layer when configured.
 __global__ void propagate(Table t, unsigned k, unsigned layers) {
     for (unsigned i = blockIdx.x*blockDim.x+threadIdx.x; i < t.counts[k]; i += blockDim.x*gridDim.x) {
-        const unsigned s = t.slots[(k&1)*t.capacity+i];
+        const unsigned s = t.slots[(k&1) ? t.capacity-1-i : i];
         unsigned x,y,z;
         morton::decode(t.keys[s]^t.marker(k),x,y,z);
         const int a = x%2 ? 1 : -1, b = y%2 ? 1 : -1, c = z%2 ? 1 : -1;
@@ -168,29 +172,36 @@ void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level lev
     if (!old.count || !level || level > old.grid.unitLevel || !bvh.triangleCount)
         throw std::invalid_argument("invalid moving interface or depth");
     unsigned cap = std::max<std::size_t>(keys_.size(),4096);
+    unsigned pendingCapacity = std::max<std::size_t>(queue_.size()/2,1024);
     for (;;) {
         if (cap > (1u<<28)) throw std::length_error("adaptive interface exceeds sparse table capacity");
         keys_.resizeDiscard(cap);
         below_.resizeDiscard(cap);
-        slots_.resizeDiscard(2*cap);
-        queue_.resizeDiscard(2*cap);
-        depths_.resizeDiscard(2*cap);
+        slots_.resizeDiscard(cap);
+        queue_.resizeDiscard(2*pendingCapacity);
+        depths_.resizeDiscard(2*pendingCapacity);
         counters_.resizeDiscard(pending+1);
         keys_.fillBytes(0);
         below_.fillBytes(0);
         counters_.fillBytes(0);
-        const Table t{old.grid,cap,level,keys_.data(),below_.data(),slots_.data(),counters_.data(),
+        const Table t{old.grid,cap,level,pendingCapacity,keys_.data(),below_.data(),slots_.data(),counters_.data(),
                       queue_.data(),depths_.data()};
         discover<<<blocks(old.count),threads>>>(t,bvh,old);
         gpu::check(cudaGetLastError(),"discover moving CUT cells");
-        for (unsigned start = 0;; start = cap-start) {
+        for (unsigned start = 0;; start = pendingCapacity-start) {
             unsigned n;
             gpu::check(cudaMemcpy(&n,t.counts+pending,sizeof(n),cudaMemcpyDeviceToHost),"read moving front");
-            if (!n || n > cap) break;
+            if (!n) break;
+            if (n > pendingCapacity) {
+                if (n > (1u<<28)) throw std::length_error("adaptive front too large");
+                while (n > pendingCapacity) pendingCapacity *= 2;
+                break;
+            }
             gpu::check(cudaMemset(t.counts+pending,0,sizeof(n)),"reset moving front");
             descend<<<blocks(8ull*n),threads>>>(t,bvh,start,n);
             gpu::check(cudaGetLastError(),"descend newly intersected subtrees");
         }
+        if (pendingCapacity != t.queueSize) continue;
         for (unsigned k = level; k > 1; --k) {
             // For wider bands use the static layer pass from the same
             // balanced starting layout. Layer propagation depends on it.

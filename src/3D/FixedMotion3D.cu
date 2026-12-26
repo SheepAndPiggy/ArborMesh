@@ -1,5 +1,6 @@
 #include "Rigid.cuh"
 #include "MotionSizing.cuh"
+#include "LocalPartition.cuh"
 #include "FixedMotion3D.hpp"
 #include "DeviceMesh3D.hpp"
 #include "OctreeNeighbors.cuh"
@@ -45,6 +46,25 @@ __global__ void zones(unsigned n, const unsigned* labels, const std::uint8_t* fl
     const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i < n) result[i] = flags[i] ? mesh::CUT_ZONE :
         (labels[i] == labels[seed] ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
+}
+
+__global__ void patchCuts(OcTreeDeviceView tree, LocalGraph graph, surface::LbvhView bvh,
+                          bool fixed, std::uint8_t* barriers) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=graph.count) return;
+    if (!i) { barriers[0]=0; return; }
+    const auto j=graph.leaves[i];
+    barriers[i]=fixed ? surface::boxIntersectsSurface(bvh,cellBox(tree.grid,tree.codes[j],tree.levels[j]))
+                      : (tree.flags[j]&LeafSurface);
+}
+
+__global__ void patchZones(LocalGraph graph, const unsigned* labels, const std::uint8_t* barriers,
+                           std::uint8_t* flags, std::uint8_t* result) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (!i || i>=graph.count) return;
+    const auto j=graph.leaves[i];
+    if (flags) flags[j]=barriers[i];
+    result[j]=barriers[i] ? mesh::CUT_ZONE : (labels[i]==labels[0] ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
 }
 } // namespace
 
@@ -92,10 +112,12 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
     const auto region = motionRegion(cfg, tree_.grid());
     if (!bodies_ || !finite(cfg.seed)) throw std::invalid_argument("missing wall or invalid seed");
     mesh::Geometry merged;
+    local_ = std::make_shared<LocalPartition>();
     std::vector<unsigned> owners;
     for (unsigned i=0; i<bodies_; ++i) {
         const auto& wall = bodies[i];
         if (wall.triangles.empty()) throw std::invalid_argument("empty IBM body");
+        local_->addBody(wall);
         if (bodies_ == 1) break;
         if (wall.positions.size() > UINT32_MAX-merged.positions.size()) throw std::length_error("too many wall points");
         const unsigned base = merged.positions.size();
@@ -112,12 +134,7 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
     // reference pose need not itself be one of the requested frames.
     if (!adaptive_) refine::applyRefineRegions(tree_,reference_,fixedRegions(cfg,tree_.grid(),region));
     seed_ = tree_.locateSeed(cfg.seed);
-    const auto n = tree_.leafCount();
-    neighbors_.resizeDiscard(6*n);
-    indexFaces<<<blocks(n),threads>>>(tree_.deviceView(), neighbors_.data());
-    gpu::check(cudaGetLastError(), "cache fixed IBM neighbors");
-    nextFlags_.resizeDiscard(n);
-    tree_.zones_.resizeDiscard(n);
+    if (!adaptive_) LocalPartition::finishSetup(tree_);
     invalid_.resizeDiscard(1);
     const auto count = reference_.triangleCount();
     posed_.resizeDiscard(count);
@@ -136,7 +153,6 @@ OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose) {
 OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
     const auto move = prepare(poses,bodies_,motions_);
     currentField_ = {};
-    const auto n = tree_.leafCount();
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
     moveWall<<<blocks(bvh.triangleCount),threads>>>(bvh, move, config_.envelope, posed_.data(), invalid_.data(),
@@ -145,39 +161,52 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
     bvh.triangles = posed_.data();
     bvh.boxes = boxes_.data();
     surface::refitTriangles(bvh, parents_.data(), arrivals_.data(), boxes_.data());
+    if (invalid_.download().front()) throw std::invalid_argument("wall left motion envelope");
     if (adaptive_) {
-        if (invalid_.download().front()) throw std::invalid_argument("wall left adaptive motion envelope");
+        neighborsValid_=false;
         if (config_.sizing) {
             currentField_ = movingField(config_,tree_.grid(),reference_.view(),bvh,poses.size()==1,commonField_,field_);
             layout_.fitField(tree_,currentField_,config_.level,config_.layers);
         } else layout_.update(tree_,bvh,config_.level,config_.layers);
-        const auto count = tree_.leafCount();
-        seed_ = tree_.locateSeed(config_.seed);
-        std::uint8_t flag;
-        gpu::check(cudaMemcpy(&flag,tree_.deviceFlags()+seed_,1,cudaMemcpyDeviceToHost),"adaptive seed");
-        if (flag & LeafSurface) throw std::invalid_argument("moving wall cut the IBM seed cell");
-        neighbors_.resizeDiscard(6*count);
-        tree_.zones_.resizeDiscard(count);
-        indexFaces<<<blocks(count),threads>>>(tree_.deviceView(), neighbors_.data());
-        gpu::check(cudaGetLastError(), "adaptive IBM neighbors");
-        const auto labels = tree_.labelComponents(tree_.deviceFlags(), neighbors_.data());
-        zones<<<blocks(count),threads>>>(count,labels,tree_.deviceFlags(),seed_,tree_.zones_.data());
-        gpu::check(cudaGetLastError(), "adaptive IBM zones");
-        tree_.zonesValid_ = true;
-        return tree_.deviceView();
+    } else if (config_.sizing) {
+        currentField_=movingField(config_,tree_.grid(),reference_.view(),bvh,poses.size()==1,commonField_,field_);
     }
-    updateCuts<<<blocks(n),threads>>>(tree_.deviceView(), bvh, seed_, nextFlags_.data(), invalid_.data());
-    gpu::check(cudaGetLastError(), "update IBM CUT flags");
-    const auto invalid = invalid_.download().front();
-    if (invalid & 1) throw std::invalid_argument("wall left fixed motion envelope");
-    if (invalid & 2) throw std::invalid_argument("moving wall cut the IBM seed cell");
-    if (config_.sizing) currentField_ = movingField(config_,tree_.grid(),reference_.view(),bvh,
-                                                   poses.size()==1,commonField_,field_);
-    // A small wall displacement may close a passage far from the seed.
-    const auto labels = tree_.labelComponents(nextFlags_.data(), neighbors_.data());
-    zones<<<blocks(n),threads>>>(n, labels, nextFlags_.data(), seed_, tree_.zones_.data());
-    gpu::check(cudaGetLastError(), "update IBM zones");
-    tree_.flags_.swap(nextFlags_);
+    const auto graph=local_->build(tree_,config_,poses,!adaptive_);
+    const auto n=tree_.leafCount();
+    tree_.zones_.resizeDiscard(n);
+    if (graph.count) {
+        nextFlags_.resizeDiscard(graph.count);
+        patchCuts<<<blocks(graph.count),threads>>>(tree_.deviceView(),graph,bvh,!adaptive_,nextFlags_.data());
+        gpu::check(cudaGetLastError(),"test local IBM barriers");
+        const auto* labels=local_->label(tree_,nextFlags_.data());
+        if (!adaptive_) tree_.flags_.fillBytes(0);
+        tree_.zones_.fillBytes(mesh::FLUID_ZONE);
+        patchZones<<<blocks(graph.count),threads>>>(graph,labels,nextFlags_.data(),
+            adaptive_ ? nullptr : tree_.deviceFlags(),tree_.zones_.data());
+        gpu::check(cudaGetLastError(),"scatter local IBM zones");
+    } else {
+        if (adaptive_) {
+            seed_=tree_.locateSeed(config_.seed);
+            std::uint8_t flag;
+            gpu::check(cudaMemcpy(&flag,tree_.deviceFlags()+seed_,1,cudaMemcpyDeviceToHost),"adaptive seed");
+            if (flag & LeafSurface) throw std::invalid_argument("moving wall cut the IBM seed cell");
+        } else {
+            nextFlags_.resizeDiscard(n);
+            updateCuts<<<blocks(n),threads>>>(tree_.deviceView(),bvh,seed_,nextFlags_.data(),invalid_.data());
+            gpu::check(cudaGetLastError(),"update IBM CUT flags");
+            if (invalid_.download().front()) throw std::invalid_argument("moving wall cut the IBM seed cell");
+            tree_.flags_.swap(nextFlags_);
+        }
+        if (!neighborsValid_) {
+            neighbors_.resizeDiscard(6*n);
+            indexFaces<<<blocks(n),threads>>>(tree_.deviceView(),neighbors_.data());
+            gpu::check(cudaGetLastError(),"index IBM faces");
+            neighborsValid_=true;
+        }
+        const auto labels=tree_.labelComponents(tree_.deviceFlags(),neighbors_.data());
+        zones<<<blocks(n),threads>>>(n,labels,tree_.deviceFlags(),seed_,tree_.zones_.data());
+        gpu::check(cudaGetLastError(),"update IBM zones");
+    }
     tree_.zonesValid_ = true;
     return tree_.deviceView();
 }
@@ -191,10 +220,20 @@ feature::SizeFieldView IbmMotion3D::sizeField() const {
 mesh3d::DeviceMesh3D IbmMotion3D::deviceMesh() const {
     mesh3d::DeviceMesh3D mesh;
     mesh.view.tree = deviceView();
+    if (!neighborsValid_) {
+        neighbors_.resizeDiscard(6ull*mesh.view.tree.count);
+        indexFaces<<<blocks(mesh.view.tree.count),threads>>>(mesh.view.tree,neighbors_.data());
+        gpu::check(cudaGetLastError(),"index requested IBM faces");
+        neighborsValid_=true;
+    }
     mesh.view.backgroundCount = mesh.view.tree.count;
     mesh.neighbors = neighbors_.data();
     mesh.sizing = currentField_;
     return mesh;
+}
+
+std::size_t IbmMotion3D::partitionLeafCount() const {
+    return local_->graph.count ? local_->graph.count-1 : tree().leafCount();
 }
 
 const OcTreeData& IbmMotion3D::tree() const {
