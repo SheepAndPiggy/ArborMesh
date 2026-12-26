@@ -9,6 +9,13 @@
 namespace mesh3d { struct DeviceMesh3D; }
 namespace octree {
 class LocalPartition;
+struct MotionSizing;
+struct ContactStats {
+    std::size_t rays = 0;
+    std::size_t reusedSelf = 0;
+    std::size_t previousBounds = 0;
+    std::size_t searched = 0;
+};
 namespace rigid { struct Rigid; }
 
 // Absolute rigid transform of the reference wall. Axis need not be normalized.
@@ -44,6 +51,7 @@ public:
     const OcTreeData& tree() const;
     std::size_t partitionLeafCount() const;
     feature::SizeFieldView sizeField() const;
+    ContactStats contactStats() const;
 
 private:
     MotionGrid3D config_;
@@ -63,9 +71,8 @@ private:
     std::size_t bodies_;
     gpu::DeviceArray<unsigned> owners_;
     gpu::DeviceArray<rigid::Rigid> motions_;
-    std::optional<feature::SizeField> field_;
+    std::shared_ptr<MotionSizing> sizing_;
     feature::SizeFieldView currentField_{};
-    bool commonField_ = false;
 };
 
 // Leaf IDs, levels and Morton codes stay fixed in this mode.

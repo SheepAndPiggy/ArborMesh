@@ -50,6 +50,7 @@ public:
     mesh3d::DeviceMesh3D deviceMesh() const;
     const octree::OcTreeData& tree() const;
     feature::SizeFieldView sizeField() const;
+    octree::ContactStats contactStats() const;
     Background downloadBackground() const;
     std::vector<Block> downloadBlocks() const;
     std::vector<Connection> downloadConnections() const;

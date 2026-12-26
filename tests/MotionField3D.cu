@@ -50,6 +50,8 @@ void gapTest() {
             poses[1].translation.z = gap/2;
             const auto view = moving.updateBodies(poses);
             const auto field = moving.sizeField();
+            const auto stats = moving.contactStats();
+            check(stats.rays==4 && stats.searched<=4 && stats.reusedSelf==4,"wrong contact counters");
             double h[2];
             gpu::check(cudaMemcpy(h,field.gapH,sizeof(h),cudaMemcpyDeviceToHost),"read changing gap");
             for (const auto v : h) check(std::abs(v-gap/4)<1.e-10,"stale inter-body gap");
@@ -57,6 +59,33 @@ void gapTest() {
             if (!adaptive || gap==.8) check(initial==view.count,"layout drift");
             else check(view.count>initial,"closing gap did not refine");
         }
+    }
+}
+
+void changingCompetitor() {
+    mesh::Geometry panel;
+    panel.positions={{-.4,-.4,0},{.4,-.4,0},{0,.8,0}};
+    panel.triangles={{0,1,2}};
+    // A stationary two-sided part faces two independent moving sheets.
+    // The closer foreign candidate swaps, then leaves the intrinsic
+    // thickness as the first constraint. All reference planes overlap.
+    auto pair=panel;
+    for (auto p:panel.positions) { p.z=.6; pair.positions.push_back(p); }
+    pair.triangles.push_back({3,5,4});
+    const std::array walls{pair,panel,panel};
+    MotionGrid3D cfg{{{-2,-2,-2},{2,2,2}},{1,1,1},{-1.7,-1.7,-1.7},6,
+                     {{-1.6,-1.6,-1.6},{1.6,1.6,1.6}},1,feature::SizeFieldOptions{20,4,2,45}};
+    IbmMotion3D motion(cfg,walls,true);
+    for (const auto z : std::array<std::array<double,2>,5>{{{.2,.45},{.48,.17},{1.4,-1.1},{.48,.17},{.2,.45}}}) {
+        std::array<Pose3D,3> poses{};
+        poses[1].translation.z=z[0];
+        poses[2].translation.z=z[1];
+        motion.updateBodies(poses);
+        const auto field=motion.sizeField();
+        const feature::SizeField cold(field.bvh,field.hMin,field.hMax,*cfg.sizing);
+        const auto actual=evaluate(field,motion.tree()), full=evaluate(cold.view(),motion.tree());
+        for (std::size_t i=0;i<actual.size();++i)
+            check(std::abs(actual[i]-full[i])<1e-10,"stale competing contact");
     }
 }
 
@@ -114,6 +143,7 @@ void pitch(const mesh::Geometry& wall, unsigned level, unsigned steps) {
 int main(int argc, char** argv) {
     try {
         gapTest();
+        changingCompetitor();
         if (argc==4) {
             const auto level = std::stoul(argv[2]), steps = std::stoul(argv[3]);
             check(level>0 && level<=22 && steps>0 && steps<UINT32_MAX,"invalid pitch settings");

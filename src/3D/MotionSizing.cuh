@@ -1,27 +1,41 @@
 #pragma once
 
 #include "FixedMotion3D.hpp"
+#include "MovingContacts.cuh"
 #include <cmath>
 #include <stdexcept>
 
 namespace octree {
 
-// A rigid transform preserves both surface constraints and subtree minima.
-// Independent bodies can change each other's second medial contact.
-inline feature::SizeFieldView movingField(const MotionGrid3D& cfg, const GridGeometry& grid,
-        surface::LbvhView reference, surface::LbvhView posed, bool common, bool& wasCommon,
-        std::optional<feature::SizeField>& field) {
-    if (!common || !wasCommon || !field) {
+struct MotionSizing {
+    std::vector<unsigned> counts;
+    std::optional<feature::SizeField> common;
+    std::optional<feature::motion::Field> independent;
+
+    feature::SizeFieldView update(const MotionGrid3D& cfg, const GridGeometry& grid,
+            const surface::SurfaceData& reference, surface::LbvhView posed,
+            const unsigned* owners, bool together, const int* parent, int* arrivals) {
         const auto bulk = grid.maxRootSize();
-        // Tied witnesses at shared edges must not depend on the first
-        // requested pose. Rigid motion preserves the reference face order.
-        field.emplace(common ? reference : posed,std::ldexp(bulk,1-int(cfg.level)),bulk,*cfg.sizing);
+        const auto minimum=std::ldexp(bulk,1-int(cfg.level));
+        if (!together) {
+            common.reset();
+            if (!independent) independent.emplace(reference.view(),counts,owners,
+                reference.sortedTriangleIds().data(),minimum,bulk,*cfg.sizing);
+            return independent->advance(posed,parent,arrivals);
+        }
+        independent.reset();
+        if (!common) common.emplace(reference,minimum,bulk,*cfg.sizing);
+        auto view=common->view();
+        view.bvh=posed;
+        return view;
     }
-    wasCommon = common;
-    auto view = field->view();
-    view.bvh = posed;
-    return view;
-}
+
+    ContactStats stats() const {
+        if (!independent) return {};
+        const auto values=independent->counters.download();
+        return {independent->intrinsic.size(),values[0],values[1],values[2]};
+    }
+};
 
 // A fixed layout must be fine enough for all poses. Outside the envelope,
 // hMin + gradient * distance-to-envelope is a lower bound on target size.

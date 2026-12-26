@@ -60,9 +60,8 @@ struct Motion3D::State {
     RefitStorage physicalIndex;
     DeviceArray<surface::TriangleD> physicalPosed;
     DeviceArray<unsigned> physicalOwners;
-    std::optional<feature::SizeField> field;
+    octree::MotionSizing sizing;
     feature::SizeFieldView currentField{};
-    bool commonField = false;
     DeviceArray<Tag> tags;
     DeviceArray<surface::TriangleD> posed;
     DeviceArray<unsigned> invalid;
@@ -126,6 +125,7 @@ struct Motion3D::State {
             std::vector<unsigned> owners;
             for (unsigned i=0; i<blocks.size(); ++i) {
                 appendSurface(real,labels,blocks[i].wall,i+1,false);
+                sizing.counts.push_back(blocks[i].wall.geometry.triangles.size());
                 owners.resize(real.triangles.size(),i);
             }
             physical.build(real,{},false,owners);
@@ -186,7 +186,8 @@ struct Motion3D::State {
             wall.boxes = physicalIndex.boxes.data();
             surface::refitTriangles(wall,physicalIndex.parents.data(),physicalIndex.arrivals.data(),
                                     physicalIndex.boxes.data());
-            currentField = octree::movingField(grid,tree.grid(),physical.view(),wall,next.size()==1,commonField,field);
+            currentField = sizing.update(grid,tree.grid(),physical,wall,physicalOwners.data(),next.size()==1,
+                                         physicalIndex.parents.data(),physicalIndex.arrivals.data());
             if (adaptive) layout.fitField(tree,currentField,grid.level,grid.layers);
         }
         Timings times;
@@ -259,8 +260,12 @@ mesh3d::DeviceMesh3D Motion3D::deviceMesh() const {
 }
 feature::SizeFieldView Motion3D::sizeField() const {
     deviceView();
-    if (!state_->field) throw std::logic_error("motion sizing is disabled");
+    if (!state_->currentField.bvh.triangleCount) throw std::logic_error("motion sizing is disabled");
     return state_->currentField;
+}
+octree::ContactStats Motion3D::contactStats() const {
+    sizeField();
+    return state_->sizing.stats();
 }
 const octree::OcTreeData& Motion3D::tree() const {
     deviceView();

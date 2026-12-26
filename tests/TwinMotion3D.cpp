@@ -9,6 +9,8 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <cmath>
+#include <iomanip>
 #include <unordered_map>
 
 namespace {
@@ -86,8 +88,9 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
     std::unique_ptr<overset::Motion3D> ov;
     if (ibm) im=std::make_unique<octree::IbmMotion3D>(grid,std::array{wall,wall},adaptive);
     else ov=std::make_unique<overset::Motion3D>(grid,std::vector{block,block},adaptive);
-    if (repeats) std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves\n";
-    for (int r=0; r<=repeats; ++r) {
+    if (repeats>0) std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves\n";
+    if (repeats<0) std::cout<<"frame,rays,reused_self,previous_bounds,searched,max_gap_delta,max_curvature_delta\n";
+    for (int r=0; r<=std::max(0,repeats); ++r) {
         for (unsigned i=0;i<poses.size();++i) {
             const auto start=std::chrono::steady_clock::now();
             overset::MotionView v{};
@@ -96,7 +99,33 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
             gpu::check(cudaDeviceSynchronize(),"synchronize twin frame");
             const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             const auto& t=v.tree;
-            if (!repeats) {
+            if (repeats<0) {
+#ifndef TWIN_BASELINE
+                // Separate from timing and memory runs. Keep the exact same
+                // posed coordinates and ordering, but recompute all contacts.
+                const auto view=ibm ? im->sizeField() : ov->sizeField();
+                const auto stats=ibm ? im->contactStats() : ov->contactStats();
+                const feature::SizeField full(view.bvh,view.hMin,view.hMax,*grid.sizing);
+                const auto cold=full.view();
+                const auto compare=[](const double* a,const double* b,std::size_t n) {
+                    std::vector<double> x(n), y(n);
+                    gpu::check(cudaMemcpy(x.data(),a,n*sizeof(double),cudaMemcpyDeviceToHost),"read cached sizes");
+                    gpu::check(cudaMemcpy(y.data(),b,n*sizeof(double),cudaMemcpyDeviceToHost),"read reference sizes");
+                    double error=0;
+                    for (std::size_t j=0;j<n;++j) {
+                        if (!std::isfinite(x[j]) || !std::isfinite(y[j])) throw std::runtime_error("nonfinite size");
+                        error=std::max(error,std::abs(x[j]-y[j]));
+                    }
+                    return error;
+                };
+                const auto n=view.bvh.triangleCount;
+                const double gap=compare(view.gapH,cold.gapH,n);
+                const double curve=compare(view.curvatureH,cold.curvatureH,3ull*n);
+                std::cout<<i<<','<<stats.rays<<','<<stats.reusedSelf<<','<<stats.previousBounds<<','
+                         <<stats.searched<<','<<std::setprecision(17)<<gap<<','<<curve<<'\n';
+                if (gap>1e-10 || curve>1e-10) throw std::runtime_error("twin field mismatch");
+#endif
+            } else if (!repeats) {
                 std::uint64_t info[]={t.count,v.backgroundCount,v.linkCount};
                 std::fwrite(info,sizeof(info),1,stdout);
                 dump(t.codes,t.count);
@@ -121,10 +150,15 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
 int main(int argc,char** argv) {
     try {
         if (argc!=7) throw std::invalid_argument("twin DIR ibm|overset fixed|adaptive LEVEL SIZED REPEATS");
-        const auto level=std::stoi(argv[4]), repeats=std::stoi(argv[6]);
+        const bool audit=std::string(argv[6])=="--audit";
+        const auto level=std::stoi(argv[4]), repeats=audit ? -1 : std::stoi(argv[6]);
+#ifdef TWIN_BASELINE
+        if (audit) throw std::invalid_argument("audit requires the incremental build");
+#endif
         const std::string kind=argv[2], mode=argv[3];
         if ((kind!="ibm" && kind!="overset") || (mode!="fixed" && mode!="adaptive") ||
-            level<1 || level>22 || repeats<0) throw std::invalid_argument("invalid benchmark parameters");
+            level<1 || level>22 || (audit ? !std::stoi(argv[5]) : repeats<0))
+            throw std::invalid_argument("invalid benchmark parameters");
         run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5])!=0,repeats);
         if (!allocations.empty() || !peak) throw std::runtime_error("unexpected device allocation accounting");
     } catch (const std::exception& e) {

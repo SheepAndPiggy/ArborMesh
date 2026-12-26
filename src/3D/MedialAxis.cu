@@ -1,4 +1,5 @@
 #include "MedialAxis.hpp"
+#include "MovingContacts.cuh"
 #include "SurfaceCurvature.hpp"
 
 #include <cuda_runtime.h>
@@ -151,7 +152,8 @@ __device__ double triangleRadius(const TriangleD& tri, const Frame& frame, doubl
 // Lower bound the same ratio over a box: minimum squared anchor distance
 // divided by twice the maximum height. This remains usable with an infinite
 // initial radius and also rejects boxes wholly behind the anchor plane.
-__device__ double boxBound(const surface::BoxF& box, const Frame& frame) {
+template<class Box>
+__device__ double boxBound(const Box& box, const Frame& frame) {
     const double3 lo = sub({box.lo[0], box.lo[1], box.lo[2]}, frame.base);
     const double3 hi = sub({box.hi[0], box.hi[1], box.hi[2]}, frame.base);
     const double3 n = frame.n;
@@ -167,37 +169,96 @@ __device__ double boxBound(const surface::BoxF& box, const Frame& frame) {
     return (0.5 - 16 * DBL_EPSILON) * dot(d, d) / maxZ;
 }
 
-__device__ MedialBall shrink(surface::LbvhView bvh, int anchor, const Frame& frame, double cap) {
-    double best = cap;
-    double contactDistance = 0;
-    int witness = -1;
+struct Winner {
+    double radius;
+    double chord = 0;
+    int face = -1;
+
+    __device__ void consider(surface::LbvhView bvh, int candidate, const Frame& frame) {
+        double length;
+        const double r = triangleRadius(bvh.triangles[candidate],frame,length);
+        if (isfinite(r) && (r<radius || (r==radius && (face<0 || candidate<face)))) {
+            radius=r;
+            face=candidate;
+            chord=length;
+        }
+    }
+};
+
+// All balls on this oriented ray are nested. A box disjoint from the
+// current ball cannot supply a smaller tangent. Round the reach outwards.
+template<class Box>
+__device__ bool outsideBall(const Box& box, const Frame& frame, double r) {
+    if (!isfinite(r)) return false;
+    const double p[] = {fma(r,frame.n.x,frame.centroid.x), fma(r,frame.n.y,frame.centroid.y),
+                        fma(r,frame.n.z,frame.centroid.z)};
+    const double scale = fmax(fabs(frame.centroid.x),fmax(fabs(frame.centroid.y),fabs(frame.centroid.z)));
+    const double limit = r+2048*DBL_EPSILON*(scale+r);
+    double distance=0;
+    for (int k=0;k<3;++k) {
+        const double d=fmax(0.,fmax(double(box.lo[k])-p[k],p[k]-double(box.hi[k])));
+        distance+=d*d;
+    }
+    return distance>limit*limit;
+}
+
+// AABB overlap alone is very loose for a nearly tangent long triangle.
+// Use the projected point to choose a separating direction only. Reject
+// only if all three vertices are strictly beyond the sphere in it.
+__device__ bool separated(const TriangleD& tri, const Frame& frame, double r) {
+    const double p[] = {fma(r,frame.n.x,frame.centroid.x), fma(r,frame.n.y,frame.centroid.y),
+                        fma(r,frame.n.z,frame.centroid.z)};
+    double q[3];
+    surface::closestPointOnTriangle(tri,p,q);
+    const double3 d = sub(load(p),load(q));
+    const double norm = sqrt(dot(d,d));
+    const double tolerance = 4096*DBL_EPSILON*(r+fabs(p[0])+fabs(p[1])+fabs(p[2]));
+    const double reach=(r+tolerance)*norm;
+    for (int k=0;k<3;++k)
+        if (!(dot(d,sub(load(p),load(tri.v[k])))>reach)) return false;
+    return true;
+}
+
+template<bool moving = false>
+__device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, Winner best,
+                         int root=0, int omit=-1, unsigned* visits=nullptr) {
     int stack[surface::kLbvhStackSize];
     int top = 0;
-    stack[top++] = 0;
+    stack[top++] = root;
+    const bool seeded = moving && best.face>=0;
     while (top > 0) {
         const int node = stack[--top];
-        const double bound = boxBound(bvh.boxes[node], frame);
-        if (!isfinite(bound) || bound > best) continue;
+        if (moving && (node==omit || outsideBall(bvh.boxes[node],frame,best.radius))) continue;
+        if (!seeded) {
+            const double bound = boxBound(bvh.boxes[node], frame);
+            if (!isfinite(bound) || bound > best.radius) continue;
+        }
         const int leaf = node - (bvh.triangleCount - 1);
         if (leaf >= 0) {
             if (leaf == anchor) continue;
-            double chord;
-            const double r = triangleRadius(bvh.triangles[leaf], frame, chord);
-            if (isfinite(r) && (r < best || (r == best && (witness < 0 || leaf < witness)))) {
-                best = r;
-                witness = leaf;
-                contactDistance = chord;
-                if (best == 0) break;
-            }
+            if (seeded && (leaf==best.face || separated(bvh.triangles[leaf],frame,best.radius))) continue;
+            if (moving && visits) ++*visits;
+            best.consider(bvh,leaf,frame);
+            if (best.radius==0) break;
         } else {
             const int left = bvh.left[node], right = bvh.right[node];
+            if (seeded) {
+                stack[top++]=right;
+                stack[top++]=left;
+                continue;
+            }
             const double dl = boxBound(bvh.boxes[left], frame);
             const double dr = boxBound(bvh.boxes[right], frame);
             const int near = dl <= dr ? left : right, far = dl <= dr ? right : left;
-            if (isfinite(fmax(dl,dr)) && fmax(dl,dr) <= best) stack[top++] = far;
-            if (isfinite(fmin(dl,dr)) && fmin(dl,dr) <= best) stack[top++] = near;
+            if (isfinite(fmax(dl,dr)) && fmax(dl,dr) <= best.radius) stack[top++] = far;
+            if (isfinite(fmin(dl,dr)) && fmin(dl,dr) <= best.radius) stack[top++] = near;
         }
     }
+    return best;
+}
+
+__device__ MedialBall finish(const Frame& frame, Winner winner) {
+    const auto [best,contactDistance,witness] = winner;
     if (witness < 0 || best == 0) return {{}, 0, -1, 0};
     const double3 c = add(frame.centroid, {fma(frame.n.x, best, frame.centroidTail.x),
                                           fma(frame.n.y, best, frame.centroidTail.y),
@@ -361,15 +422,7 @@ __global__ void classifyKernel(surface::LbvhView bvh, const FaceAdjacency* adjac
         ball.classification = medial::ContactClass::Uncertain;
 }
 
-__global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls) {
-    // Nearby Morton faces on the same side tend to traverse similar BVH
-    // branches. Keep opposite directions in separate warps while retaining
-    // the interleaved output order used by classification and sizing.
-    const int face = blockDim.x * blockIdx.x + threadIdx.x;
-    if (face >= bvh.triangleCount) return;
-    const unsigned i = 2u * face + blockIdx.y;
-    const TriangleD& tri = bvh.triangles[face];
-    Frame frame;
+__device__ bool makeFrame(const TriangleD& tri, int side, double cap, Frame& frame) {
     frame.base = load(tri.v[0]);
     Wide u[3], v[3];
     double centroid[3], tail[3];
@@ -390,19 +443,226 @@ __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* ball
     const double3 normal = {frame.area[0].hi, frame.area[1].hi, frame.area[2].hi};
     const double len = sqrt(dot(normal, normal));
     if (!(len > 0) || !isfinite(len) || !(cap > 0)) {
-        balls[i] = {{}, 0, -1, 0};
-        return;
+        return false;
     }
-    frame.signedInvArea = (i % 2 == 0 ? 1.0 : -1.0) / len;
+    frame.signedInvArea = (side == 0 ? 1.0 : -1.0) / len;
     frame.n = scale(normal, frame.signedInvArea);
     const double3 axis = fabs(frame.n.x) < 0.75 ? double3{1,0,0} : double3{0,1,0};
     const double3 tangent = cross(frame.n, axis);
     frame.x = scale(tangent, 1.0 / sqrt(dot(tangent, tangent)));
     frame.y = cross(frame.n, frame.x);
-    balls[i] = shrink(bvh, face, frame, cap);
+    return true;
+}
+
+__global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls) {
+    const int face = blockDim.x * blockIdx.x + threadIdx.x;
+    if (face >= bvh.triangleCount) return;
+    const unsigned i = 2u * face + blockIdx.y;
+    Frame frame;
+    if (!makeFrame(bvh.triangles[face],blockIdx.y,cap,frame)) {
+        balls[i] = {{},0,-1,0};
+        return;
+    }
+    balls[i] = finish(frame,search(bvh,face,frame,Winner{cap}));
+}
+
+// groupKeys prefixes the Morton key with the body ID. For a Karras node
+// the left child index (minus leafBase for a leaf) is its split position.
+__device__ int subtree(surface::LbvhView tree, motion::Segment body) {
+    unsigned begin=0, end=tree.triangleCount;
+    int node=0;
+    const int base=tree.triangleCount-1;
+    while (begin!=body.begin || end!=body.end) {
+        if (node>=base) return -1;
+        const int left=tree.left[node];
+        const unsigned split=unsigned(left>=base ? left-base : left)+1;
+        if (body.end<=split) { node=left; end=split; }
+        else if (body.begin>=split) { node=tree.right[node]; begin=split; }
+        else return -1;
+    }
+    return node;
+}
+
+__global__ void initRoots(surface::LbvhView reference, motion::Segment* bodies, unsigned count) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<count) bodies[i].root=subtree(reference,bodies[i]);
+}
+
+// Float LBVH boxes are intentionally inflated. Use actual double bounds
+// at body roots, particularly for broad planar caps at the same height.
+__global__ void bodyBounds(surface::LbvhView posed, motion::Segment* bodies) {
+    auto& body=bodies[blockIdx.x];
+    __shared__ surface::BoxD tile[128];
+    const unsigned t=threadIdx.x;
+    surface::BoxD box;
+    for (int k=0; k<3; ++k) { box.lo[k]=CUDART_INF; box.hi[k]=-CUDART_INF; }
+    for (unsigned i=body.begin+t; i<body.end; i+=blockDim.x) {
+        const auto& tri=posed.triangles[i];
+        for (int v=0;v<3;++v) for (int k=0;k<3;++k) {
+            box.lo[k]=fmin(box.lo[k],tri.v[v][k]);
+            box.hi[k]=fmax(box.hi[k],tri.v[v][k]);
+        }
+    }
+    tile[t]=box;
+    for (unsigned step=blockDim.x/2; step; step/=2) {
+        __syncthreads();
+        if (t<step) for (int k=0;k<3;++k) {
+            tile[t].lo[k]=fmin(tile[t].lo[k],tile[t+step].lo[k]);
+            tile[t].hi[k]=fmax(tile[t].hi[k],tile[t+step].hi[k]);
+        }
+    }
+    if (!t) body.box=tile[0];
+}
+
+// In a sliver, coordinate rounding can rotate the normal enough to
+// change the set of competitors. Restrict reuse to well-resolved faces
+// in both frames. The fallback has no radius cutoff.
+__device__ bool wellResolved(const TriangleD& t, const Frame& frame) {
+    const double3 a=load(t.v[0]);
+    const double3 u=sub(load(t.v[1]),a), v=sub(load(t.v[2]),a);
+    const double edge=sqrt(fmax(dot(u,u),dot(v,v)));
+    const double scale=fmax(edge,fmax(fabs(a.x),fmax(fabs(a.y),fabs(a.z))));
+    return scale*edge*fabs(frame.signedInvArea)*DBL_EPSILON < 1.e-10;
+}
+
+__global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segment* bodies,
+                                const unsigned* owners, const unsigned* sorted, motion::Self* records) {
+    const int face=blockIdx.x*blockDim.x+threadIdx.x;
+    if (face>=reference.triangleCount) return;
+    auto& cached=records[2u*face+blockIdx.y];
+    cached={};
+    cached.root=bodies[owners[sorted[face]]].root;
+    Frame frame;
+    if (cached.root<0 || !makeFrame(reference.triangles[face],blockIdx.y,CUDART_INF,frame) ||
+        !wellResolved(reference.triangles[face],frame)) {
+        cached.count=-1;
+        return;
+    }
+    const auto best=search<true>(reference,face,frame,Winner{CUDART_INF},cached.root);
+    cached.radius=best.radius;
+    if (best.face<0) return;
+    if (!(best.radius>0)) {
+        cached.count=-1;
+        return;
+    }
+    // Retain co-tangent faces, including ties at common edges/vertices.
+    // A crowded tie must go through the unrestricted search.
+    const double reach=best.radius*(1+1.e-8);
+    int stack[surface::kLbvhStackSize], top=0;
+    stack[top++]=cached.root;
+    while (top) {
+        const int node=stack[--top];
+        if (outsideBall(reference.boxes[node],frame,reach) ||
+            boxBound(reference.boxes[node],frame)>reach) continue;
+        const int other=node-(reference.triangleCount-1);
+        if (other<0) {
+            stack[top++]=reference.left[node];
+            stack[top++]=reference.right[node];
+        } else if (other!=face) {
+            double chord;
+            if (triangleRadius(reference.triangles[other],frame,chord)<=reach) {
+                if (cached.count==4) { cached.count=-1; return; }
+                cached.faces[cached.count++]=other;
+            }
+        }
+    }
+    if (!cached.count) cached.count=-1;
+}
+
+__global__ void movingKernel(surface::LbvhView bvh, const motion::Segment* bodies, unsigned count,
+                             const motion::Self* records, int* witnesses, motion::Limits limits,
+                             unsigned* counts) {
+    const int face=blockIdx.x*blockDim.x+threadIdx.x;
+    if (face>=bvh.triangleCount) return;
+    const unsigned i=2u*face+blockIdx.y;
+    Frame frame;
+    if (!makeFrame(bvh.triangles[face],blockIdx.y,CUDART_INF,frame)) {
+        witnesses[i]=-1;
+        return;
+    }
+    const auto cached=records[i];
+    Winner best{CUDART_INF};
+    for (int j=0;j<cached.count;++j) best.consider(bvh,cached.faces[j],frame);
+    const bool reuse=wellResolved(bvh.triangles[face],frame) &&
+                     (cached.count==0 || (cached.count>0 && best.face>=0 &&
+                     fabs(best.radius-cached.radius)<=1.e-9*cached.radius));
+    if (reuse) atomicAdd(counts,1u);
+    else best=Winner{CUDART_INF};
+    // The previous contact is an upper bound only after evaluating it at
+    // this pose. All other bodies still compete with the intrinsic result.
+    const int previous=witnesses[i];
+    if (previous>=0 && previous!=best.face) {
+        best.consider(bvh,previous,frame);
+        if (best.face==previous) atomicAdd(counts+1,1u);
+    }
+    unsigned visits=0;
+    if (reuse && count<=16) {
+        for (unsigned b=0;b<count;++b) {
+            const auto& body=bodies[b];
+            if (body.root==cached.root) continue;
+            if (body.root<0) {
+                best=search<true>(bvh,face,frame,best,0,cached.root,&visits);
+                break;
+            }
+            const double lower=boxBound(body.box,frame);
+            if (isfinite(lower) && lower<=best.radius && !outsideBall(body.box,frame,best.radius))
+                best=search<true>(bvh,face,frame,best,body.root,-1,&visits);
+        }
+    } else best=search<true>(bvh,face,frame,best,0,reuse ? cached.root : -1,&visits);
+    if (visits) atomicAdd(counts+2,1u);
+    if (best.face<0 || !(best.radius>0)) { witnesses[i]=-1; return; }
+    // Only small angles can ever be classified as SmoothLocal. Keep
+    // just a signed witness index per ray, not two full sphere records.
+    const double angle=2*asin(fmin(1.,0.5*best.chord/best.radius))*(180/CUDART_PI);
+    if (angle<medial::kSmallContactDegrees) witnesses[i]=-2-best.face;
+    else {
+        witnesses[i]=best.face;
+        limits.apply(face,best.face,best.chord);
+    }
+}
+
+__global__ void resolveSmall(surface::LbvhView bvh, const FaceAdjacency* adjacency,
+                             int* witnesses, double sharpAngle, motion::Limits limits) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=2u*bvh.triangleCount || witnesses[i]>=-1) return;
+    const int face=i/2, other=-2-witnesses[i];
+    witnesses[i]=other;
+    Frame frame;
+    if (!makeFrame(bvh.triangles[face],i%2,CUDART_INF,frame)) return;
+    Winner best{CUDART_INF};
+    best.consider(bvh,other,frame);
+    const auto ball=finish(frame,best);
+    if (ball.contact<0) return;
+    const double angle=2*asin(fmin(1.,0.5*best.chord/best.radius))*(180/CUDART_PI);
+    if (classifyContact(bvh,adjacency,face,other,angle,best.chord,ball.center,sharpAngle)!=
+        medial::ContactClass::SmoothLocal || hasOtherConstraint(bvh,adjacency,face,ball,sharpAngle))
+        limits.apply(face,other,best.chord);
 }
 
 }  // namespace
+
+void motion::prepare(surface::LbvhView reference, Segment* bodies, unsigned count, const unsigned* owners,
+                     const unsigned* sorted, Self* intrinsic) {
+    initRoots<<<(count+127)/128,128>>>(reference,bodies,count);
+    gpu::check(cudaGetLastError(),"resolve body subtrees");
+    const dim3 grid((reference.triangleCount+127)/128,2);
+    intrinsicKernel<<<grid,128>>>(reference,bodies,owners,sorted,intrinsic);
+    gpu::check(cudaGetLastError(),"cache intrinsic contacts");
+}
+
+void motion::update(surface::LbvhView posed, Segment* bodies, unsigned count, const Self* intrinsic,
+                    int* witness, const FaceAdjacency* adjacency, double sharpAngle, Limits limits,
+                    unsigned* counters) {
+    if (count<=16) {
+        bodyBounds<<<count,128>>>(posed,bodies);
+        gpu::check(cudaGetLastError(),"refit body bounds");
+    }
+    const dim3 grid((posed.triangleCount+127)/128,2);
+    movingKernel<<<grid,128>>>(posed,bodies,count,intrinsic,witness,limits,counters);
+    gpu::check(cudaGetLastError(),"update moving contacts");
+    resolveSmall<<<(2u*posed.triangleCount+127)/128,128>>>(posed,adjacency,witness,sharpAngle,limits);
+    gpu::check(cudaGetLastError(),"classify moving contacts");
+}
 
 void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* balls) {
     if (bvh.triangleCount == 0) return;

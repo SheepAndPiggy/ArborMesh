@@ -1,4 +1,5 @@
 #include "SizeField.hpp"
+#include "MovingContacts.cuh"
 #include "SurfaceCurvature.hpp"
 
 #include <cmath>
@@ -9,6 +10,11 @@ namespace feature {
 namespace {
 constexpr int threads = 128;
 
+__global__ void translateNeighbors(FaceAdjacency* faces, int offset, int count) {
+    const int i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<count) for (auto& j:faces[offset+i].neighbor) if (j>=0) j+=offset;
+}
+
 __global__ void initLeaves(int n, double hMax, double* gap, int* parent, const int* left,
                            const int* right) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -16,6 +22,7 @@ __global__ void initLeaves(int n, double hMax, double* gap, int* parent, const i
         return;
     }
     gap[i] = hMax;
+    if (!parent) return;
     if (i == 0) {
         parent[0] = -1;
     }
@@ -36,12 +43,7 @@ __global__ void applyMedialContacts(const MedialBall* balls, int n, double hMin,
         if (ball.contact < 0 || ball.classification == medial::ContactClass::SmoothLocal) {
             continue;
         }
-        const double h = fmax(hMin, fmin(hMax, ball.contactDistance / layers));
-        // IEEE-754 positive doubles sort like unsigned integers. Contribute
-        // on both contact faces, even if the witness is in a large face interior.
-        const auto bits = static_cast<unsigned long long>(__double_as_longlong(h));
-        atomicMin(reinterpret_cast<unsigned long long*>(gap + i), bits);
-        atomicMin(reinterpret_cast<unsigned long long*>(gap + ball.contact), bits);
+        motion::Limits{hMin,hMax,layers,gap}.apply(i,ball.contact,ball.contactDistance);
     }
 }
 
@@ -110,5 +112,67 @@ SizeField::SizeField(surface::LbvhView surface, double hMin, double hMax,
 
 SizeFieldView SizeField::view() const noexcept {
     return {bvh_, curvatureH_.data(), gapH_.data(), nodeMin_.data(), hMin_, hMax_, gradient_};
+}
+
+motion::Field::Field(surface::LbvhView reference, const std::vector<unsigned>& counts,
+                     const unsigned* owners, const unsigned* sorted, double hMin, double hMax,
+                     const SizeFieldOptions& settings)
+    : options(settings), minimum(hMin), maximum(hMax) {
+    if (!(minimum>0 && maximum>=minimum && std::isfinite(maximum)) ||
+        !(options.gradation>1 && std::isfinite(options.gradation)) ||
+        !(options.layersPerGap>0 && std::isfinite(options.layersPerGap)) || !sorted || !owners)
+        throw std::invalid_argument("invalid motion field parameters");
+    const unsigned n=reference.triangleCount;
+    curvature.resizeDiscard(3ull*n);
+    adjacency.resizeDiscard(n);
+    std::vector<Segment> segments;
+    unsigned first=0;
+    {
+        gpu::DeviceArray<unsigned char> edges;
+        // Weld and measure within each body. Reference copies of the same
+        // part are allowed to coincide before their independent transforms.
+        for (unsigned size:counts) {
+            if (!size || size>n-first) throw std::invalid_argument("invalid sizing body range");
+            auto part=reference;
+            part.triangles+=first;
+            part.triangleCount=size;
+            edges.resizeDiscard(size);
+            computeCurvature(part,options.sharpAngleDegrees,options.pointsPerCircle,hMin,hMax,
+                curvature.data()+3ull*first,edges.data(),adjacency.data()+first);
+            if (first) {
+                translateNeighbors<<<(size+threads-1)/threads,threads>>>(adjacency.data(),first,size);
+                gpu::check(cudaGetLastError(),"translate body adjacency");
+            }
+            segments.push_back({first,first+size});
+            first+=size;
+        }
+    }
+    if (first!=n) throw std::invalid_argument("missing sizing body range");
+    bodies.upload(segments);
+    intrinsic.resizeDiscard(2ull*n);
+    prepare(reference,bodies.data(),bodies.size(),owners,sorted,intrinsic.data());
+    witness.resizeDiscard(2ull*n);
+    witness.fillBytes(0xff);
+    gap.resizeDiscard(n);
+    minima.resizeDiscard(2ull*n-1);
+    counters.resizeDiscard(3);
+}
+
+SizeFieldView motion::Field::advance(surface::LbvhView posed, const int* parents, int* arrivals) {
+    const unsigned n=posed.triangleCount, blocks=(n+threads-1)/threads;
+    counters.fillBytes(0);
+    // Clear both ends of every constraint each frame: a separating pair
+    // must be able to release a smaller target on either witness.
+    initLeaves<<<blocks,threads>>>(n,maximum,gap.data(),nullptr,nullptr,nullptr);
+    gpu::check(cudaGetLastError(),"initialize dynamic size bounds");
+    update(posed,bodies.data(),bodies.size(),intrinsic.data(),witness.data(),adjacency.data(),
+           options.sharpAngleDegrees,{minimum,maximum,options.layersPerGap,gap.data()},counters.data());
+    // The geometry refit is complete on this stream. Reuse its hierarchy
+    // and arrival counters rather than allocating a second copy.
+    if (n>1) gpu::check(cudaMemset(arrivals,0,(n-1)*sizeof(int)),"reset moving size counters");
+    refitSizes<<<blocks,threads>>>(n,parents,posed.left,posed.right,curvature.data(),gap.data(),
+                                   arrivals,minima.data());
+    gpu::check(cudaGetLastError(),"refit dynamic sizing");
+    return {posed,curvature.data(),gap.data(),minima.data(),minimum,maximum,options.gradation-1};
 }
 } // namespace feature

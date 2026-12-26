@@ -100,11 +100,13 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
     if (!bodies_ || !finite(cfg.seed)) throw std::invalid_argument("missing wall or invalid seed");
     mesh::Geometry merged;
     local_ = std::make_shared<LocalPartition>();
+    if (cfg.sizing) sizing_=std::make_shared<MotionSizing>();
     std::vector<unsigned> owners;
     for (unsigned i=0; i<bodies_; ++i) {
         const auto& wall = bodies[i];
         if (wall.triangles.empty()) throw std::invalid_argument("empty IBM body");
         local_->addBody(wall);
+        if (sizing_) sizing_->counts.push_back(wall.triangles.size());
         if (bodies_ == 1) break;
         if (wall.positions.size() > UINT32_MAX-merged.positions.size()) throw std::length_error("too many wall points");
         const unsigned base = merged.positions.size();
@@ -149,14 +151,13 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
     bvh.boxes = boxes_.data();
     surface::refitTriangles(bvh, parents_.data(), arrivals_.data(), boxes_.data());
     if (invalid_.download().front()) throw std::invalid_argument("wall left motion envelope");
+    if (sizing_) currentField_=sizing_->update(config_,tree_.grid(),reference_,bvh,owners_.data(),
+                                              poses.size()==1,parents_.data(),arrivals_.data());
     if (adaptive_) {
         neighborsValid_=false;
         if (config_.sizing) {
-            currentField_ = movingField(config_,tree_.grid(),reference_.view(),bvh,poses.size()==1,commonField_,field_);
             layout_.fitField(tree_,currentField_,config_.level,config_.layers);
         } else layout_.update(tree_,bvh,config_.level,config_.layers);
-    } else if (config_.sizing) {
-        currentField_=movingField(config_,tree_.grid(),reference_.view(),bvh,poses.size()==1,commonField_,field_);
     }
     const auto graph=local_->build(tree_,config_,poses,!adaptive_);
     const auto n=tree_.leafCount();
@@ -200,6 +201,11 @@ feature::SizeFieldView IbmMotion3D::sizeField() const {
     tree();
     if (!currentField_.bvh.triangleCount) throw std::logic_error("no size field for this frame");
     return currentField_;
+}
+
+ContactStats IbmMotion3D::contactStats() const {
+    sizeField();
+    return sizing_->stats();
 }
 
 mesh3d::DeviceMesh3D IbmMotion3D::deviceMesh() const {
