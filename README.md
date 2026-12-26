@@ -250,6 +250,10 @@ python3 examples/pitch3d.py pitch3d
 
 IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式均可省略 `--adaptive-motion` 使用固定背景。C++ 传入多个几何或近壁块后调用 `updateBodies(poses)`。单个姿态在 API 中表示所有物体共同运动，独立姿态数量应与物体数一致。所有轨迹必须保持在域内，运动不会自动处理实体碰撞。
 
+## 三维大规模动网格分区
+
+固定和自适应背景自动按当前物体位置划分局部窗口。当窗口分离时，OverSet 多块可共用一次剩余区域判定。没有可靠的外部连通性保证时自动回退到全域检查。无需更改命令。只读取设备数组时使用 `deviceView()`，需要完整邻接时再调用 `deviceMesh()`。参见[双翼 L5、L7、L8 耗时、显存与复现实验](docs/local-partition-3d.md)。
+
 ## 三维 GPU 网格访问
 
 在三维 IBM 或 OverSet 运动对象更新完成后调用 `deviceMesh()`。CUDA 内核可直接按组合 VTU 的单元编号读取顶点、区域、跨层邻居、几何尺寸及按接收面组织的供体连接。无需先生成 VTU 或 DMH。参见[设备视图和可编译的 CUDA 示例](docs/device-mesh-3d.md)以及[双翼独立运动算例](docs/motion-fields-3d.md#复现双翼试算)。

@@ -402,6 +402,21 @@ __global__ void initLabels(std::uint32_t count, std::uint32_t* labels) {
     }
 }
 
+// Pre-link each open cell to its smallest open face neighbor. Every arc
+// descends in local index, so this initializes a forest without atomics.
+__global__ void seedLocal(LocalGraph graph, const std::uint8_t* flags, unsigned* labels) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=graph.count) return;
+    unsigned parent=i;
+    if (!(flags[i]&LeafSurface)) {
+        for (unsigned f=0; f<6; ++f) {
+            const auto j=graph.neighbor(i,f);
+            if (j<parent && !(flags[j]&LeafSurface)) parent=j;
+        }
+    }
+    labels[i]=parent;
+}
+
 // Root of the set holding x, halving the path on the way. A parent is only
 // ever replaced by one of its ancestors, so concurrent updates are benign.
 // Labels are read with __ldcg (L2, bypassing the non-coherent L1): other
@@ -466,6 +481,7 @@ __global__ void visitComponents(OcTreeDeviceView tree, const std::uint8_t* flags
         if constexpr (verify) {
             if (labels[i] != labels[j]) atomicExch(mismatches, 1u);
         } else {
+            if (local && __ldcg(labels+i)==__ldcg(labels+j)) continue;
             uniteSets(labels, i, j);
         }
     }
@@ -985,7 +1001,11 @@ const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
     view.count = n;
     const auto count = static_cast<std::uint32_t>(n);
     labels_.resizeDiscard(n);
-    initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+    if (local) {
+        seedLocal<<<blocksFor(n), kBlockSize>>>(*local,barriers,labels_.data());
+        checkLaunch("initialize local face links");
+        flattenLabels<<<blocksFor(n), kBlockSize>>>(count,labels_.data());
+    } else initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
     checkLaunch("initLabels");
     // Union passes until no adjacent non-cut pair has different labels.
     // One pass normally suffices; the check makes the result independent of

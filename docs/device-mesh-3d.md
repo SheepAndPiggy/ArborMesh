@@ -53,4 +53,4 @@ IBM 调用 `motion.updateDevice(pose)` 即可。多个独立姿态传给 `update
 | `view.receivers`、`view.linkOffsets`、`view.links` | 使用 CSR 行偏移直接按接收面遍历，行数为 `view.receiverCount`。偏移为 64 位。只有请求供体时才存在。 |
 | `hasSizing()`、`hasDonors()` | 先检查可选数据是否可用。仅在需要完整几何尺寸时访问 `sizing.at(p)`。 |
 
-首次请求 OverSet 统一视图时，在参考近壁块上匹配内部面、壁面和 Top 并上传固定邻接，后续复用。已有轻量 `deviceView()` 和只输出 VTU 的命令不会触发这项额外初始化。更新过程仍有控制标量同步，获取视图不会把整帧数组下载到主机。完整示例和断言见 [OversetTest.cu](../tests/OversetTest.cu)。
+首次调用 `deviceMesh()` 时会按需生成全域面邻接，固定网格可跨帧复用，自适应网格在更新后重新请求时生成。只需要叶数组时使用 `deviceView()`，可省去额外的每叶 24 字节邻接缓存。首次请求 OverSet 统一视图时，在参考近壁块上匹配内部面、壁面和 Top 并上传固定邻接，后续复用。已有轻量 `deviceView()` 和只输出 VTU 的命令不会触发这项额外初始化。更新过程仍有控制标量同步，获取视图不会把整帧数组下载到主机。完整示例和断言见 [OversetTest.cu](../tests/OversetTest.cu)。
