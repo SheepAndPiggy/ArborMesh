@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -39,6 +40,9 @@ struct Metadata {
     std::string source_format;
 
     double length_scale = 1.0;
+    // First triangle of each original VTK_QUAD, in increasing order.
+    // User-provided source_face_ids need not be unique.
+    std::vector<std::size_t> quad_starts;
 };
 
 struct MeshIR {

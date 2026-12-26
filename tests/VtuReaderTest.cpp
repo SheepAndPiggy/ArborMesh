@@ -152,6 +152,23 @@ void testAsciiPolyData(const std::filesystem::path& path) {
     }
 }
 
+void testQuadProvenance(const std::filesystem::path& path) {
+    writeFile(path, R"(<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
+<UnstructuredGrid><Piece NumberOfPoints="4" NumberOfCells="3">
+<Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">
+0 0 0  1 0 0  1 1 0.1  0 1 0
+</DataArray></Points><Cells>
+<DataArray type="Int32" Name="connectivity" format="ascii">0 1 2  0 2 3  0 1 2 3</DataArray>
+<DataArray type="Int32" Name="offsets" format="ascii">3 6 10</DataArray>
+<DataArray type="UInt8" Name="types" format="ascii">5 5 9</DataArray>
+</Cells><CellData>
+<DataArray type="UInt64" Name="source_face_ids" format="ascii">7 7 7</DataArray>
+</CellData></Piece></UnstructuredGrid></VTKFile>)");
+    const auto loaded = mesh::readVtu(path.string());
+    check(loaded.metadata.quad_starts == std::vector<std::size_t>{2},
+          "reused source IDs must not merge independent triangles into a quad");
+}
+
 void testAppendedRawUnstructuredGrid(const std::filesystem::path& path) {
     RawDataBuilder raw;
     const std::uint64_t pointsOffset = raw.append(std::vector<double>({
@@ -256,6 +273,7 @@ int main() {
             directory / ("arbormesh_raw_" + suffix + ".vtu");
 
         testAsciiPolyData(asciiPath);
+        testQuadProvenance(asciiPath);
         testAppendedRawUnstructuredGrid(rawPath);
 
         std::filesystem::remove(asciiPath);

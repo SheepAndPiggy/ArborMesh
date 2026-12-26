@@ -1348,6 +1348,9 @@ void appendPiece(
             if (cellType == 9 && vertexCount != 4) {
                 fail(context.path, "VTK_QUAD cell does not have 4 vertices");
             }
+            if (cellType == 9) {
+                result.metadata.quad_starts.push_back(result.geometry.triangles.size() + localTriangles.size());
+            }
             if (cellType != 5 && cellType != 7 && cellType != 9) {
                 fail(
                     context.path,

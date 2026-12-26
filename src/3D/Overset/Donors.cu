@@ -1,5 +1,6 @@
 #include "Overset.hpp"
 #include "OctreeNeighbors.cuh"
+#include "Probe.cuh"
 
 #include <cuda_runtime.h>
 
@@ -31,12 +32,12 @@ __device__ __constant__ double2 hexPoints[kSamples] = {
 __device__ Vec3d hexSample(int side, int i) {
     const auto p = hexPoints[i];
     switch (side) {
-        case 0: return {p.x, p.y, -1.001};
-        case 1: return {p.x, -1.001, p.y};
-        case 2: return {1.001, p.x, p.y};
-        case 3: return {p.x, 1.001, p.y};
-        case 4: return {-1.001, p.x, p.y};
-        default: return {p.x, p.y, 1.001};
+        case 0: return {p.x, p.y, -kHexProbe};
+        case 1: return {p.x, -kHexProbe, p.y};
+        case 2: return {kHexProbe, p.x, p.y};
+        case 3: return {p.x, kHexProbe, p.y};
+        case 4: return {-kHexProbe, p.x, p.y};
+        default: return {p.x, p.y, kHexProbe};
     }
 }
 

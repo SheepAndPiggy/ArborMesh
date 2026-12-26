@@ -1,5 +1,6 @@
 #include "Overset.hpp"
 #include "Coverage.cuh"
+#include "Probe.cuh"
 #include "OctreeNeighbors.cuh"
 #include "OcTreeVtuWriter.hpp"
 #include "SizeField.hpp"
@@ -146,6 +147,20 @@ __global__ void markRefinement(OcTreeDeviceView tree, Surfaces surfaces, Volumes
     }
     const Hit hit = contacts(surfaces, box);
     if (hit.wall || hit.top) flags[i] |= octree::LeafSurface;
+    // A Top receiver can miss the wall by less than its probe offset.
+    // Refine before partitioning. Never expand the physical CUT mask.
+    if (hit.top && !hit.wall && level < opt.level + opt.extra) {
+        auto probe = box;
+        for (int a = 0; a < 3; ++a) {
+            const double pad = kProbeWidth * (box.hi[a] - box.lo[a]);
+            probe.lo[a] = nextafter(box.lo[a] - pad, -CUDART_INF);
+            probe.hi[a] = nextafter(box.hi[a] + pad, CUDART_INF);
+        }
+        if (contacts(surfaces, probe).coincident) {
+            split[i] = 1;
+            return;
+        }
+    }
     if ((hit.coincident && level < opt.level + opt.extra) ||
         (hit.seam && level < opt.level + opt.seamExtra && level < tree.grid.unitLevel)) {
         split[i] = 1;
@@ -169,17 +184,68 @@ __global__ void markRefinement(OcTreeDeviceView tree, Surfaces surfaces, Volumes
     }
 }
 
+// A warped HEX8 face is bilinear. Across the diagonal the mid-point
+// departure from either triangle plane is 1/4 of the opposite vertex
+// height. An m-by-m parametric split reduces the twist by m^2.
+double departure(mesh::Vec3d a, mesh::Vec3d b, mesh::Vec3d c, mesh::Vec3d d) {
+    const mesh::Vec3d u{b.x-a.x,b.y-a.y,b.z-a.z}, v{c.x-a.x,c.y-a.y,c.z-a.z};
+    const mesh::Vec3d n{u.y*v.z-u.z*v.y,u.z*v.x-u.x*v.z,u.x*v.y-u.y*v.x};
+    const double length = std::sqrt(n.x*n.x + n.y*n.y + n.z*n.z);
+    if (length == 0) return 0;
+    return std::abs(n.x*(d.x-a.x) + n.y*(d.y-a.y) + n.z*(d.z-a.z)) / (4*length);
+}
+
+bool appendPatch(mesh::Geometry& all, std::vector<Tag>& tags, const mesh::Vec3d& a,
+                 const mesh::Vec3d& b, const mesh::Vec3d& c, const mesh::Vec3d& d,
+                 unsigned block, double tolerance) {
+    const double error = std::max(departure(a,b,c,d), departure(a,c,d,b));
+    if (!(error > tolerance)) return false;
+    // Bound scratch geometry even for extremely fine forests. Donor checks
+    // still apply to the original volume, never to this search proxy.
+    const unsigned m = std::min(16.0, std::ceil(std::sqrt(error / tolerance)));
+    const unsigned stride = m + 1;
+    if (all.positions.size() > UINT32_MAX - stride*stride) throw std::length_error("too many Top points");
+    const unsigned start = all.positions.size();
+    for (unsigned j = 0; j <= m; ++j) {
+        for (unsigned i = 0; i <= m; ++i) {
+            const double x = double(i)/m, y = double(j)/m;
+            const auto blend = [=](double p, double q, double r, double s) {
+                return (1-y)*((1-x)*p+x*q) + y*((1-x)*s+x*r);
+            };
+            all.positions.push_back({blend(a.x,b.x,c.x,d.x), blend(a.y,b.y,c.y,d.y), blend(a.z,b.z,c.z,d.z)});
+            if (i == m || j == m) continue;
+            const unsigned k = start + j*stride + i;
+            all.triangles.push_back({k,k+1,k+stride+1});
+            all.triangles.push_back({k,k+stride+1,k+stride});
+            tags.insert(tags.end(), 2, Tag{0,block,0});
+        }
+    }
+    return true;
+}
+
 void appendSurface(mesh::Geometry& all, std::vector<Tag>& tags, const mesh::MeshIR& input,
-                   unsigned block, bool top) {
+                   unsigned block, bool top, double tolerance = 0) {
     const auto& g = input.geometry;
     if (g.triangles.empty()) throw std::invalid_argument(top ? "missing explicit Top" : "empty wall");
     if (g.positions.size() > UINT32_MAX - all.positions.size()) throw std::length_error("too many points");
     const unsigned offset = all.positions.size();
     all.positions.insert(all.positions.end(), g.positions.begin(), g.positions.end());
     const auto& patches = input.attributes.region_ids;
+    const auto& quads = input.metadata.quad_starts;
+    std::size_t next = 0;
     for (std::size_t i = 0; i < g.triangles.size(); ++i) {
         auto [a,b,c] = g.triangles[i];
         if (std::max({a,b,c}) >= g.positions.size()) throw std::invalid_argument("invalid surface index");
+        if (top && next < quads.size() && quads[next] == i) {
+            ++next;
+            const auto [e,f,d] = g.triangles.at(i+1);
+            if (e != a || f != c) throw std::invalid_argument("invalid Top quad triangle pair");
+            if (appendPatch(all, tags, g.positions[a], g.positions[b], g.positions[c],
+                            g.positions.at(d), block, tolerance)) {
+                ++i;
+                continue;
+            }
+        }
         all.triangles.push_back({a+offset,b+offset,c+offset});
         tags.push_back({top ? 0u : block, top ? block : 0u, patches.empty() ? 0u : patches.at(i)});
     }
@@ -439,9 +505,11 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
     {
         mesh::Geometry all;
         std::vector<Tag> host;
+        const auto& root = tree.grid().rootSize;
+        const double tolerance = std::ldexp(std::min({root[0],root[1],root[2]}), 1-int(opt.level)) * 0.01;
         for (unsigned b=0; b<blocks.size(); ++b) {
             appendSurface(all, host, blocks[b].wall, b+1, false);
-            appendSurface(all, host, blocks[b].top, b+1, true);
+            appendSurface(all, host, blocks[b].top, b+1, true, tolerance);
         }
         interfaces.build(all, {}, false);
         tags.upload(host);

@@ -180,6 +180,56 @@ void verifyRepair() {
 }
 #endif
 
+void verifyWarpedTop() {
+    // The diagonal is at z=0.95 but the bilinear face crosses the
+    // z=[0.8125,0.875] cell at its center, independently of diagonal.
+    auto block = shell(0);
+    for (auto* points : {&block.top.geometry.positions, &block.volume.points}) {
+        for (auto& p : *points) {
+            if (p.z == 0.85) p.z += 0.1 * p.x * p.y / (0.85*0.85);
+        }
+    }
+    block.top.metadata.quad_starts = {2};
+    for (bool reverse : {false, true}) {
+        if (reverse) {
+            block.top.geometry.triangles[2] = {5,7,6};
+            block.top.geometry.triangles[3] = {5,6,4};
+        }
+        octree::OcTreeData tree({{-2,-2,-2},{2,2,2}}, {1,1,1});
+        const auto region = refine::RefineRegion::box({{-0.1,-0.1,0.7},{0.1,0.1,1}}, 5,
+                                                      refine::RefineMode::Volume);
+        const auto bg = overset::generate(tree, {block}, {{1.8,1.8,1.8}}, {5}, nullptr, {region});
+        const auto i = tree.locateSeed({0.01,0.01,0.85});
+        const auto it = std::lower_bound(bg.leaves.begin(), bg.leaves.end(), i);
+        check(it != bg.leaves.end() && *it == i && bg.topBlock[it-bg.leaves.begin()] == 1,
+              "bilinear Top lost at a warped quad");
+    }
+}
+
+void verifyDonorClearance() {
+    // h=0.25. The wall misses x=0.5, but lies between the receiver
+    // face and its outward donor probes. The opposite wall is symmetric.
+    for (double radius : {0.5 - 1e-8, 0.5 - 0.001}) {
+        octree::OcTreeData tree;
+        tree.buildOversetGrid({{-2,-2,-2},{2,2,2}}, {1,1,1});
+        const std::vector<overset::Block> blocks{shell(0, radius, 0.68)};
+        overset::Timings times;
+        const auto bg = overset::generate(tree, blocks, {{1.8,1.8,1.8}}, {3,2,0,4,true}, nullptr, {}, &times);
+        const auto inner = tree.locateSeed({0.51,0.05,0.05});
+        const auto outer = tree.locateSeed({0.67,0.05,0.05});
+        const auto retained = [&](unsigned i) {
+            return std::binary_search(bg.leaves.begin(), bg.leaves.end(), i);
+        };
+        check(retained(inner) == (radius < 0.4999), "incorrect clearance at grid-aligned wall");
+        check(retained(outer) && times.partitions == 1, "lost Top or restarted hole cutting");
+#ifdef ARBORMESH_FOUNDATION_EXPORT
+        char scratch[] = "/tmp/arbormesh-clearance.XXXXXX";
+        check(mkdtemp(scratch) != nullptr, "temporary directory");
+        overset::writeDmh(std::filesystem::path(scratch) / "mesh.dmh", tree, bg, blocks);
+#endif
+    }
+}
+
 void verifyNarrowOverlap() {
     // Put both Top surfaces in a single leaf across x=0. In the second
     // configuration the same leaf contains a real 0.01-wide fluid slit.
@@ -313,6 +363,8 @@ int main() {
 #endif
         verify({shell(0)});
         verifyRegion();
+        verifyDonorClearance();
+        verifyWarpedTop();
         verifyPartialFaces();
         verifyNarrowOverlap();
         verify({shell(-1.25), shell(1.25)});

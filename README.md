@@ -225,7 +225,7 @@ python3 examples/pitch2d.py pitch --steps 64
 | `--overset-block 物面 体网格 外壳` | 每个物体写一次，替代单物体输入。多个物体共用背景树。 |
 | `--overset-config blocks.json` | 从 JSON 读取物体列表，需要编译时有 Boost.PropertyTree 头文件。路径相对于 JSON 所在目录。 |
 | `--seed x y z` | 选在需要保留的背景流体中，可重复指定以保留多个连通域。 |
-| `--co-resident-extra-level N` | 默认 0。同一叶单元同时切到同一物体的壁面和 Top 时，允许在全局层级之上额外细分 N 级。仍无法分离时会报告错误。 |
+| `--co-resident-extra-level N` | 默认 0。同一物体的壁面和 Top 同格，或壁面进入 Top 接收面的供体采样范围时，允许在全局层级之上额外细分 N 级。仍无法分离同格壁面和 Top 时会报告错误。 |
 | `--seam-extra-level N` | 默认 4，控制跨几何分区接缝的额外细分层级。 |
 | `--parts` | 分开写出 `_background.vtu` 和 `_near_wall.vtu`。用 `--no-full` 跳过组合文件。 |
 | `--wall-distance`、`--dat` | 前者输出真实壁距，后者按块和单元类型输出 Tecplot 数据。高阶单元在 Tecplot 中只保留角点，VTU 保留全部节点。 |
@@ -300,6 +300,8 @@ cmake --build build-sdk -j 4
 输出包括 `mesh.dmh`、`FluidZone.vtu`、计算域六个边界和物面。IBM 另有 `CutZone.vtu`、`SolidZone.vtu`。OverSet 另有 Top。OverSet 的流体区域编号为 1，外边界编号为 1–6，物面编号从 7 开始。近壁体网格的外露面角点需与输入物面或 Top 匹配。
 
 **混合面插值**在 Full OverSet 中自动启用，无需额外参数。挖洞后，粗面若只与 1–3 个保留的细面相接，程序将粗面和这些细面登记为 OverSet 接收面，保留原有背景层级。保留象限使用对侧背景单元作为供体，挖除象限各自需要近壁供体。四个细面齐全时仍写出非共形连接。`--dmh` 日志中的 `mixed faces` 是混合粗面的数量。若出现 `missing near-wall donor for mixed quadrant`，请检查该处 Top 和近壁网格的覆盖范围。
+
+对于翘曲的 VTU Top 四边形，请保留原始 `VTK_QUAD`。背景挖洞时按双线性面的翘曲程度局部细分搜索用的三角面，原始近壁体网格保持不变。已三角化的输入沿用其三角形。详见[车身算例与适用范围](docs/overset-clearance.md)。
 
 **重叠连接超限时**，程序报告关联超过 128 个接收面的供体数量和峰值，并停止发布。若超限来自纯 HEX8 近壁块，可在上述 OverSet 命令追加 `--repair-overlap`。每一轮对受影响的整块做 2×2×2 细分，块内单元数增至 8 倍，随后重建连接并复查。修复只作用于输出副本。若峰值停止下降、超限块含其他单元类型或背景供体超限，请调整对应的输入网格或背景分辨率。
 
