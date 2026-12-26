@@ -34,6 +34,8 @@ file(GLOB_RECURSE ARBORMESH_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
 )
 list(FILTER ARBORMESH_SOURCES EXCLUDE REGEX "/ExportDmh[.]cu$")
+# Preserve the CPU clipping order at coincident donor edges.
+set_source_files_properties(src/2D/AdaptiveDonors.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
 add_library(arbormesh STATIC ${ARBORMESH_SOURCES})
 target_include_directories(arbormesh PUBLIC include)
 target_link_libraries(arbormesh PUBLIC CUDA::cudart)
@@ -82,6 +84,7 @@ option(BUILD_TESTING "Build the ArborMesh test suite" OFF)
 include(CTest)
 if(BUILD_TESTING)
     arbormesh_executable(motion2d_test tests/Motion2DTest.cpp)
+    arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
         add_test(NAME fixed_motion2d_test COMMAND ${Python3_EXECUTABLE}

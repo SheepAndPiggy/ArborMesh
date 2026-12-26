@@ -153,16 +153,13 @@ void AdaptiveMotion2D::adapt(const Pose2D& pose) {
         motion::sizes<<<(n+threads-1)/threads,threads>>>(r,old,offsets);
         gpu::check(cudaMemset(offsets+n,0,sizeof(*offsets)),"Morton scan tail");
         gpu::check(cub::DeviceScan::ExclusiveSum(scratch_.data(),bytes,offsets,offsets,n+1),"Morton scan");
-        unsigned overflow;
-        gpu::check(cudaMemcpy(&overflow,r.counts+motion::overflow,sizeof(overflow),cudaMemcpyDeviceToHost),
-                   "check motion table");
-        if (overflow) {
+        std::uint64_t total;
+        gpu::check(cudaMemcpy(&total,offsets+n,sizeof(total),cudaMemcpyDeviceToHost),"moving leaf count");
+        if (total>>63) {
             if (capacity>=(1u<<29)) throw std::length_error("Motion table overflow");
             capacity*=2;
             continue;
         }
-        std::uint64_t total;
-        gpu::check(cudaMemcpy(&total,offsets+n,sizeof(total),cudaMemcpyDeviceToHost),"moving leaf count");
         if (!total || total>UINT32_MAX) throw std::length_error("Invalid moving leaf count");
         auto grow=[&](auto& buf) {
             buf.resizeDiscard((total+2047)/2048*2048);

@@ -95,6 +95,8 @@ __global__ void sizes(Requirements r, DeviceView old, std::uint64_t* counts) {
     const auto code=old.codes[i];
     const unsigned k=old.levels[i];
     counts[i]=survivor(r,code,k) ? 1+3ull*r.children(code,k) : 0;
+    // Carry a failed hash insertion through the scan with the leaf count.
+    if (!i && r.counts[overflow]) counts[i]|=1ull<<63;
 }
 
 // Each old leaf owns a contiguous output range. Locate each new leaf by

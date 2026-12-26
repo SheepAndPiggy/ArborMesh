@@ -95,8 +95,8 @@ const OversetMesh& AdaptiveMotion2D::update(const Pose2D& pose) {
     }
     std::swap(layout_,current);
     try {
-        if (posed_) reconnect();
-        else frame_.mesh=makeMesh(tree_.grid(),layout_);
+        if (posed_) reconnect(pose);
+        else frame_.mesh=materialize(layout_);
     } catch (...) {
         // Keep the last valid layout paired with its donor history.
         std::swap(layout_,current);

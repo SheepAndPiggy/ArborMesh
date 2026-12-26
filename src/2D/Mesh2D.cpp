@@ -1,4 +1,5 @@
-#include "Mesh2D.hpp"
+#include "AdaptiveMotion2D.hpp"
+#include <bit>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -38,12 +39,15 @@ Mesh makeMesh(const quadtree::QuadTreeData& tree) {
     if (!tree.hasZones()) throw std::invalid_argument("Classify 2D zones before export");
     return makeMesh(tree.grid(), tree.download());
 }
-Mesh makeMesh(const quadtree::GridGeometry& grid, const quadtree::HostData& leaves) {
+template<class Lookup>
+static Mesh buildMesh(const quadtree::GridGeometry& grid, const quadtree::HostData& leaves, Lookup lookup) {
     if (leaves.codes.size() != leaves.levels.size() || leaves.codes.size() != leaves.zones.size())
         throw std::invalid_argument("Inconsistent classified leaves");
     Mesh mesh;
     mesh.levels = leaves.levels; mesh.zones = leaves.zones;
-    std::unordered_map<std::uint64_t, std::uint32_t> ids;
+    mesh.quads.reserve(leaves.codes.size());
+    mesh.boundaryMask.reserve(leaves.codes.size());
+    mesh.points.reserve(leaves.codes.size());
     const double units = quadtree::cellUnits(grid, 1);
     for (std::size_t i = 0; i < leaves.codes.size(); ++i) {
         unsigned x, y;
@@ -56,10 +60,10 @@ Mesh makeMesh(const quadtree::GridGeometry& grid, const quadtree::HostData& leav
             // Vertex coordinates include the upper domain edge at 2^31.
             const auto key = (std::uint64_t{xs[c]} << 32) | ys[c];
             if (mesh.points.size() >= std::numeric_limits<std::uint32_t>::max()) throw std::length_error("Too many 2D vertices");
-            auto [entry, inserted] = ids.emplace(key, static_cast<std::uint32_t>(mesh.points.size()));
+            auto [id, inserted] = lookup(key, static_cast<std::uint32_t>(mesh.points.size()));
             if (inserted) mesh.points.push_back({grid.origin.x + xs[c] * (grid.rootSize.x / units),
                                                 grid.origin.y + ys[c] * (grid.rootSize.y / units)});
-            quad[c] = entry->second;
+            quad[c] = id;
         }
         mesh.quads.push_back(quad);
         mesh.boundaryMask.push_back((x == 0 ? 1 : 0) | (x + size == grid.unitCount[0] ? 2 : 0) |
@@ -67,6 +71,33 @@ Mesh makeMesh(const quadtree::GridGeometry& grid, const quadtree::HostData& leav
     }
     validate(mesh);
     return mesh;
+}
+Mesh makeMesh(const quadtree::GridGeometry& grid, const quadtree::HostData& leaves) {
+    std::unordered_map<std::uint64_t, std::uint32_t> ids;
+    return buildMesh(grid,leaves,[&](std::uint64_t key, unsigned id) {
+        const auto [it,inserted] = ids.emplace(key,id);
+        return std::pair{it->second,inserted};
+    });
+}
+
+// Expand the compact device result without downloading a four-index array
+// for each cell. Preserve the first-visit numbering of the static writer.
+Mesh AdaptiveMotion2D::materialize(const quadtree::HostData& leaves) {
+    const auto count = std::bit_ceil(4*leaves.codes.size()+1);
+    pointSlots_.assign(count,UINT32_MAX);
+    pointKeys_.clear();
+    return buildMesh(tree_.grid(),leaves,[&](Code key,unsigned id) {
+        const auto hash = (key^(key>>29))*0x9e3779b97f4a7c15ull;
+        auto slot = (hash^(hash>>32)) & (count-1);
+        while (pointSlots_[slot]!=UINT32_MAX) {
+            const auto found = pointSlots_[slot];
+            if (pointKeys_[found]==key) return std::pair{found,false};
+            slot = (slot+1)&(count-1);
+        }
+        pointSlots_[slot]=id;
+        pointKeys_.push_back(key);
+        return std::pair{id,true};
+    });
 }
 void computeWallDistance(const SurfaceData& surface, Mesh& mesh) {
     mesh.pointDistance = surface.signedDistances(mesh.points);

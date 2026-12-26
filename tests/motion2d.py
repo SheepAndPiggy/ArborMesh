@@ -75,8 +75,36 @@ def adaptive_frames(root, flag, source):
             assert (folder/(f'frame_{i}'+suffix)).read_bytes()==ref
 
 
+def aligned_blocks(root):
+    # Long Top edges on lattice lines, two blocks, anisotropic roots. The
+    # compact background offsets change even for the block on the right.
+    poses = root/'aligned.txt'
+    poses.write_text('0 0 0 0\n1 0 .015625 .03125\n2 0 .125 .125\n3 0 0 0\n')
+    args = [app,'--domain','-3','-2','3','2','--root','.5','.25','--level','5',
+            '--cut-layers','2','--seed','-2.8','1.8']
+    def write_blocks(dx,dy):
+        files = []
+        for x in (-1,1):
+            file = root/f'box{x}.xy'
+            with file.open('w') as out:
+                for r in (.25,.375,.5):
+                    for i,j in [(-1,-1),(1,-1),(1,1),(-1,1)]:
+                        print(x+i*r+dx,j*r+dy,file=out)
+                    print(file=out)
+            files.extend(['--overset-block',str(file)])
+        return files
+    folder = root/'aligned'
+    subprocess.run(args+write_blocks(0,0)+['--adaptive-motion','--motion',str(poses),
+                                          '--out',str(folder)],check=True)
+    for i,(dx,dy) in enumerate([(0,0),(.015625,.03125),(.125,.125),(0,0)]):
+        subprocess.run(args+write_blocks(dx,dy)+['--out',str(root/'ref')],check=True)
+        for suffix in ('.vtu','_links.csv'):
+            assert (folder/f'frame_{i}{suffix}').read_bytes()==(root/('ref'+suffix)).read_bytes()
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    aligned_blocks(root)
     subprocess.run([sys.executable,example,tmp,'--steps','8'],check=True)
     for layers in ('0','2','3'):
         subprocess.run([compare,tmp,'6','1',layers],check=True)
