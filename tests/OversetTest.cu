@@ -243,6 +243,22 @@ void movingBlocks() {
         check(a.codes==b.codes && a.levels==b.levels && a.zones==b.zones,"independent IBM geometry");
         check(std::abs(moved[0].wall.geometry.positions[0].z+0.33)<1e-12 &&
               std::abs(moved[1].wall.geometry.positions[0].y+0.44)<1e-12,"wrong body transform");
+        auto sized = cfg;
+        sized.sizing = feature::SizeFieldOptions{};
+        overset::Motion3D fieldMotion(sized,{left,right},adaptive);
+        fieldMotion.updateDevice({});
+        for (int step=0; step<2; ++step) {
+            if (step) fieldMotion.updateDevice({});
+            else fieldMotion.updateBodies(poses);
+            check(fieldMotion.sizeField().bvh.triangleCount == 24,"unexpected Top sizing faces");
+            const auto full = overset::connectivity(fieldMotion.tree(),fieldMotion.downloadBackground(),
+                                                    fieldMotion.downloadBlocks());
+            const auto links = fieldMotion.downloadConnections();
+            check(full.size()==links.size(),"moving field donor count");
+            for (std::size_t i=0; i<full.size(); ++i)
+                check(full[i].receiver.cell==links[i].receiver.cell && full[i].receiver.side==links[i].receiver.side &&
+                      full[i].donor==links[i].donor,"moving field donor mismatch");
+        }
     }
 }
 

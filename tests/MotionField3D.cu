@@ -1,0 +1,126 @@
+#include "FixedMotion3D.hpp"
+#include "VtuReader.hpp"
+
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <iostream>
+#include <numbers>
+#include <stdexcept>
+
+namespace {
+using namespace octree;
+void check(bool ok, const char* msg) {
+    if (!ok) throw std::runtime_error(msg);
+}
+
+__global__ void sample(feature::SizeFieldView field, OcTreeDeviceView view, double* values,
+                       double c, double s) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= view.count) return;
+    const auto box = cellBox(view.grid,view.codes[i],view.levels[i]);
+    double p[3];
+    for (int a=0; a<3; ++a) p[a] = (box.lo[a]+box.hi[a])*.5;
+    const double x = p[0]-.25, y = p[1];
+    p[0] = .25+c*x+s*y;
+    p[1] = -s*x+c*y;
+    values[i] = field.at(p);
+}
+
+std::vector<double> evaluate(feature::SizeFieldView field, const OcTreeData& tree, double angle=0) {
+    gpu::DeviceArray<double> values(tree.leafCount());
+    sample<<<(tree.leafCount()+127)/128,128>>>(field,tree.deviceView(),values.data(),std::cos(angle),std::sin(angle));
+    gpu::check(cudaGetLastError(),"sample dynamic sizing");
+    return values.download();
+}
+
+void gapTest() {
+    mesh::Geometry panel;
+    panel.positions = {{-.75,-.5,0},{.75,-.5,0},{0,1,0}};
+    panel.triangles = {{0,1,2}};
+    const std::array<mesh::Geometry,2> walls{panel,panel};
+    MotionGrid3D cfg{{{-2,-2,-2},{2,2,2}},{1,1,1},{-1.8,-1.8,-1.8},6,
+                     {{-.8,-.6,-.5},{.8,1.1,.5}},0,feature::SizeFieldOptions{20,4,1.8,45}};
+    for (bool adaptive : {false,true}) {
+        IbmMotion3D moving(cfg,walls,adaptive);
+        std::size_t initial = 0;
+        for (const double gap : {.8,.2,.8}) {
+            std::array<Pose3D,2> poses{};
+            poses[0].translation.z = -gap/2;
+            poses[1].translation.z = gap/2;
+            const auto view = moving.updateBodies(poses);
+            const auto field = moving.sizeField();
+            double h[2];
+            gpu::check(cudaMemcpy(h,field.gapH,sizeof(h),cudaMemcpyDeviceToHost),"read changing gap");
+            for (const auto v : h) check(std::abs(v-gap/4)<1.e-10,"stale inter-body gap");
+            if (!initial) initial = view.count;
+            if (!adaptive || gap==.8) check(initial==view.count,"layout drift");
+            else check(view.count>initial,"closing gap did not refine");
+        }
+    }
+}
+
+void pitch(const mesh::Geometry& wall, unsigned level, unsigned steps) {
+    std::vector<Pose3D> poses;
+    for (unsigned i=0; i<=steps; ++i) {
+        const double theta = 2*std::numbers::pi*i/steps;
+        const double angle = (2*i)%steps == 0 ? 0 : std::sin(theta)*std::numbers::pi/18;
+        poses.push_back({{.25,0,0},{0,0,1},angle,{}});
+    }
+    MotionGrid3D cfg{{{-1,-1,-1},{2,1,1}},{.5,.5,.5},{-.9,-.9,-.9},Level(level),
+                     motionEnvelope(wall,poses),2,feature::SizeFieldOptions{20,4,1.5,45}};
+    AdaptiveMotion3D motion(cfg,wall);
+    const surface::SurfaceData original(wall);
+    const feature::SizeField anchor(original,std::ldexp(.5,1-int(level)),.5,*cfg.sizing);
+    using Clock = std::chrono::steady_clock;
+    const auto elapsed = [](auto t) {
+        gpu::check(cudaDeviceSynchronize(),"finish dynamic sizing");
+        return std::chrono::duration<double,std::milli>(Clock::now()-t).count();
+    };
+    std::cout << "frame,adaptive_ms,rebuild_ms,cells,reference_cells,rigid_error,rebuild_delta\n";
+    for (unsigned i=0; i<poses.size(); ++i) {
+        auto start = Clock::now();
+        motion.updateDevice(poses[i]);
+        const auto local = elapsed(start);
+        start = Clock::now();
+        auto g = wall;
+        transform(g,poses[i]);
+        surface::SurfaceData surface(g);
+        OcTreeData reference(cfg.domain,cfg.root);
+        feature::SizeField cold(surface,std::ldexp(.5,1-int(level)),.5,*cfg.sizing);
+        reference.refineToSizeField(surface,cold,cfg.level);
+        while (reference.refineCutLayers(surface,cfg.layers).splitCount)
+            reference.refineToSizeField(surface,cold,cfg.level);
+        reference.classifyZones(cfg.seed);
+        const auto rebuild = elapsed(start);
+        const auto a = motion.tree().download(), b = reference.download();
+        const auto u = evaluate(motion.sizeField(),motion.tree());
+        const auto v = evaluate(cold.view(),motion.tree());
+        const auto w = evaluate(anchor.view(),motion.tree(),poses[i].radians);
+        double error = 0, delta = 0;
+        for (std::size_t j=0; j<u.size(); ++j) {
+            check(std::isfinite(u[j]) && std::isfinite(v[j]) && std::isfinite(w[j]),"invalid target");
+            error = std::max(error,std::abs(u[j]-w[j]));
+            delta = std::max(delta,std::abs(u[j]-v[j]));
+        }
+        std::cout << i << ',' << local << ',' << rebuild << ',' << u.size() << ',' << b.codes.size()
+                  << ',' << error << ',' << delta << '\n';
+        check(error<1.e-10,"moving sizes violate rigid invariance");
+        check(a.codes==b.codes && a.levels==b.levels && a.zones==b.zones,"moving layout differs from rebuild");
+    }
+}
+}
+
+int main(int argc, char** argv) {
+    try {
+        gapTest();
+        if (argc==4) {
+            const auto level = std::stoul(argv[2]), steps = std::stoul(argv[3]);
+            check(level>0 && level<=22 && steps>0 && steps<UINT32_MAX,"invalid pitch settings");
+            pitch(mesh::readVtu(argv[1]).geometry,level,steps);
+        }
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

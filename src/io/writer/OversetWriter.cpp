@@ -140,8 +140,14 @@ void arrayValues(std::ostream& out, bool ascii, const std::vector<T>& data) {
 
 void writeVtu(const std::filesystem::path& path, const Background& bg,
               const std::vector<Block>& blocks, bool ascii) {
+    writeVtu(path,bg,blocks,ascii,{});
+}
+
+void writeVtu(const std::filesystem::path& path, const Background& bg,
+              const std::vector<Block>& blocks, bool ascii, const std::vector<double>& targets) {
     static_assert(std::endian::native == std::endian::little);
     const auto totals = validate(bg, blocks);
+    if (!targets.empty() && targets.size()!=totals.cells) throw std::invalid_argument("wrong target count");
     const auto& data = bg.mesh.data();
     auto out = openOutput(path);
     std::uint64_t offset = 0;
@@ -270,6 +276,9 @@ void writeVtu(const std::filesystem::path& path, const Background& bg,
         for (std::size_t b = 0; b < blocks.size(); ++b) {
             values<std::uint32_t>(out, ascii, blocks[b].volume.types.size(), [&](auto) { return b + 1; });
         }
+    });
+    if (!targets.empty()) array("Float64","target_size",1,totals.cells*sizeof(double),[&] {
+        arrayValues(out,ascii,targets);
     });
     out << "      </CellData>\n    </Piece>\n  </UnstructuredGrid>\n";
     if (!ascii) {

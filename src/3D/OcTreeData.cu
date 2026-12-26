@@ -1,4 +1,5 @@
 #include "OcTreeData.hpp"
+#include "AdaptiveLayout3D.hpp"
 #include "OctreeNeighbors.cuh"
 #include "SizeField.hpp"
 
@@ -130,6 +131,25 @@ __global__ void classifySurfaceFront(
     }
 }
 
+__device__ bool fieldSplit(feature::SizeFieldView field, const GridGeometry& grid,
+                           MortonCode code, Level level, bool testSurface, bool& cut) {
+    const auto box = cellBox(grid,code,level);
+    const auto edge = longestEdge(grid,code,level);
+    if (testSurface && edge > field.onSurfaceInBox(box,cut)) return true;
+    if (cut) {
+        for (unsigned c = 0; c < 8; ++c) {
+            const double p[3] = {c & 1 ? box.hi[0] : box.lo[0],
+                                 c & 2 ? box.hi[1] : box.lo[1],
+                                 c & 4 ? box.hi[2] : box.lo[2]};
+            if (field.requiresSplit(p,edge)) return true;
+        }
+        return false;
+    }
+    double center[3];
+    for (int a=0; a<3; ++a) center[a] = 0.5*box.lo[a]+0.5*box.hi[a];
+    return field.requiresSplit(center,edge);
+}
+
 // Classify every input leaf once. After a split, only pending children
 // need field queries, and only children of CUT parents can intersect.
 __global__ void applySizeFieldFront(
@@ -143,35 +163,51 @@ __global__ void applySizeFieldFront(
     if (!firstRound && !(flags[i] & LeafPending)) return;
 
     const Level level = tree.levels[i];
-    const auto box = cellBox(tree.grid, tree.codes[i], level);
+    const bool test = firstRound || (flags[i] & LeafSurface);
     bool cut = false;
-    double target = field.hMax;
-    if (firstRound || (flags[i] & LeafSurface)) {
-        if (level == maxLevel) {
-            cut = surface::boxIntersectsSurface(field.bvh, box);
-        } else {
-            target = field.onSurfaceInBox(box, cut);
-        }
+    if (level == maxLevel) {
+        if (test) cut = surface::boxIntersectsSurface(field.bvh,cellBox(tree.grid,tree.codes[i],level));
+    } else if (fieldSplit(field,tree.grid,tree.codes[i],level,test,cut)) {
+        split[i] = 1;
     }
-    flags[i] &= static_cast<std::uint8_t>(~(LeafSurface | LeafPending));
-    if (cut) flags[i] |= LeafSurface;
-    if (level == maxLevel) return;
+    flags[i] = static_cast<std::uint8_t>((flags[i] & ~(LeafSurface | LeafPending)) |
+                                         (cut ? LeafSurface : 0));
+}
 
-    const double edge = longestEdge(tree.grid, tree.codes[i], level);
-    if (cut) {
-        for (unsigned c = 0; c < 8 && edge <= target; ++c) {
-            const double p[3] = {c & 1 ? box.hi[0] : box.lo[0],
-                                 c & 2 ? box.hi[1] : box.lo[1],
-                                 c & 4 ? box.hi[2] : box.lo[2]};
-            if (field.requiresSplit(p, edge)) { split[i] = 1; return; }
-        }
-    } else {
-        double center[3];
-        for (int a = 0; a < 3; ++a) center[a] = 0.5 * box.lo[a] + 0.5 * box.hi[a];
-        if (field.requiresSplit(center, edge)) split[i] = 1;
-        return;
+// Every internal node has one leftmost descendant. Evaluate it exactly
+// once, marking a collapse if its current size constraint permits it.
+__global__ void markCollapses(OcTreeDeviceView old, feature::SizeFieldView field, unsigned* mask) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= old.count) return;
+    unsigned bits = 0;
+    for (int k = old.levels[i]-1; k >= kBaseLevel; --k) {
+        if (old.codes[i] & (7ull << (3*(old.grid.unitLevel-k-1)))) break;
+        bool cut = false;
+        if (!fieldSplit(field,old.grid,old.codes[i],k,true,cut)) bits |= 1u<<k;
     }
-    if (edge > target) split[i] = 1;
+    mask[i] = bits;
+}
+
+__global__ void survivingLevels(OcTreeDeviceView old, const unsigned* mask, Level* levels) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= old.count) return;
+    const auto code = old.codes[i];
+    auto level = old.levels[i];
+    for (int k = level-1; k >= kBaseLevel; --k) {
+        const auto shift = 3*(old.grid.unitLevel-k);
+        const auto anchor = (code >> shift) << shift;
+        const auto first = anchor == code ? i : findLeaf(old.codes,old.count,anchor);
+        if (mask[first] & (1u<<k)) level = anchor == code ? k : 0;
+    }
+    levels[i] = level;
+}
+
+__global__ void compactLayout(const unsigned* indices, unsigned count, const MortonCode* codes,
+                              const Level* levels, MortonCode* out, Level* depth) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= count) return;
+    out[i] = codes[indices[i]];
+    depth[i] = levels[indices[i]];
 }
 
 // Ordinary 2:1 violations start at level 3; CUT violations can start at 2.
@@ -705,6 +741,49 @@ RefineStats OcTreeData::refineToSizeField(const surface::SurfaceData& surface,
     const auto cutCount = thrust::count_if(thrust::device, flags_.data(),
                                            flags_.data() + leafCount(), HasFlag{LeafSurface});
     return {balance.rounds, leafCount(), static_cast<std::size_t>(cutCount)};
+}
+
+void AdaptiveLayout3D::fitField(OcTreeData& tree, const feature::SizeFieldView& field,
+                                Level level, unsigned layers) {
+    previous_ = nullptr;
+    if (!tree.leafCount() || !field.bvh.triangleCount || !level || level > tree.grid_.unitLevel)
+        throw std::invalid_argument("invalid motion field or level");
+    tree.zonesValid_ = false;
+    if (!tree.grid_.overset) {
+        const auto old = tree.deviceView();
+        below_.resizeDiscard(old.count);
+        tree.keep_.resizeDiscard(old.count);
+        tree.front_.resizeDiscard(old.count);
+        markCollapses<<<blocksFor(old.count),kBlockSize>>>(old,field,below_.data());
+        checkLaunch("check size-field parent requirements");
+        survivingLevels<<<blocksFor(old.count),kBlockSize>>>(old,below_.data(),tree.keep_.data());
+        checkLaunch("mark size-field collapses");
+        auto first = thrust::counting_iterator<unsigned>(0);
+        auto* ids = tree.front_.data();
+        const auto n = thrust::copy_if(thrust::device,first,first+old.count,tree.keep_.data(),ids,IsNonZero{})-ids;
+        tree.nextCodes_.resizeDiscard(n);
+        tree.nextLevels_.resizeDiscard(n);
+        compactLayout<<<blocksFor(n),kBlockSize>>>(ids,n,old.codes,tree.keep_.data(),
+                                                    tree.nextCodes_.data(),tree.nextLevels_.data());
+        checkLaunch("compact size-field layout");
+        tree.codes_.swap(tree.nextCodes_);
+        tree.levels_.swap(tree.nextLevels_);
+        tree.flags_.resizeDiscard(n);
+        tree.flags_.fillBytes(0);
+        tree.state_.resizeDiscard(n);
+    }
+    // OverSet starts from its protected wall/Top layout. Only add the
+    // physical wall field outside the interface band. IBM rechecks layers
+    // after field-driven refinement, just like the static path.
+    for (;;) {
+        tree.state_.fillBytes(1);
+        tree.propagateBalance(field.bvh,&field,level);
+        tree.clearFlags(LeafFresh|LeafPending);
+        if (tree.grid_.overset || !layers) break;
+        const auto n = tree.leafCount();
+        tree.refineLayerView(field.bvh,layers);
+        if (tree.leafCount()==n) break;
+    }
 }
 
 BalanceStats OcTreeData::balance() {

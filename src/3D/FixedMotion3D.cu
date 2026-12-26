@@ -1,4 +1,5 @@
 #include "Rigid.cuh"
+#include "MotionSizing.cuh"
 #include "FixedMotion3D.hpp"
 #include "OctreeNeighbors.cuh"
 #include "Refit.cuh"
@@ -105,10 +106,10 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
         owners.resize(merged.triangles.size(),i);
     }
     owners_.upload(owners);
-    reference_.build(bodies_ == 1 ? bodies.front() : merged, {}, false);
+    reference_.build(bodies_ == 1 ? bodies.front() : merged, {}, false, owners);
     // Region-only refinement starts from the unmarked base grid. The
     // reference pose need not itself be one of the requested frames.
-    if (!adaptive_) refine::applyRefineRegions(tree_, reference_, {region});
+    if (!adaptive_) refine::applyRefineRegions(tree_,reference_,fixedRegions(cfg,tree_.grid(),region));
     seed_ = tree_.locateSeed(cfg.seed);
     const auto n = tree_.leafCount();
     neighbors_.resizeDiscard(6*n);
@@ -133,6 +134,7 @@ OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose) {
 
 OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
     const auto move = prepare(poses,bodies_,motions_);
+    currentField_ = {};
     const auto n = tree_.leafCount();
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
@@ -144,7 +146,10 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
     surface::refitTriangles(bvh, parents_.data(), arrivals_.data(), boxes_.data());
     if (adaptive_) {
         if (invalid_.download().front()) throw std::invalid_argument("wall left adaptive motion envelope");
-        layout_.update(tree_,bvh,config_.level,config_.layers);
+        if (config_.sizing) {
+            currentField_ = movingField(config_,tree_.grid(),reference_.view(),bvh,poses.size()==1,commonField_,field_);
+            layout_.fitField(tree_,currentField_,config_.level,config_.layers);
+        } else layout_.update(tree_,bvh,config_.level,config_.layers);
         const auto count = tree_.leafCount();
         seed_ = tree_.locateSeed(config_.seed);
         std::uint8_t flag;
@@ -165,6 +170,8 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
     const auto invalid = invalid_.download().front();
     if (invalid & 1) throw std::invalid_argument("wall left fixed motion envelope");
     if (invalid & 2) throw std::invalid_argument("moving wall cut the IBM seed cell");
+    if (config_.sizing) currentField_ = movingField(config_,tree_.grid(),reference_.view(),bvh,
+                                                   poses.size()==1,commonField_,field_);
     // A small wall displacement may close a passage far from the seed.
     const auto labels = tree_.labelComponents(nextFlags_.data(), neighbors_.data());
     zones<<<blocks(n),threads>>>(n, labels, nextFlags_.data(), seed_, tree_.zones_.data());
@@ -172,6 +179,12 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
     tree_.flags_.swap(nextFlags_);
     tree_.zonesValid_ = true;
     return tree_.deviceView();
+}
+
+feature::SizeFieldView IbmMotion3D::sizeField() const {
+    tree();
+    if (!currentField_.bvh.triangleCount) throw std::logic_error("no size field for this frame");
+    return currentField_;
 }
 
 const OcTreeData& IbmMotion3D::tree() const {

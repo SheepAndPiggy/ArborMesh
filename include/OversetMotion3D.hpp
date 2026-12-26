@@ -40,6 +40,7 @@ public:
     MotionView updateBodies(std::span<const octree::Pose3D> poses, bool connect = true);
     MotionView deviceView() const;
     const octree::OcTreeData& tree() const;
+    feature::SizeFieldView sizeField() const;
     Background downloadBackground() const;
     std::vector<Block> downloadBlocks() const;
     std::vector<Connection> downloadConnections() const;

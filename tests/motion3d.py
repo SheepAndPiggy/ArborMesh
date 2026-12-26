@@ -21,10 +21,11 @@ def frame(path):
 
 
 def main(folder):
-    app, benchmark, example = sys.argv[1:]
+    app, benchmark, example, sizing = sys.argv[1:]
     subprocess.run([sys.executable, example, folder, '--steps', '8'], check=True)
     wall, poses = folder/'wing.vtu', folder/'poses.txt'
     subprocess.run([benchmark, wall, poses, '6', '1'], check=True)
+    subprocess.run([sizing, wall, '6', '8'], check=True)
     cmd = [app, '--surface', wall, '--motion', poses, '--axis', '0', '0', '2',
            '--pivot', '.25', '0', '0', '--domain', '-1', '-1', '-1', '2', '1', '1',
            '--root', '.5', '.5', '.5', '--level', '6', '--seed', '-.9', '-.9', '-.9',
@@ -55,7 +56,15 @@ def main(folder):
 
     reject('--out', out)
     reject('--out', folder/'axis', '--axis', '0', '0', '0')
-    reject('--out', folder/'size', '--feature-size')
+    for flags in ([], ['--adaptive-motion']):
+        path = folder/('size-adaptive' if flags else 'size-fixed')
+        subprocess.run([*cmd, *flags, '--out', path, '--feature-size', '--gradation', '1.5'], check=True)
+        first_field = frame(path/'frame_0.vtu')
+        assert first_field == frame(path/'frame_8.vtu')
+        assert first_field[b'target_size'] != frame(path/'frame_6.vtu')[b'target_size']
+        targets = list(struct.iter_unpack('<d', first_field[b'target_size']))
+        assert len(targets) == len(first_field[b'level'])
+        assert all(.5/32 <= h <= .5 for (h,) in targets)
     reject('--out', folder/'seed', '--seed', '0', '0', '0')
     poses.write_text('0 0 0 0 0\n0 10 0 0 0\n')
     reject('--out', folder/'invalid')

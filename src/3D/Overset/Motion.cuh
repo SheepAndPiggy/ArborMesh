@@ -56,6 +56,13 @@ struct Motion3D::State {
     octree::OcTreeData tree;
     octree::AdaptiveLayout3D layout;
     surface::SurfaceData interfaces;
+    surface::SurfaceData physical;
+    RefitStorage physicalIndex;
+    DeviceArray<surface::TriangleD> physicalPosed;
+    DeviceArray<unsigned> physicalOwners;
+    std::optional<feature::SizeField> field;
+    feature::SizeFieldView currentField{};
+    bool commonField = false;
     DeviceArray<Tag> tags;
     DeviceArray<surface::TriangleD> posed;
     DeviceArray<unsigned> invalid;
@@ -85,7 +92,7 @@ struct Motion3D::State {
         std::vector<Tag> host;
         std::vector<BoxD> boxes;
         std::vector<uint2> ids;
-        std::vector<unsigned> triangles, vertices;
+        std::vector<unsigned> triangles, vertices, cellOwners;
         for (unsigned b = 0; b < blocks.size(); ++b) {
             const auto& v = blocks[b].volume;
             for (const auto type : v.types) {
@@ -98,15 +105,30 @@ struct Motion3D::State {
             if (blocks.size()>1) {
                 triangles.resize(host.size(),b);
                 vertices.insert(vertices.end(),v.points.size(),b);
+                cellOwners.insert(cellOwners.end(),v.types.size(),b);
             }
             appendVolume(boxes,v);
         }
-        interfaces.build(all,{},false);
-        if (!adaptive) refine::applyRefineRegions(tree,interfaces,{region});
+        interfaces.build(all,{},false,triangles);
+        if (!adaptive) refine::applyRefineRegions(tree,interfaces,octree::fixedRegions(cfg,tree.grid(),region));
+        if (cfg.sizing) {
+            // Top is not a physical wall and must not create artificial gaps.
+            mesh::Geometry real;
+            std::vector<Tag> labels;
+            std::vector<unsigned> owners;
+            for (unsigned i=0; i<blocks.size(); ++i) {
+                appendSurface(real,labels,blocks[i].wall,i+1,false);
+                owners.resize(real.triangles.size(),i);
+            }
+            physical.build(real,{},false,owners);
+            physicalOwners.upload(owners);
+            physicalPosed.resizeDiscard(physical.triangleCount());
+            physicalIndex.init(physical.view());
+        }
         posed.resizeDiscard(interfaces.triangleCount());
         tags.upload(host);
         walls.init(interfaces.view());
-        index = std::make_unique<surface::BoxTree>(boxes);
+        index = std::make_unique<surface::BoxTree>(boxes,cellOwners);
         volume.init(index->view());
         reference = std::make_unique<coverage::Data>(blocks);
         points.resizeDiscard(reference->points.size());
@@ -146,10 +168,23 @@ struct Motion3D::State {
         auto volumes = index->view();
         volumes.boxes = volume.boxes.data();
         if (adaptive) layout.update(tree,bvh,grid.level,grid.layers);
+        if (grid.sizing) {
+            auto wall = physical.view();
+            octree::rigid::moveWall<<<gridSize(physicalPosed.size()),threads>>>(
+                wall,move,grid.envelope,physicalPosed.data(),invalid.data(),transforms,physicalOwners.data(),
+                physical.sortedTriangleIds().data());
+            gpu::check(cudaGetLastError(),"move sizing walls");
+            wall.triangles = physicalPosed.data();
+            wall.boxes = physicalIndex.boxes.data();
+            surface::refitTriangles(wall,physicalIndex.parents.data(),physicalIndex.arrivals.data(),
+                                    physicalIndex.boxes.data());
+            currentField = octree::movingField(grid,tree.grid(),physical.view(),wall,next.size()==1,commonField,field);
+            if (adaptive) layout.fitField(tree,currentField,grid.level,grid.layers);
+        }
         Timings times;
         partition.compute(tree,{bvh,interfaces.sortedTriangleIds().data(),tags.data()},blocks.size(),
                           {grid.seed},{volumes,index->sortedIds(),bounds.data()},
-                          {cells.data(),points.data()},times,!adaptive);
+                          {cells.data(),points.data()},times,!adaptive,grid.sizing.has_value());
         if (partition.active.size()+cells.size() >= UINT32_MAX)
             throw std::length_error("moving OverSet exceeds cell index limit");
         view = {tree.deviceView(),partition.active.data(),partition.selected.data(),
@@ -177,6 +212,11 @@ MotionView Motion3D::updateBodies(std::span<const octree::Pose3D> poses, bool co
 MotionView Motion3D::deviceView() const {
     if (!state_->ready) throw std::logic_error("no completed OverSet frame");
     return state_->view;
+}
+feature::SizeFieldView Motion3D::sizeField() const {
+    deviceView();
+    if (!state_->field) throw std::logic_error("motion sizing is disabled");
+    return state_->currentField;
 }
 const octree::OcTreeData& Motion3D::tree() const {
     deviceView();

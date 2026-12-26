@@ -1,6 +1,7 @@
 #include "MotionDonors.cuh"
 #include "../Rigid.cuh"
 #include "../Refit.cuh"
+#include "../MotionSizing.cuh"
 #include "Overset.hpp"
 #include "Coverage.cuh"
 #include "Probe.cuh"
@@ -405,13 +406,13 @@ struct Partition {
 
     void compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
                  const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
-                 coverage::View elements, Timings& times, bool fixed = false);
+                 coverage::View elements, Timings& times, bool fixed = false, bool refresh = false);
     Background download(const octree::OcTreeData& tree, bool cacheDmhNeighbors) const;
 };
 
 void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
                         const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
-                        coverage::View elements, Timings& times, bool fixed) {
+                        coverage::View elements, Timings& times, bool fixed, bool refresh) {
     StageClock clock;
     ++times.partitions;
     const auto n = tree.leafCount();
@@ -426,7 +427,7 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
     embedded.resizeDiscard(n);
     invalid.fillBytes(0xff);
     indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits.data(), cached ? nullptr : neighbors.data(),
-                                   barriers.data(), invalid.data(), fixed ? tree.deviceFlags() : nullptr);
+                                   barriers.data(), invalid.data(), fixed || refresh ? tree.deviceFlags() : nullptr);
     gpu::check(cudaGetLastError(), "index OverSet leaves");
     const auto conflict = invalid.download()[0];
     if (conflict != UINT32_MAX) {

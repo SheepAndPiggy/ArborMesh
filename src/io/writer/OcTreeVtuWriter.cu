@@ -268,8 +268,10 @@ VtuWriteStats writeLeaves(
     const std::string& path,
     const OcTreeData& tree,
     const std::uint32_t* selected,
-    std::size_t cellCount
+    std::size_t cellCount,
+    const std::vector<double>& targets = {}
 ) {
+    if (!targets.empty() && targets.size() != cellCount) throw std::invalid_argument("wrong target count");
     if (cellCount == 0) {
         throw std::invalid_argument("OcTreeVtuWriter: no cells to write to " + path);
     }
@@ -333,6 +335,10 @@ VtuWriteStats writeLeaves(
         header << "        <DataArray type=\"UInt8\" Name=\"zone\" format=\"appended\" offset=\""
                << blockOffset[6] << "\"/>\n";
     }
+    if (!targets.empty()) {
+        header << "        <DataArray type=\"Float64\" Name=\"target_size\" format=\"appended\" offset=\""
+               << (hasZone ? running : blockOffset[6]) << "\"/>\n";
+    }
     header << "      </CellData>\n"
            << "    </Piece>\n"
            << "  </UnstructuredGrid>\n"
@@ -353,6 +359,7 @@ VtuWriteStats writeLeaves(
     if (hasZone) {
         writeBlock(out, hostZone);
     }
+    if (!targets.empty()) writeBlock(out,targets);
     out << "\n  </AppendedData>\n</VTKFile>\n";
     out.flush();
     if (!out) {
@@ -409,6 +416,11 @@ mesh::VolumeMesh extractLeafMesh(const OcTreeData& tree, const std::uint32_t* se
 
 VtuWriteStats writeVtu(const std::string& path, const OcTreeData& tree) {
     return writeLeaves(path, tree, nullptr, tree.leafCount());
+}
+
+VtuWriteStats writeVtu(const std::string& path, const OcTreeData& tree,
+                       const std::vector<double>& targets) {
+    return writeLeaves(path,tree,nullptr,tree.leafCount(),targets);
 }
 
 VtuWriteStats writeVtuSlice(

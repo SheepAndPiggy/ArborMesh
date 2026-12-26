@@ -34,6 +34,8 @@ class SizeField {
 public:
     SizeField(const surface::SurfaceData& surface, double hMin, double hMax,
               const SizeFieldOptions& options = {});
+    SizeField(surface::LbvhView surface, double hMin, double hMax,
+              const SizeFieldOptions& options = {});
     SizeFieldView view() const noexcept;
     const gpu::DeviceArray<MedialBall>& medialBalls() const noexcept { return balls_; }
     const gpu::DeviceArray<unsigned char>& sharpEdges() const noexcept { return sharpEdges_; }

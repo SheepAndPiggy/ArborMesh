@@ -10,6 +10,8 @@
 #include <cuda_runtime.h>
 
 #include <array>
+#include <algorithm>
+#include <bit>
 #include <cmath>
 #include <unordered_map>
 #include <utility>
@@ -85,6 +87,24 @@ __global__ void computeMortonKeys(
     }
     keys[i] = morton::encode(q[0], q[1], q[2]);
     ids[i] = i;
+}
+
+// Identical reference geometries otherwise interleave in Morton order.
+// Once they move apart almost every node would span both objects.
+__global__ void prependGroup(std::uint64_t* keys, const unsigned* group, unsigned n, unsigned bits) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i < n) keys[i] = (std::uint64_t(group[i]) << (64-bits)) | (keys[i] >> (bits-1));
+}
+
+void groupKeys(gpu::DeviceArray<std::uint64_t>& keys, const std::vector<unsigned>& groups) {
+    if (groups.empty()) return;
+    if (groups.size()!=keys.size()) throw std::invalid_argument("LBVH group count mismatch");
+    const unsigned bits = std::bit_width(*std::max_element(groups.begin(),groups.end()));
+    if (!bits) return;
+    gpu::DeviceArray<unsigned> ids;
+    ids.upload(groups);
+    prependGroup<<<blocksFor(keys.size()),kBlockSize>>>(keys.data(),ids.data(),keys.size(),bits);
+    checkLaunch("group moving Morton keys");
 }
 
 template <typename T>
@@ -419,7 +439,7 @@ void refitBoxes(const BoxTree& tree, const BoxD* bounds, const int* parents, int
     }
 }
 
-BoxTree::BoxTree(const std::vector<BoxD>& bounds) {
+BoxTree::BoxTree(const std::vector<BoxD>& bounds, const std::vector<unsigned>& groups) {
     if (bounds.empty() || bounds.size() > std::numeric_limits<int>::max() / 2) {
         throw std::invalid_argument("BoxTree: invalid number of volume cells");
     }
@@ -432,6 +452,7 @@ BoxTree::BoxTree(const std::vector<BoxD>& bounds) {
     ids_.resizeDiscard(n);
     computeMortonKeys<<<blocksFor(n), kBlockSize>>>(input.data(), n, scene, keys.data(), ids_.data());
     checkLaunch("volume Morton keys");
+    groupKeys(keys,groups);
     thrust::sort_by_key(thrust::device, keys.data(), keys.data() + n, ids_.data());
     buildHierarchy(n, keys, nullptr, input.data(), ids_.data(), boxes_, left_, right_);
 }
@@ -447,7 +468,8 @@ SurfaceData::SurfaceData(const mesh::MeshIR& mesh) {
 void SurfaceData::build(
     const mesh::Geometry& geometry,
     const std::vector<mesh::Vec3d>& cornerNormals,
-    bool computeNormals
+    bool computeNormals,
+    const std::vector<unsigned>& groups
 ) {
     const std::vector<TriangleD> hostTriangles = toTriangles(geometry);
     if (hostTriangles.size() >
@@ -494,6 +516,7 @@ void SurfaceData::build(
         unsorted.data(), n, bounds_, keys.data(), sortedIds_.data()
     );
     checkLaunch("computeMortonKeys");
+    groupKeys(keys,groups);
     thrust::sort_by_key(
         thrust::device, keys.data(), keys.data() + n, sortedIds_.data()
     );

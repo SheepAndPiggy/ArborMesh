@@ -78,7 +78,7 @@ struct LbvhView {
 // Box-only LBVH for volume queries. Leaves reference input boxes by sortedIds().
 class BoxTree {
 public:
-    explicit BoxTree(const std::vector<BoxD>& bounds);
+    explicit BoxTree(const std::vector<BoxD>& bounds, const std::vector<unsigned>& groups = {});
     LbvhView view() const noexcept {
         return {boxes_.data(), left_.data(), right_.data(), nullptr, nullptr, nullptr,
                 static_cast<std::int32_t>(ids_.size())};
@@ -112,7 +112,8 @@ public:
     void build(
         const mesh::Geometry& geometry,
         const std::vector<mesh::Vec3d>& cornerNormals = {},
-        bool computeNormals = true
+        bool computeNormals = true,
+        const std::vector<unsigned>& groups = {}
     );
 
     bool empty() const noexcept {

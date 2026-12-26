@@ -84,6 +84,8 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
 Volume readVolume(const std::filesystem::path& path);
 void writeVtu(const std::filesystem::path& path, const Background& bg,
               const std::vector<Block>& blocks, bool ascii = false);
+void writeVtu(const std::filesystem::path& path, const Background& bg,
+              const std::vector<Block>& blocks, bool ascii, const std::vector<double>& targets);
 void writeTecplot(const std::filesystem::path& path, const Background& bg,
                   const std::vector<Block>& blocks);
 

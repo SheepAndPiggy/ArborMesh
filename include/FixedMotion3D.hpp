@@ -2,6 +2,8 @@
 
 #include "RefineRegion.hpp"
 #include "AdaptiveLayout3D.hpp"
+#include "SizeField.hpp"
+#include <optional>
 #include <span>
 
 namespace octree {
@@ -21,6 +23,7 @@ struct MotionGrid3D {
     Level level;
     Domain envelope; // bounds of all posed walls, before padding
     unsigned layers = 0;
+    std::optional<feature::SizeFieldOptions> sizing = std::nullopt;
 };
 
 void transform(mesh::Geometry& geometry, const Pose3D& pose);
@@ -36,6 +39,7 @@ public:
     OcTreeDeviceView updateBodies(std::span<const Pose3D> poses);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     const OcTreeData& tree() const;
+    feature::SizeFieldView sizeField() const;
 
 private:
     MotionGrid3D config_;
@@ -52,6 +56,9 @@ private:
     std::size_t bodies_;
     gpu::DeviceArray<unsigned> owners_;
     gpu::DeviceArray<rigid::Rigid> motions_;
+    std::optional<feature::SizeField> field_;
+    feature::SizeFieldView currentField_{};
+    bool commonField_ = false;
 };
 
 // Leaf IDs, levels and Morton codes stay fixed in this mode.

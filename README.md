@@ -193,7 +193,7 @@ python3 examples/pitch3d.py pitch3d
 - `--motion` 每行填写 `时间 角度(度) tx ty tz`，时间严格递增，支持空行和 `#` 注释。每帧从原始坐标按右手规则旋转后平移。
 - `--pivot` 为旋转中心，默认原点。`--axis` 为非零旋转轴方向，默认正 z 轴。`--export-every N` 默认 1，始终保存首尾帧。
 - 需要一个始终位于目标流体内的 `--seed`。所有姿态应严格位于计算域内部。程序预加密整个运动范围和邻居层，随后固定单元编号和层级，只更新物面和分区。运动范围较大时会占用更多显存。
-- 此模式默认生成完整二进制 VTU，可按需追加 `--dmh-out 目录`。暂不叠加尺寸场、额外区域、壁距或 OverSet。无 `--motion` 时沿用静态流程。参见 [GPU 接口和逐帧对照](docs/fixed-motion-3d.md)。
+- 此模式默认生成完整二进制 VTU，可按需追加 `--dmh-out 目录`。支持动态尺寸场，暂不叠加额外区域或壁距。无 `--motion` 时沿用静态流程。参见 [GPU 接口和逐帧对照](docs/fixed-motion-3d.md)。
 
 ## 尺寸场与局部加密
 
@@ -227,6 +227,14 @@ python3 examples/pitch3d.py pitch3d
 | 三维球 | `--sphere cx cy cz r L mode` |
 | 三维圆柱 | `--cylinder x0 y0 z0 x1 y1 z1 r L mode`，前六个数为两端面中心 |
 | 三维封闭几何 | `--region-mesh 文件.stl或.vtu L mode`，需闭合且法向朝外 |
+
+## 三维动网格几何尺寸场
+
+在三维 IBM 或 OverSet 运动命令中追加 `--feature-size --gradation 1.5`。可同时使用 `--circle-points`、`--gap-layers`、`--sharp-angle` 和 `--cut-layers`。打开 PVD，用 `target_size` 查看每帧单元中心的几何目标尺寸。尺寸场按当前物面计算，原始近壁体单元的尺寸不变。
+
+- 自适应 IBM 允许按场值降低平缓区域的 CUT 层级。自适应 OverSet 保留物面和 Top 的目标加密带，在此基础上按真实物面尺寸场补充加密。
+- 固定背景按运动包围盒和尺寸梯度下界一次性预留足够的分辨率。场值逐帧变化，拓扑不变。小梯度和长行程可能显著增加预留网格量。
+- 整体刚体复用参考几何的曲率和中轴约束。独立姿态下重新计算物体间隙。详见[几何验证和计时范围](docs/motion-fields-3d.md)。
 
 ## 三维多物体独立运动
 
@@ -304,7 +312,7 @@ python3 examples/overset_pitch3d.py wing
 - **仅生成网格**时去掉 `--donors`，省去供体搜索和表格输出。打开 `wing/frames/motion.pvd`，按 `overset_state` 着色。
 - **需要连接**时保留 `--donors`，每步计算并验证双向供体，只在保存帧写出 `frame_N_donors.csv`。编号对应本帧组合 VTU。每帧的活动单元数都可能变化。
 - **额外写 DMH**时追加 `--dmh-out wing/native`。DMH 独立组装，按所选帧导出。若某帧因供体超限而无法导出，程序停止追加 DMH，继续写完原生 VTU 序列并在最后报告失败。
-- 近壁块支持线性 HEX8 和 TET4，可共用姿态或独立运动。文件格式、角度、旋转中心和采样间隔同三维 IBM。需要一个始终处于公共外流场的种子点。动网格以 `--level` 为壁面与 Top 的目标层级，暂不叠加静态额外层级、尺寸场、局部区域或壁距。壁面与 Top 仍同格时需提高层级。
+- 近壁块支持线性 HEX8 和 TET4，可共用姿态或独立运动。文件格式、角度、旋转中心和采样间隔同三维 IBM。需要一个始终处于公共外流场的种子点。动网格以 `--level` 为壁面与 Top 的目标层级，暂不叠加静态额外层级、局部区域或壁距。壁面与 Top 仍同格时需提高层级。
 
 参见[设备接口、缓存校验与翼型对照](docs/overset-motion-3d.md)。
 

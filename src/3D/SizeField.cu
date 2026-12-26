@@ -66,8 +66,13 @@ __global__ void refitSizes(int n, const int* parent, const int* left, const int*
 
 SizeField::SizeField(const surface::SurfaceData& surface, double hMin, double hMax,
                      const SizeFieldOptions& options)
-    : bvh_(surface.view()), hMin_(hMin), hMax_(hMax), gradient_(options.gradation - 1.) {
-    if (surface.empty() || !(hMin > 0. && hMin <= hMax && std::isfinite(hMax)) ||
+    : SizeField(surface.view(),hMin,hMax,options) {}
+
+SizeField::SizeField(surface::LbvhView surface, double hMin, double hMax,
+                     const SizeFieldOptions& options)
+    : bvh_(surface), hMin_(hMin), hMax_(hMax), gradient_(options.gradation - 1.) {
+    if (surface.triangleCount <= 0 || !surface.triangles || !surface.boxes ||
+        !(hMin > 0. && hMin <= hMax && std::isfinite(hMax)) ||
         !(options.gradation > 1. && std::isfinite(options.gradation)) ||
         !(options.sharpAngleDegrees >= 0. && options.sharpAngleDegrees <= 180.) ||
         !(options.layersPerGap > 0. && std::isfinite(options.layersPerGap)) ||
@@ -75,11 +80,11 @@ SizeField::SizeField(const surface::SurfaceData& surface, double hMin, double hM
         throw std::invalid_argument(
             "SizeField: invalid surface, physical size bounds or feature parameters");
     }
-    const auto n = surface.triangleCount();
+    const auto n = std::size_t(surface.triangleCount);
     balls_.resizeDiscard(2 * n);
     curvatureH_.resizeDiscard(3 * n);
     sharpEdges_.resizeDiscard(n);
-    nodeMin_.resizeDiscard(surface.nodeCount());
+    nodeMin_.resizeDiscard(2*n-1);
     gapH_.resizeDiscard(n);
     gpu::DeviceArray<FaceAdjacency> adjacency(n);
     computeCurvature(bvh_, options.sharpAngleDegrees, options.pointsPerCircle, hMin, hMax,
@@ -88,7 +93,7 @@ SizeField::SizeField(const surface::SurfaceData& surface, double hMin, double hM
     // radius cap derived from hMax would discard valid gap constraints.
     computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data(),
                        adjacency.data(), options.sharpAngleDegrees);
-    gpu::DeviceArray<int> parent(surface.nodeCount()), arrivals(n - 1);
+    gpu::DeviceArray<int> parent(2*n-1), arrivals(n - 1);
     arrivals.fillBytes(0);
     const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
     initLeaves<<<blocks, threads>>>(bvh_.triangleCount, hMax, gapH_.data(), parent.data(), bvh_.left,

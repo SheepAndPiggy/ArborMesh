@@ -411,7 +411,7 @@ Options parse(int argc, char** argv) {
     if (!o.extraWalls.empty() && (!o.independent || nearWall || top || !o.blocks.empty()))
         throw std::invalid_argument("multiple IBM surfaces require --body-motion without OverSet inputs");
     if (!o.motion.empty() && (oversetOptions || o.seeds.size() != 1 ||
-        o.featureSizing || !o.regions.empty() || !o.full || o.parts || o.slice || o.wallDistance ||
+        !o.medialPoints.empty() || !o.regions.empty() || !o.full || o.parts || o.slice || o.wallDistance ||
         o.dat || o.dmh || o.foundationVtu || o.iso)) {
         throw std::invalid_argument("--motion requires one --seed and full VTU, without static refinement options");
     }
@@ -533,6 +533,27 @@ Options parse(int argc, char** argv) {
     return o;
 }
 
+__global__ void sampleTargets(feature::SizeFieldView field, octree::OcTreeDeviceView tree,
+                              overset::MotionView overlap, unsigned n, double* target) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= n) return;
+    double p[3]{};
+    if (overlap.active && i >= overlap.backgroundCount) {
+        const auto cell = overlap.nearCells[i-overlap.backgroundCount];
+        for (int j=0; j<cell.count; ++j) {
+            const auto q = cell[j];
+            p[0] += q.x/cell.count;
+            p[1] += q.y/cell.count;
+            p[2] += q.z/cell.count;
+        }
+    } else {
+        const auto j = overlap.active ? overlap.active[i] : i;
+        const auto box = octree::cellBox(tree.grid,tree.codes[j],tree.levels[j]);
+        for (int a=0; a<3; ++a) p[a] = (box.lo[a]+box.hi[a])*0.5;
+    }
+    target[i] = field.at(p);
+}
+
 int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
               std::vector<mesh::Geometry> walls, std::vector<overset::Block> blocks = {}) {
     namespace fs = std::filesystem;
@@ -589,7 +610,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             include(blocks[i].top.geometry,i);
         }
     }
-    const octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),envelope,o.cutLayers};
+    octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),envelope,o.cutLayers};
+    if (o.featureSizing) grid.sizing = o.sizing;
     std::unique_ptr<octree::IbmMotion3D> ibm;
     std::unique_ptr<overset::Motion3D> overlap;
     if (blocks.empty()) ibm = std::make_unique<octree::IbmMotion3D>(grid,walls,o.adaptive);
@@ -604,6 +626,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     double updates = 0, exports = 0, dmhTime = 0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
+    gpu::DeviceArray<double> targets;
     for (std::size_t i = 0; i < times.size(); ++i) {
         mark = Clock::now();
         const std::span<const octree::Pose3D> frame(poses.data()+i*stride,stride);
@@ -621,11 +644,19 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         const auto file = stem + ".vtu";
         overset::Background bg;
         std::vector<overset::Block> posed;
-        if (ibm) octree::writeVtu((dir/file).string(),ibm->tree());
+        if (o.featureSizing) {
+            targets.resizeDiscard(cells);
+            const auto view = overlap ? overlap->deviceView() : overset::MotionView{};
+            sampleTargets<<<(cells+127)/128,128>>>(ibm ? ibm->sizeField() : overlap->sizeField(),
+                ibm ? ibm->deviceView() : view.tree,view,cells,targets.data());
+            gpu::check(cudaGetLastError(),"sample moving size field");
+        }
+        const auto hostTargets = targets.download();
+        if (ibm) octree::writeVtu((dir/file).string(),ibm->tree(),hostTargets);
         else {
             bg = overlap->downloadBackground();
             posed = overlap->downloadBlocks();
-            overset::writeVtu(dir/file,bg,posed);
+            overset::writeVtu(dir/file,bg,posed,false,hostTargets);
             if (o.donors) overset::writeConnections(dir/(stem+"_donors.csv"),overlap->downloadConnections());
         }
         pvd << "<DataSet timestep=\"" << times[i] << "\" part=\"0\" file=\"" << file << "\"/>\n";
@@ -667,7 +698,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
         block.top = std::move(mesh::SurfaceMesh(paths.top).mesh());
         block.volume = overset::readVolume(paths.volume);
         nearCells += block.volume.types.size();
-        if (!o.featureSizing && !o.wallDistance) continue;
+        if (!o.motion.empty() || (!o.featureSizing && !o.wallDistance)) continue;
         const auto& g = block.wall.geometry;
         const auto& normals = block.wall.attributes.corner_normals;
         auto& merged = walls.attributes.corner_normals;

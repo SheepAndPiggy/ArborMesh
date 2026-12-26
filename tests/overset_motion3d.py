@@ -2,6 +2,7 @@
 import csv
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,16 @@ def run(folder):
                 assert (extra/path.stem/'mesh.dmh').stat().st_size > 0
         for ext in ('.vtu', '_donors.csv'):
             assert (out/('frame_0'+ext)).read_bytes() == (out/('frame_8'+ext)).read_bytes()
+        sized = folder/(mode+'-sized')
+        subprocess.run([*cmd,'--feature-size','--gradation','1.5','--out',sized],check=True)
+        data = (sized/'frame_0.vtu').read_bytes()
+        assert data == (sized/'frame_8.vtu').read_bytes()
+        cells = int(re.search(rb'NumberOfCells="(\d+)"', data[:512])[1])
+        start = data.index(b'_',data.index(b'<AppendedData'))+1
+        pos = start+int(re.search(rb'Name="target_size"[^>]*offset="(\d+)"',data[:start])[1])
+        assert struct.unpack_from('<Q',data,pos)[0] == cells*8
+        sizes = struct.unpack_from(f'<{cells}d',data,pos+8)
+        assert .5/16 <= min(sizes) < max(sizes) <= .5
 
 
 with tempfile.TemporaryDirectory() as directory:

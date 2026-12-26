@@ -89,6 +89,8 @@ include(CTest)
 if(BUILD_TESTING)
     arbormesh_executable(pitch_flow2d tests/PitchFlow2D.cu)
     arbormesh_executable(pitch3d tests/Pitch3D.cpp)
+    arbormesh_executable(motion_field3d_test tests/MotionField3D.cu)
+    add_test(NAME motion_field3d_test COMMAND motion_field3d_test)
     arbormesh_executable(pitch_overset3d tests/PitchOverset3D.cpp)
     arbormesh_executable(flow_field2d_test tests/FlowField2DTest.cu)
     add_test(NAME flow_field2d_test COMMAND flow_field2d_test)
@@ -106,7 +108,7 @@ if(BUILD_TESTING)
             $<TARGET_EXISTS:arbormesh_foundation>)
         add_test(NAME fixed_motion3d_test COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/motion3d.py $<TARGET_FILE:arbormesh3d>
-            $<TARGET_FILE:pitch3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch3d.py)
+            $<TARGET_FILE:pitch3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch3d.py $<TARGET_FILE:motion_field3d_test>)
         add_test(NAME pitch_flow2d COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/flow2d.py
             $<TARGET_FILE:pitch_flow2d> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch2d.py)
         add_test(NAME fixed_motion2d_test COMMAND ${Python3_EXECUTABLE}
