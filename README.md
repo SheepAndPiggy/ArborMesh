@@ -2,7 +2,7 @@
 
 ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性四叉树，三维使用线性八叉树。支持浸入边界法（IBM）、二维和三维静态重叠网格（OverSet）、壁面距离和等值面提取。
 
-二维支持在固定背景上更新刚体运动，见[俯仰算例](#二维固定背景动网格)。
+二维刚体运动可选择[固定背景](#二维固定背景动网格)或[局部自适应](#二维自适应动网格)。
 
 | 想完成的任务 | 命令 | 主要输出 |
 |---|---|---|
@@ -122,6 +122,23 @@ python3 examples/pitch2d.py pitch --steps 64
 - `frame_N_links.csv` 对应当帧 VTU 中的固定单元编号。`steps.csv` 记录更新毫秒数、区域状态改变数、新露出单元数和插值段数，首帧将全部背景单元记为初始化。更新时间不含壁距和文件写出。
 - 程序将所有输入姿态的界面范围预加密到 `--level`，按 `--cut-layers` 扩展并预留一圈邻居。支持 `--wall-distance` 和 `--tecplot`。当前运动模式不叠加特征尺寸场、额外局部加密和中轴输出。无 `--motion` 时仍使用原静态模式。
 - [C++ 更新接口、性能对照及范围限制](docs/moving-mesh.md)。
+
+## 二维自适应动网格
+
+在 `--motion` 后增加 `--adaptive-motion`，即可让局部细网格随物体移动。沿用上节生成的输入文件，分别运行两种方法。
+
+```bash
+./build/arbormesh2d --geometry pitch/wall.xy \
+  --domain -1.5 -1.5 2.5 1.5 --root .25 .25 --level 7 --seed -1 1 \
+  --cut-layers 2 --motion pitch/poses.txt --pivot .25 0 --adaptive-motion --out pitch/local-ibm
+./build/arbormesh2d --overset-block pitch/layers.xy \
+  --domain -1.5 -1.5 2.5 1.5 --root .25 .25 --level 7 --seed -1 1 \
+  --cut-layers 2 --motion pitch/poses.txt --pivot .25 0 --adaptive-motion --out pitch/local-overset
+```
+
+打开 `motion.pvd`，选择 Surface With Edges 并按 `level` 着色。自适应模式的编号可能随帧改变。OverSet 导出时压缩已挖除的背景，`frame_N_links.csv` 必须配合同帧 VTU 使用。每帧自动复核前一帧的供体，重新计算覆盖区间和权重。
+
+`steps.csv` 中的 `leaves` 为挖洞前背景叶数，`cells` 为实际输出数，`splits` 和 `merges` 为相邻帧的四叉树拆分和合并数，`retained` 为位置和层级不变的叶数。`reused_links` 为复核后沿用的供体配对数，`cached_edges` 和 `searched_edges` 分别统计旧配对足以覆盖和需要补查的接收边。首帧无历史数据。查看[基准和 C++ 接口](docs/adaptive-motion-2d.md)。
 
 ## 三维 IBM
 

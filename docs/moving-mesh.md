@@ -1,5 +1,7 @@
 # 二维固定背景动网格与逐帧重建对照
 
+另见[二维局部自适应更新与供体复用](adaptive-motion-2d.md)。本文保留固定背景的原始测试数据。
+
 ## 已实现的更新路径
 
 自 3a384a8 起，二维 IBM 和 OverSet 可通过 [命令行](../README.md#二维固定背景动网格) 或 [FixedMotion2D](../include/FixedMotion2D.hpp) 处理刚体俯仰和平移。三维仍使用静态路径。
