@@ -169,7 +169,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
     if (invalid&1) throw std::invalid_argument("wall left motion envelope");
     if (invalid&2) throw std::invalid_argument("degenerate deformed IBM triangle");
     if (sizing_) currentField_=sizing_->update(config_,tree_.grid(),reference_,bvh,owners_.data(),
-                                              poses.size()==1,parents_.data(),arrivals_.data(),
+                                              poses,parents_.data(),arrivals_.data(),
                                               vertices ? std::span<const unsigned>(vertices->changed)
                                                        : std::span<const unsigned>{});
     if (adaptive_) {

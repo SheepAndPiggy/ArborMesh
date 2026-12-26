@@ -14,18 +14,24 @@ struct MotionSizing {
 
     feature::SizeFieldView update(const MotionGrid3D& cfg, const GridGeometry& grid,
             const surface::SurfaceData& reference, surface::LbvhView posed,
-            const unsigned* owners, bool together, const int* parent, int* arrivals,
+            const unsigned* owners, std::span<const Pose3D> poses, const int* parent, int* arrivals,
             std::span<const unsigned> changed = {}) {
         const auto bulk = grid.maxRootSize();
         const auto minimum=std::ldexp(bulk,1-int(cfg.level));
         const bool deforming=!changed.empty();
-        if (!together || deforming) {
+        if (poses.size()>1 || deforming) {
             common.reset();
             if (!independent || independent->intrinsic.empty()!=deforming) {
                 independent.emplace(reference.view(),counts,owners,reference.sortedTriangleIds().data(),
                                     minimum,bulk,*cfg.sizing,deforming);
             }
-            return independent->advance(posed,parent,arrivals,changed);
+            feature::motion::RigidAxes axes;
+            for (unsigned i=0;i<poses.size() && i<16;++i) {
+                const auto a=poses[i].axis;
+                axes.preserved[i]=poses[i].radians==0. ? 7u :
+                    (!a.y && !a.z ? 1u : !a.x && !a.z ? 2u : !a.x && !a.y ? 4u : 0u);
+            }
+            return independent->advance(posed,parent,arrivals,changed,axes);
         }
         independent.reset();
         if (!common) common.emplace(reference,minimum,bulk,*cfg.sizing);

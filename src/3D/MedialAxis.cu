@@ -536,6 +536,60 @@ __device__ bool wellResolved(const TriangleD& t, const Frame& frame) {
     return scale*edge*fabs(frame.signedInvArea)*DBL_EPSILON < 1.e-10;
 }
 
+// An unbounded ray has no finite witness to recheck. A rigid transform
+// preserves a support plane in exact arithmetic, but rounding can put a
+// coplanar fourth point just above it, creating a very large radius with
+// a small, relevant chord. Record which axis-preserving poses keep every
+// near-plane vertex exactly coincident with the anchor in projection.
+constexpr unsigned sharedOnly=8;
+__device__ unsigned supportDirections(surface::LbvhView tree, int root, int face, const Frame& frame) {
+    const auto& anchor=tree.triangles[face];
+    unsigned along=0, normal=0;
+    for (int k=0;k<3;++k) {
+        if (anchor.v[0][k]==anchor.v[1][k] && anchor.v[0][k]==anchor.v[2][k]) normal|=1u<<k;
+        for (int i=0;i<3;++i) {
+            const auto* a=anchor.v[i];
+            const auto* b=anchor.v[(i+1)%3];
+            if (a[(k+1)%3]==b[(k+1)%3] && a[(k+2)%3]==b[(k+2)%3]) along|=1u<<k;
+        }
+    }
+    const auto& box=tree.boxes[root];
+    double span=0.;
+    for (int k=0;k<3;++k) span=fmax(span,double(box.hi[k])-box.lo[k]);
+    const double guard=1.e-8*span;
+    const double n[]={frame.n.x,frame.n.y,frame.n.z};
+    unsigned mask=sharedOnly|along;
+    int stack[surface::kLbvhStackSize], top=0;
+    stack[top++]=root;
+    while (top && mask) {
+        const int node=stack[--top];
+        const auto& bounds=tree.boxes[node];
+        double high=0;
+        for (int k=0;k<3;++k) {
+            const double x=n[k]<0 ? bounds.lo[k] : bounds.hi[k];
+            high+=n[k]*(x-anchor.v[0][k]);
+        }
+        if (high < -guard) continue;
+        const int t=node-(tree.triangleCount-1);
+        if (t<0) {
+            stack[top++]=tree.left[node];
+            stack[top++]=tree.right[node];
+        } else if (t!=face) {
+            for (const auto& v:tree.triangles[t].v) {
+                if (dot(frame.n,sub(load(v),frame.base)) < -guard) continue;
+                unsigned same=0;
+                for (const auto& a:anchor.v) {
+                    const bool x=v[0]==a[0], y=v[1]==a[1], z=v[2]==a[2];
+                    if (x && y && z) same|=sharedOnly;
+                    same|=unsigned(y && z) | (unsigned(x && z)<<1) | (unsigned(x && y)<<2);
+                }
+                mask &= same;
+            }
+        }
+    }
+    return mask|normal;
+}
+
 __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segment* bodies,
                                 const unsigned* owners, const unsigned* sorted, motion::Self* records) {
     const int face=blockIdx.x*blockDim.x+threadIdx.x;
@@ -551,7 +605,10 @@ __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segme
     }
     const auto best=search<true>(reference,face,frame,Winner{CUDART_INF},cached.root);
     cached.radius=best.radius;
-    if (best.face<0) return;
+    if (best.face<0) {
+        cached.plane={owners[sorted[face]],supportDirections(reference,cached.root,face,frame)};
+        return;
+    }
     if (!(best.radius>0)) {
         cached.count=-1;
         return;
@@ -596,9 +653,13 @@ __global__ void movingKernel(surface::LbvhView bvh, const motion::Segment* bodie
     const auto cached=records ? records[i] : motion::Self{};
     Winner best{CUDART_INF,limits.tieOrder};
     for (int j=0;j<cached.count;++j) best.consider(bvh,cached.faces[j],frame);
-    const bool reuse=records && wellResolved(bvh.triangles[face],frame) &&
-                     (cached.count==0 || (cached.count>0 && best.face>=0 &&
-                     fabs(best.radius-cached.radius)<=1.e-9*cached.radius));
+    bool reuse=records && wellResolved(bvh.triangles[face],frame);
+    if (records && !cached.count) {
+        const auto p=cached.plane;
+        const auto axes=p.owner<16 ? limits.axes.preserved[p.owner] : 0u;
+        reuse &= (p.directions & (axes|sharedOnly))!=0;
+    } else reuse &= cached.count>0 && best.face>=0 &&
+                    fabs(best.radius-cached.radius)<=1.e-9*cached.radius;
     if (reuse) atomicAdd(counts,1u);
     else best=Winner{CUDART_INF,limits.tieOrder};
     // The previous contact is an upper bound only after evaluating it at

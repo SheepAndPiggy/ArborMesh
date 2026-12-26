@@ -169,7 +169,7 @@ void motion::Field::refresh(surface::LbvhView wall, std::span<const unsigned> ch
 }
 
 SizeFieldView motion::Field::advance(surface::LbvhView posed, const int* parents, int* arrivals,
-                                     std::span<const unsigned> changed) {
+                                     std::span<const unsigned> changed, RigidAxes axes) {
     const unsigned n=posed.triangleCount, blocks=(n+threads-1)/threads;
     if (!changed.empty()) refresh(posed,changed);
     counters.fillBytes(0);
@@ -178,7 +178,7 @@ SizeFieldView motion::Field::advance(surface::LbvhView posed, const int* parents
     initLeaves<<<blocks,threads>>>(n,maximum,gap.data(),nullptr,nullptr,nullptr);
     gpu::check(cudaGetLastError(),"initialize dynamic size bounds");
     update(posed,bodies.data(),bodies.size(),intrinsic.data(),witness.data(),adjacency.data(),
-           options.sharpAngleDegrees,{minimum,maximum,options.layersPerGap,gap.data(),tieOrder},counters.data());
+           options.sharpAngleDegrees,{minimum,maximum,options.layersPerGap,gap.data(),tieOrder,axes},counters.data());
     // The geometry refit is complete on this stream. Reuse its hierarchy
     // and arrival counters rather than allocating a second copy.
     if (n>1) gpu::check(cudaMemset(arrivals,0,(n-1)*sizeof(int)),"reset moving size counters");

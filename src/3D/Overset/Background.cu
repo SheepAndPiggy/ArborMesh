@@ -436,7 +436,7 @@ __global__ void packNeighbors(unsigned n, const unsigned* neighbors, unsigned co
 
 struct Partition {
     DeviceArray<coverage::Planes> planes;
-    DeviceArray<Owner> hits;
+    DeviceArray<std::byte> scratch; // owner records, then motion donor workspace
     DeviceArray<unsigned> neighbors, selected, invalid, indices, owners, active;
     DeviceArray<Byte> barriers, state, embedded, localState;
     bool fullFaces = false;
@@ -459,7 +459,8 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
     const auto n=graph.count ? graph.count : total;
     const auto grid = gridSize(n);
     const bool cached = fixed && neighbors.size() == 6*n;
-    hits.resizeDiscard(n);
+    scratch.resizeDiscard(n*sizeof(Owner));
+    auto* hits=reinterpret_cast<Owner*>(scratch.data());
     if (!graph.count) neighbors.resizeDiscard(6*n);
     selected.resizeDiscard(n);
     invalid.resizeDiscard(2);
@@ -474,7 +475,7 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
     auto* work=graph.count ? localState.data() : state.data();
     embedded.resizeDiscard(n);
     invalid.fillBytes(0xff);
-    indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits.data(),
+    indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits,
         cached || graph.count ? nullptr : neighbors.data(),barriers.data(), invalid.data(),
         fixed || refresh ? tree.deviceFlags() : nullptr,graph);
     gpu::check(cudaGetLastError(), "index OverSet leaves");
@@ -495,11 +496,11 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
         labels = components();
         selected.fillBytes(0);
         markSeeds<<<gridSize(seeds.size()), threads>>>(seeds.size(), indices.data(), labels,
-                                                       hits.data(), selected.data(), invalid.data());
+                                                       hits, selected.data(), invalid.data());
         if (!exterior && invalid.download()[0] != UINT32_MAX) {
             throw std::invalid_argument("OverSet seed intersects a wall or Top");
         }
-        classify<<<grid, threads>>>(n, hits.data(), labels, selected.data(), barriers.data(),
+        classify<<<grid, threads>>>(n, hits, labels, selected.data(), barriers.data(),
                                     work, exterior);
         gpu::check(cudaGetLastError(), "classify OverSet background");
     }
@@ -509,11 +510,11 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
     const bool shared=blockCount==1 || graph.separated;
     for (unsigned b=1; b<=(shared ? 1 : blockCount); ++b) {
         if (!shared) {
-            embeddedBarriers<<<grid, threads>>>(n, hits.data(), work, b, barriers.data());
+            embeddedBarriers<<<grid, threads>>>(n, hits, work, b, barriers.data());
             labels = components();
         }
         selected.fillBytes(0);
-        markWallNeighbors<<<grid, threads>>>(n, hits.data(), work, shared ? 0 : b, neighbors.data(),
+        markWallNeighbors<<<grid, threads>>>(n, hits, work, shared ? 0 : b, neighbors.data(),
                                              labels, selected.data(),graph);
         recordEmbedded<<<grid, threads>>>(n, labels, selected.data(), barriers.data(), embedded.data());
         gpu::check(cudaGetLastError(), "identify covered background");
@@ -539,7 +540,7 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
     if (graph.count) owners.fillBytes(0);
     active.resizeDiscard(total);
     invalid.fillBytes(0);
-    finish<<<grid, threads>>>(n, hits.data(), work, embedded.data(), owners.data(), invalid.data(),graph,state.data());
+    finish<<<grid, threads>>>(n, hits, work, embedded.data(), owners.data(), invalid.data(),graph,state.data());
     gpu::check(cudaGetLastError(), "finalize OverSet cells");
     const auto status=invalid.download();
     if (!status[0]) throw std::runtime_error("no Top reachable from fluid seeds");
@@ -650,7 +651,7 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
     Partition partition;
     partition.compute(tree,surfaces,blocks.size(),seeds,cells,elements.view(),times);
     StageClock output;
-    partition.hits.reset();
+    partition.scratch.reset();
     if (!opt.cacheDmhNeighbors) partition.neighbors.reset();
     auto result = partition.download(tree,opt.cacheDmhNeighbors);
     output.record(times.compact);

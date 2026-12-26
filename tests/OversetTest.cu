@@ -280,8 +280,11 @@ void movingBlocks() {
         motion.updateDevice({});
         motion.updateDevice(jump,false);
         verifyView(motion.deviceMesh(),false,false);
+        unsigned direct=0;
         for (const auto& pose : {jump,octree::Pose3D{},octree::Pose3D{}}) {
             const auto view = motion.updateDevice(pose);
+            check(view.interiorFaces<=view.backgroundReceivers,"invalid whole-face donor count");
+            direct+=view.interiorFaces;
             const auto actual = motion.downloadConnections();
             const auto cold = overset::connectivity(motion.tree(),motion.downloadBackground(),motion.downloadBlocks());
             check(view.nearCount == 182 && actual.size() == cold.size(),"mixed moving block count");
@@ -291,6 +294,7 @@ void movingBlocks() {
                       "mixed moving block link");
             }
         }
+        check(direct>0,"mixed block did not exercise whole-face donors");
         check(motion.deviceView().reusedSamples > 0,"repeated pose lost all donors");
         const std::array<octree::Pose3D,2> poses{{
             {{-1.1,0,0},{0,0,1},.12,{-.12,.07,.02}},

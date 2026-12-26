@@ -9,9 +9,15 @@ namespace feature::motion {
 // triangles may share it. Never freeze a single rounded winner at an edge.
 struct Self {
     double radius;
-    int faces[4];
+    struct Support { unsigned owner, directions; };
+    union { int faces[4]; Support plane; };
     int count;
     int root;
+};
+
+// Coordinate directions that stay parallel to their original axes.
+struct RigidAxes {
+    unsigned char preserved[16]{};
 };
 
 struct Segment {
@@ -27,6 +33,7 @@ struct Limits {
     double hMin, hMax, layers;
     double* gap;
     const unsigned* tieOrder = nullptr;
+    RigidAxes axes{};
 #ifdef __CUDACC__
     __device__ void apply(unsigned face, unsigned other, double chord) const {
         const double h=fmax(hMin,fmin(hMax,chord/layers));
@@ -46,7 +53,7 @@ struct Field {
           const unsigned* sorted, double minimum, double maximum, const SizeFieldOptions& options,
           bool deforming);
     SizeFieldView advance(surface::LbvhView posed, const int* parents, int* arrivals,
-                          std::span<const unsigned> changed);
+                          std::span<const unsigned> changed, RigidAxes axes);
     void refresh(surface::LbvhView wall, std::span<const unsigned> changed);
     SizeFieldOptions options;
     double minimum, maximum;

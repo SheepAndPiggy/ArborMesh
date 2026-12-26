@@ -254,7 +254,7 @@ struct Motion3D::State {
             wall.boxes = physicalIndex.boxes.data();
             surface::refitTriangles(wall,physicalIndex.parents.data(),physicalIndex.arrivals.data(),
                                     physicalIndex.boxes.data());
-            currentField = sizing.update(grid,tree.grid(),physical,wall,physicalOwners.data(),next.size()==1,
+            currentField = sizing.update(grid,tree.grid(),physical,wall,physicalOwners.data(),next,
                                          physicalIndex.parents.data(),physicalIndex.arrivals.data(),
                                          deformed ? std::span<const unsigned>(vertices.changed) : std::span<const unsigned>{});
             if (adaptive) layout.fitField(tree,currentField,grid.level,grid.layers);
@@ -280,7 +280,7 @@ struct Motion3D::State {
             // inverse active map, valid up to the next frame.
             connectFrame(*cache,view,neighborsValid ? partition.neighbors.data() : nullptr,
                          volumes,index->sortedIds(),consecutive ? layout.previousStarts() : nullptr,
-                         partition.fullFaces ? LocalGraph{} : graph,partition.owners);
+                         partition.fullFaces ? LocalGraph{} : graph,partition.owners,partition.scratch);
         }
         poses.assign(next.begin(),next.end());
         ready = true;

@@ -263,13 +263,27 @@ __device__ double referenceDistance(Vec3d q, bool tet) {
     return length({fmin(q.x, t), fmin(q.y, t), fmin(q.z, t)});
 }
 
+struct InitialMap {
+    Vec3d p, yz, zx, xy;
+    double inverse, scale, interior;
+};
+
 // Newton inverse with analytic Jacobian. A small world residual alone
 // does not imply that the preimage belongs to the reference element.
-__device__ double inverseError(Cell cell, Vec3d p) {
+__device__ double inverseError(Cell cell, Vec3d p, const InitialMap* start) {
     const Vec3d target = p - cell[0];
     Vec3d q = cell.tet() ? Vec3d{.25,.25,.25} : Vec3d{};
     double scale = 0.0;
-    for (int iteration = 0; iteration < 20; ++iteration) {
+    if (start) {
+        if (!(start->inverse>0.)) return 1.;
+        scale=start->scale;
+        const auto r=target-start->p;
+        const auto step=start->inverse*Vec3d{dot(r,start->yz),dot(r,start->zx),dot(r,start->xy)};
+        if (dot(step,step)<=1.e-24) return scale>0. ? length(r)/scale : 1.;
+        q=q+step;
+        if (!(dot(q,q)<1.e6)) return 1.;
+    }
+    for (int iteration = start ? 1 : 0; iteration < 20; ++iteration) {
         const auto m = mapCell(cell, q);
         const Vec3d yz = cross(m.dy, m.dz);
         const double det = dot(m.dx, yz);
@@ -313,6 +327,7 @@ struct Search {
     surface::LbvhView bvh;
     const uint32_t* sortedIds;
     const Cell* cells;
+    const InitialMap* initial = nullptr;
 };
 
 struct Hit {
@@ -325,7 +340,8 @@ struct Candidates {
     static constexpr unsigned capacity = 16;
     unsigned nodes[capacity], count;
     float clearance;
-    std::uint16_t reused, wholeHole;
+    std::uint8_t reused, wholeHole;
+    std::uint16_t interiorSlot; // 1-based. Zero requires the original per-sample search.
 };
 
 __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
@@ -351,7 +367,9 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
         const auto index = s.sortedIds[node - base];
         const auto cell = s.cells[index];
         if (s.backgroundCount + index == receiver) continue;
-        const double e = inverseError(cell, p);
+        // Keep tetrahedra on the original barycentric path. At shared
+        // edges even a different rounding of the first step can break ties.
+        const double e = inverseError(cell, p, s.initial && cell.count==8 ? s.initial+index : nullptr);
         // A merged block may contain two overlapping shells. Only a true
         // interior match may supply a face from the same block; do not
         // extrapolate across adjacent faces of the receiver itself.

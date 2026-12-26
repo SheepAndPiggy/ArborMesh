@@ -184,6 +184,39 @@ void layerRepair() {
     }
 }
 
+void rotatedCap() {
+    // All vertices lie on one reference support plane, but rotating more
+    // than two rows can move a fourth point a few ulps off a triangle.
+    mesh::Geometry sheet;
+    for (unsigned k=0;k<=6;++k) for (unsigned j=0;j<=4;++j) {
+        sheet.positions.push_back({.004,(int(j)-2)*.00548,.05*(int(k)-3)});
+        if (j && k) {
+            const unsigned i=5*k+j;
+            sheet.triangles.push_back({i-6,i-5,i});
+            sheet.triangles.push_back({i-6,i,i-1});
+        }
+    }
+    MotionGrid3D cfg{{{-1,-1,-1},{1,1,1}},{.5,.5,.5},{-.9,-.9,-.9},8,
+                     {{-.7,-.7,-.5},{.7,.7,.5}},0,feature::SizeFieldOptions{20,4,1.5,45}};
+    IbmMotion3D motion(cfg,std::array{sheet,sheet},true);
+    bool sawGrazing=false;
+    for (const double angle : {0.,.047,.1,-.047,.19,0.}) {
+        std::array<Pose3D,2> poses{{{{.25,0,0},{0,0,1},angle,{.024,-.44,0}},
+                                    {{0,0,0},{1,2,3},-angle,{0,.46,0}}}};
+        motion.updateBodies(poses);
+        const auto v=motion.sizeField();
+        const feature::SizeField full(v.bvh,v.hMin,v.hMax,*cfg.sizing);
+        std::vector<double> a(v.bvh.triangleCount),b(a.size());
+        gpu::check(cudaMemcpy(a.data(),v.gapH,a.size()*sizeof(double),cudaMemcpyDeviceToHost),"cap sizing");
+        gpu::check(cudaMemcpy(b.data(),full.view().gapH,b.size()*sizeof(double),cudaMemcpyDeviceToHost),"cold cap");
+        for (unsigned i=0;i<a.size();++i)
+            check(std::abs(a[i]-b[i])<1.e-10,"stale support-plane constraint");
+        for (const auto& ball:full.medialBalls().download())
+            sawGrazing |= ball.radius>1.e8 && ball.contactDistance<.1;
+    }
+    check(sawGrazing,"missing grazing cap fixture");
+}
+
 void pitch(const mesh::Geometry& wall, unsigned level, unsigned steps) {
     std::vector<Pose3D> poses;
     for (unsigned i=0; i<=steps; ++i) {
@@ -241,6 +274,7 @@ int main(int argc, char** argv) {
         changingCompetitor();
         grazingWitness();
         layerRepair();
+        rotatedCap();
         vertexInput();
         if (argc==4) {
             const auto level = std::stoul(argv[2]), steps = std::stoul(argv[3]);

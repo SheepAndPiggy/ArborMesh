@@ -178,7 +178,7 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
     std::unique_ptr<overset::Motion3D> ov;
     if (ibm) im=std::make_unique<octree::IbmMotion3D>(grid,std::array{wall,wall},adaptive);
     else ov=std::make_unique<overset::Motion3D>(grid,std::vector{block,block},adaptive);
-    if (repeats>0) std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves,iterations,residual\n";
+    if (repeats>0) std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves,iterations,residual,background_receivers,interior_faces\n";
     if (repeats<0) {
         std::cout<<"frame,rays,reused_self,previous_bounds,searched,max_gap_delta,max_curvature_delta";
         if (ibm && adaptive) std::cout<<",leaves,resorted_leaves,resorted_equal,changed_witnesses,radius_delta,chord_delta";
@@ -228,14 +228,14 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
                 if (gap>1e-10 || curve>1e-10) throw std::runtime_error("twin field mismatch");
                 if (ibm && adaptive) auditTree(grid,*im,full,i);
                 std::cout<<'\n';
-                if (flex && !ibm) {
+                if (!ibm) {
                     const auto actual=ov->downloadConnections();
                     const auto expected=overset::connectivity(ov->tree(),ov->downloadBackground(),ov->downloadBlocks());
-                    if (actual.size()!=expected.size()) throw std::runtime_error("flex link count");
+                    if (actual.size()!=expected.size()) throw std::runtime_error("twin link count");
                     for (std::size_t k=0;k<actual.size();++k)
                         if (actual[k].receiver.cell!=expected[k].receiver.cell ||
                             actual[k].receiver.side!=expected[k].receiver.side || actual[k].donor!=expected[k].donor)
-                            throw std::runtime_error("flex donor mismatch");
+                            throw std::runtime_error("twin donor mismatch");
                 }
 #endif
             } else if (!repeats) {
@@ -251,14 +251,18 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
             } else if (r) {
                 std::size_t partition=t.count;
                 unsigned iterations=0;
+                unsigned receivers=0,interior=0;
                 double residual=0;
 #ifndef TWIN_BASELINE
                 partition=ibm ? im->partitionLeafCount() : v.partitionLeaves;
                 iterations=v.displacementIterations;
                 residual=v.displacementResidual;
+                receivers=v.backgroundReceivers;
+                interior=v.interiorFaces;
 #endif
                 std::cout<<r<<','<<i<<','<<ms<<','<<t.count<<','<<(ibm?t.count:v.backgroundCount+v.nearCount)
-                         <<','<<v.linkCount<<','<<live<<','<<peak<<','<<partition<<','<<iterations<<','<<residual<<'\n';
+                         <<','<<v.linkCount<<','<<live<<','<<peak<<','<<partition<<','<<iterations<<','<<residual
+                         <<','<<receivers<<','<<interior<<'\n';
             }
         }
     }
