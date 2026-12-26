@@ -15,7 +15,7 @@ __device__ double maximum(Vec3d p) { return fmax(fabs(p.x),fmax(fabs(p.y),fabs(p
 // a first Newton iterate at least 2e inside the cube stays inside:
 // its next correction is <= e/(1-3e), then decreases quadratically.
 // Leave extra room for roundoff and skip poorly scaled elements.
-__device__ double interiorLimit(Cell cell, const InitialMap& m) {
+__device__ double interiorLimit(Cell cell, InitialMap& m) {
     if (cell.count!=8 || !(m.inverse>0 && isfinite(m.inverse) && m.scale>0 && isfinite(m.scale))) return 0;
     const auto rowNorm=[](Vec3d d){ return fabs(d.x)+fabs(d.y)+fabs(d.z); };
     const double norm=m.inverse*fmax(rowNorm(m.yz),fmax(rowNorm(m.zx),rowNorm(m.xy)));
@@ -31,6 +31,11 @@ __device__ double interiorLimit(Cell cell, const InitialMap& m) {
         error=fmax(error,maximum(q-corner));
     }
     if (!(norm*span<16 && norm*maximum(origin)<1.e6 && error<.03)) return 0;
+    // A strict inverse lies in [-a,a]^3. The sum of absolute trilinear
+    // weights there is at most a^3. Include the permitted world residual
+    // transformed by the inverse centre Jacobian, plus rounding allowance.
+    constexpr double a=1.+kStrict;
+    m.strictExtent=a+a*a*a*error+kStrict*norm*m.scale+1.e-5;
     return 1.-2.*error-1.e-5;
 }
 
@@ -43,7 +48,7 @@ __global__ void seedNewton(const Cell* cells, unsigned count, InitialMap* initia
     const auto yz=cross(m.dy,m.dz);
     const double d=dot(m.dx,yz);
     InitialMap value{m.p,yz,cross(m.dz,m.dx),cross(m.dx,m.dy),d>0. && isfinite(d) ? 1./d : 0.,
-                     2.*length(m.p),0.};
+                     2.*length(m.p),0.,0.};
     value.interior=interiorLimit(cell,value);
     initial[i]=value;
 }
@@ -123,6 +128,7 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
     Candidates list{};
     list.wholeHole=wholeHole;
     list.clearance = CUDART_INF_F;
+    double padding=h*.5;
     while (depth) {
         const int node = stack[--depth];
         const auto box = s.bvh.boxes[node];
@@ -131,18 +137,20 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
             gap = fmax(gap,__dsub_rd(box.lo[d],slab.hi[d]));
             gap = fmax(gap,__dsub_rd(slab.lo[d],box.hi[d]));
         }
-        if (gap > h*.5) {
+        if (gap > padding) {
             list.clearance = fminf(list.clearance,__double2float_rd(gap));
         } else if (node < base) {
             stack[depth++] = s.bvh.left[node];
             stack[depth++] = s.bvh.right[node];
-        } else if (list.count == Candidates::capacity) {
-            // A crowded face uses the original unbounded per-sample search.
-            ++list.count;
-            list.clearance = 0;
-            break;
-        } else {
-            list.nodes[list.count++] = node;
+        } else if (!list.append(node)) {
+            // First retry the actual slab without any reuse margin.
+            // If it still does not fit, volumeDonor traverses the BVH.
+            if (!(padding>0)) break;
+            padding=0;
+            list.count=0;
+            list.clearance=CUDART_INF_F;
+            stack[0]=0;
+            depth=1;
         }
     }
     current[i] = list;
@@ -152,61 +160,96 @@ __global__ void checkWholeFaces(Search s, const ReceiverKey* keys, unsigned n, C
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     auto& list=lists[i];
-    if (!list.wholeHole || list.count>Candidates::capacity) return;
+    if (!list.wholeHole || !list.valid()) return;
     const ReceiverKey key=keys[i];
     constexpr int normal[] = {4,2,1,3,0,5};
     const auto box=probeSlab(s.tree.grid,key,normal[key.side]);
     const auto query=surface::toBoxF(box);
-    int found=-1;
-    for (unsigned k=0;k<list.count;++k) {
-        if (!surface::overlaps(s.bvh.boxes[list.nodes[k]],query)) continue;
-        if (found>=0) return;
-        found=k;
-    }
-    if (found<0) return;
-    const auto cell=s.sortedIds[list.nodes[found]-(s.bvh.triangleCount-1)];
-    const auto& m=s.initial[cell];
-    if (m.interior<=0) return;
     const Vec3d lo{box.lo[0],box.lo[1],box.lo[2]},hi{box.hi[0],box.hi[1],box.hi[2]};
     const auto half=.5*(hi-lo);
-    const auto r=lo-s.cells[cell][0]+half-m.p;
-    const auto safe=[&](Vec3d row){
-        const double extent=fabs(row.x)*half.x+fabs(row.y)*half.y+fabs(row.z)*half.z;
-        return m.inverse*(fabs(dot(row,r))+extent)<m.interior;
-    };
-    if (safe(m.yz) && safe(m.zx) && safe(m.xy)) list.interiorSlot=unsigned(found)+1;
+    unsigned found=0;
+    for (unsigned k=0;k<list.count;++k) {
+        const auto node=list.node(k);
+        if (!surface::overlaps(s.bvh.boxes[node],query)) continue;
+        const auto cell=s.sortedIds[node-(s.bvh.triangleCount-1)];
+        const auto& m=s.initial[cell];
+        if (!(m.interior>0.)) return;
+        const auto r=lo-s.cells[cell][0]+half-m.p;
+        double upper=0.,lower=0.;
+        const auto axis=[&](Vec3d row){
+            const double extent=fabs(row.x)*half.x+fabs(row.y)*half.y+fabs(row.z)*half.z;
+            const auto d=fabs(dot(row,r));
+            upper=fmax(upper,d+extent);
+            lower=fmax(lower,d-extent);
+        };
+        axis(m.yz); axis(m.zx); axis(m.xy);
+        if (m.inverse*lower>m.strictExtent) continue;
+        if (found || !(m.inverse*upper<m.interior)) return;
+        found=k+1;
+    }
+    list.interiorSlot=found;
 }
 
-__global__ void updateSamples(Search s, const Face* faces, unsigned first, unsigned count, unsigned background,
+// Compact only the unresolved rows. The unused prefix of the donor
+// pool holds this permutation. Single-link rows store their donor directly.
+__global__ void selectRows(Search s, const Candidates* lists, unsigned n, unsigned background,
+                           unsigned* active, unsigned* starts, std::uint64_t* lengths,
+                           unsigned* counters) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=n) return;
+    if (!i) lengths[n]=0;
+    if (i<background && lists[i].interiorSlot) {
+        const auto& list=lists[i];
+        const unsigned leaf=list.node(list.interiorSlot-1)-(s.bvh.triangleCount-1);
+        starts[i]=s.backgroundCount+s.sortedIds[leaf];
+        lengths[i]=1;
+        if (list.reused) atomicAdd(counters+1,kSamples);
+    } else active[atomicAdd(counters+4,1u)]=i;
+}
+
+constexpr unsigned sampleThreads=128;
+
+__global__ void updateSamples(Search s, const Face* faces, const unsigned* active, unsigned count, unsigned background,
                               const Candidates* lists, const unsigned* old, unsigned prior,
                               unsigned* next, Hit* hits, unsigned* counters, const std::uint64_t* previous) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    const auto f = first+i/kSamples, k = i%kSamples;
-    if (f >= first+count) return;
-    if (f < background) {
+    const unsigned f=i/kSamples<count ? active[i/kSamples] : kMissing, k=i%kSamples;
+    // Each thread can defer at most one hit. Preserve the original slot
+    // and mixed-face evidence regardless of the order of queue writes.
+    struct Pending { double x,y,z; unsigned slot,holeBit; };
+    __shared__ Pending queue[sampleThreads];
+    __shared__ unsigned size;
+    if (!threadIdx.x) size=0;
+    __syncthreads();
+    if (f<background) {
         const auto& list=lists[f];
-        if (list.interiorSlot) {
-            if (!k) {
-                atomicAdd(counters+4,1u);
-                if (list.reused) atomicAdd(counters+1,kSamples);
-            }
-            const unsigned leaf=list.nodes[list.interiorSlot-1]-(s.bvh.triangleCount-1);
-            hits[i]={s.backgroundCount+s.sortedIds[leaf],true};
-            return;
+        if (!s.initial || !list.valid()) {
+            hits[i]=sampleDonor(s,faces[f],k,nullptr,lists+f,counters+1);
+        } else {
+            Vec3d point;
+            const auto hit=sampleDonor(s,faces[f],k,nullptr,lists+f,counters+1,&point);
+            if (hit.id!=kMissing) hits[i]=hit;
+            else queue[atomicAdd(&size,1u)]={point.x,point.y,point.z,i,hit.holeBit};
         }
-        hits[i] = sampleDonor(s,faces[f],k,nullptr,lists+f,counters+1);
-        return;
+    } else if (f!=kMissing) {
+        const auto j = (f-background)*kSamples+k;
+        unsigned hint = prior ? old[j] : kMissing;
+        if (previous && hint != kMissing) hint = previous[hint];
+        hits[i] = sampleDonor(s,faces[f],k,&hint,nullptr,counters+1);
+        next[j] = hits[i].id >= s.backgroundCount ? kMissing : hint;
     }
-    const auto j = (f-background)*kSamples+k;
-    unsigned hint = prior ? old[j] : kMissing;
-    if (previous && hint != kMissing) hint = previous[hint];
-    hits[i] = sampleDonor(s,faces[f],k,&hint,nullptr,counters+1);
-    next[j] = hits[i].id >= s.backgroundCount ? kMissing : hint;
+    __syncthreads();
+    if (threadIdx.x<size) {
+        const auto job=queue[threadIdx.x];
+        auto hit=volumeDonor(s,{job.x,job.y,job.z},kMissing,lists+active[job.slot/kSamples]);
+        hit.holeBit=job.holeBit;
+        hits[job.slot]=hit;
+    }
 }
 
 // One thread per receiver. Mirror the strict/relaxed and mixed quadrant
 // checks of the static path, then sort a unique row directly in hit storage.
-__global__ void reduceFaces(unsigned first, unsigned count, Hit* hits, std::uint64_t* offsets,
+__global__ void reduceFaces(const unsigned* active, unsigned count, Hit* hits, std::uint64_t* offsets,
                             unsigned* counters, unsigned* starts, unsigned* ids, unsigned capacity) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
@@ -232,13 +275,19 @@ __global__ void reduceFaces(unsigned first, unsigned count, Hit* hits, std::uint
         row[k].id = h.id;
         ++n;
     }
-    if (!n || (mixed && occupied != holes)) atomicMin(counters+2,first+i);
-    offsets[first+i] = n;
-    if (!i) offsets[first+count] = 0;
+    const unsigned f=active[i];
+    if (!n || (mixed && occupied != holes)) atomicMin(counters+2,f);
+    offsets[f] = n;
     // The temporary pool is unordered. Offsets below restore the exact
     // receiver order without keeping all raw samples for the whole grid.
+    if (n==1) {
+        starts[f]=row[0].id;
+        return;
+    }
+    if (!n) return;
     const unsigned start=atomicAdd(counters+3,unsigned(n));
-    starts[first+i]=start;
+    atomicAdd(counters+5,unsigned(n-1));
+    starts[f]=start;
     if (start+n<=capacity) {
         for (int j=0; j<n; ++j) ids[start+j]=row[j].id;
     }
@@ -248,6 +297,10 @@ __global__ void emitLinks(const Face* faces, unsigned count, const std::uint64_t
                           const unsigned* starts, const unsigned* ids, Connection* links) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
+    if (offsets[i+1]-offsets[i]==1) {
+        links[offsets[i]]={faces[i],starts[i]};
+        return;
+    }
     for (auto j = offsets[i]; j < offsets[i+1]; ++j) {
         links[j] = {faces[i],ids[starts[i]+(j-offsets[i])]};
     }
@@ -260,6 +313,8 @@ struct DonorCache {
     gpu::DeviceArray<unsigned> hints, nextHints;
     gpu::DeviceArray<Candidates> lists, nextLists;
     gpu::DeviceArray<surface::BoxF> boxes;
+    // Counters in order: box motion, reused samples, first missing
+    // receiver, pooled donor IDs, unresolved rows, links beyond one per row.
     gpu::DeviceArray<unsigned> counters, starts, ids;
     gpu::DeviceArray<std::uint64_t> offsets;
     gpu::DeviceArray<Connection> links;
@@ -279,7 +334,7 @@ std::shared_ptr<DonorCache> makeDonorCache(const std::vector<Block>& blocks, con
         if (blocks[i].volume.types[f.cell-(i ? ends[i-1] : 0)] == 10) cache->padding += kSamples-kTetSamples;
     }
     cache->boxes.resizeDiscard(view.nearCount);
-    cache->counters.resizeDiscard(5);
+    cache->counters.resizeDiscard(6);
     cache->counters.fillBytes(0xff);
     checkJacobians<<<(view.nearCount+127)/128,128>>>(view.nearCells,view.nearCount,cache->counters.data());
     gpu::check(cudaGetLastError(),"check moving near-wall cells");
@@ -318,7 +373,7 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     c.nextKeys.resizeDiscard(r.background);
     c.nextHints.resizeDiscard(r.top.size()*kSamples);
     c.starts.resizeDiscard(count);
-    c.ids.resizeDiscard(std::max<std::size_t>(4ull*count,c.ids.size()));
+    c.ids.resizeDiscard(std::max<std::size_t>(2ull*count,c.ids.size()));
     c.offsets.resizeDiscard(count+1);
     c.counters.fillBytes(0);
     gpu::check(cudaMemset(c.counters.data()+2,0xff,sizeof(unsigned)),"reset missing receivers");
@@ -335,20 +390,30 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     }
     std::vector<unsigned> counters;
     for (;;) {
-        for (unsigned first=0; first<count; first+=batch) {
-            const auto n=std::min(batch,count-first);
-            updateSamples<<<(n*kSamples+127)/128,128>>>(search,r.faces.data(),first,n,r.background,
+        // The first pending entries hold the work list. The remaining
+        // entries hold only multi-donor rows, indexed from that boundary.
+        selectRows<<<(count+127)/128,128>>>(search,c.nextLists.data(),count,r.background,c.ids.data(),
+                                           c.starts.data(),c.offsets.data(),c.counters.data());
+        gpu::check(cudaGetLastError(),"compact unresolved receiver rows");
+        unsigned pending;
+        gpu::check(cudaMemcpy(&pending,c.counters.data()+4,sizeof(unsigned),cudaMemcpyDeviceToHost),
+                   "read unresolved receiver count");
+        for (unsigned first=0; first<pending; first+=batch) {
+            const auto n=std::min(batch,pending-first);
+            const auto* active=c.ids.data()+first;
+            updateSamples<<<(n*kSamples+sampleThreads-1)/sampleThreads,sampleThreads>>>(
+                search,r.faces.data(),active,n,r.background,
                 c.nextLists.data(),c.hints.data(),prior,c.nextHints.data(),hits,c.counters.data(),previous);
             gpu::check(cudaGetLastError(),"incremental donor search");
-            reduceFaces<<<(n+127)/128,128>>>(first,n,hits,c.offsets.data(),c.counters.data(),
-                c.starts.data(),c.ids.data(),c.ids.size());
+            reduceFaces<<<(n+127)/128,128>>>(active,n,hits,c.offsets.data(),c.counters.data(),
+                c.starts.data(),c.ids.data()+pending,std::min<std::size_t>(samples,c.ids.size()-pending));
             gpu::check(cudaGetLastError(),"check moving receivers");
         }
         counters=c.counters.download();
-        if (counters[2]!=kMissing || counters[3]<=c.ids.size()) break;
+        if (counters[2]!=kMissing || counters[3]<=c.ids.size()-pending) break;
         // Dense donor fans can exceed the initial estimate. Grow to the
         // measured total and replay with the same unmodified input hints.
-        c.ids.resizeDiscard(std::min<std::size_t>(samples,counters[3]+counters[3]/8ull));
+        c.ids.resizeDiscard(pending+std::min<std::size_t>(samples,counters[3]+counters[3]/8ull));
         c.counters.fillBytes(0);
         gpu::check(cudaMemset(c.counters.data()+2,0xff,sizeof(unsigned)),"reset donor retry");
     }
@@ -360,9 +425,9 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     }
     auto* offsets = c.offsets.data();
     thrust::exclusive_scan(thrust::device,offsets,offsets+count+1,offsets);
-    const auto total=counters[3];
+    const auto total=count+counters[5];
     c.links.resizeDiscard(total);
-    emitLinks<<<(count+127)/128,128>>>(r.faces.data(),count,offsets,c.starts.data(),c.ids.data(),c.links.data());
+    emitLinks<<<(count+127)/128,128>>>(r.faces.data(),count,offsets,c.starts.data(),c.ids.data()+counters[4],c.links.data());
     gpu::check(cudaGetLastError(),"pack moving donor links");
     c.keys.swap(c.nextKeys);
     c.lists.swap(c.nextLists);
@@ -372,7 +437,7 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     view.linkCount = total;
     view.reusedSamples = counters[1];
     view.totalSamples = samples-c.padding;
-    view.interiorFaces = counters[4];
+    view.interiorFaces = count-counters[4];
     view.compact = compact.data();
     view.receiverOffsets = r.offsets.data();
     view.receiverMasks = r.masks.data();

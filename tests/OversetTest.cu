@@ -1,6 +1,7 @@
 #include "Overset.hpp"
 #include "OversetMotion3D.hpp"
 #include "DeviceMesh3D.hpp"
+#include "../src/3D/Overset/MotionDonors.cuh"
 #ifdef ARBORMESH_FOUNDATION_EXPORT
 #include "dmx_mesh_api.h"
 #include "ExportDmh.hpp"
@@ -256,6 +257,21 @@ void verifyRepair() {
     check(receivers.size() == 6*26*26 + 4*54, "lost receiver faces during repair");
 }
 #endif
+
+void candidateRanges() {
+    overset::Candidates list{};
+    list.clearance=1;
+    check(list.append(100000) && list.append(100000-65535) &&
+          list.node(0)==100000 && list.node(1)==100000-65535,"candidate offset limit");
+    check(!list.append(100000-65536) && !list.valid() && !list.clearance,
+          "candidate distance overflow retained a partial list");
+    list={};
+    for (unsigned k=0;k<list.capacity;++k)
+        check(list.append(1000-k) && list.node(k)==1000-k,"candidate order");
+    check(!list.append(900) && !list.valid(),"candidate count overflow");
+    list={};
+    check(list.append(1) && !list.append(2) && !list.valid(),"candidate offset underflow");
+}
 
 void movingBlocks() {
     auto left = shell(-1.1), right = shell(1.1);
@@ -678,6 +694,7 @@ int main() {
         verifyRegion();
         verifyDonorClearance();
         verifyWarpedTop();
+        candidateRanges();
         movingBlocks();
         changingWindows();
         movingOwnership();

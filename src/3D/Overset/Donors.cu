@@ -265,7 +265,7 @@ __device__ double referenceDistance(Vec3d q, bool tet) {
 
 struct InitialMap {
     Vec3d p, yz, zx, xy;
-    double inverse, scale, interior;
+    double inverse, scale, interior, strictExtent;
 };
 
 // Newton inverse with analytic Jacobian. A small world residual alone
@@ -336,13 +336,27 @@ struct Hit {
     std::uint16_t holeBit = 0; // background sample facing a removed quadrant
 };
 
-struct Candidates {
-    static constexpr unsigned capacity = 16;
-    unsigned nodes[capacity], count;
-    float clearance;
-    std::uint8_t reused, wholeHole;
-    std::uint16_t interiorSlot; // 1-based. Zero requires the original per-sample search.
-};
+// Even when a whole face cannot be classified together, a sample can
+// have exactly one guaranteed strict donor. Any ambiguity keeps the
+// original inverse errors, strict/relaxed tests and deterministic ties.
+__device__ unsigned singleInterior(const Search& s, Vec3d p, const Candidates& list) {
+    const double xyz[]={p.x,p.y,p.z};
+    const int base=s.bvh.triangleCount-1;
+    unsigned found=kMissing;
+    for (unsigned i=0;i<list.count;++i) {
+        const auto node=list.node(i);
+        if (surface::boxDistanceSq(s.bvh.boxes[node],xyz)>0.) continue;
+        const auto index=s.sortedIds[node-base];
+        const auto& m=s.initial[index];
+        if (!(m.interior>0.)) return kMissing;
+        const auto r=p-s.cells[index][0]-m.p;
+        const double q=m.inverse*fmax(fabs(dot(r,m.yz)),fmax(fabs(dot(r,m.zx)),fabs(dot(r,m.xy))));
+        if (q>m.strictExtent) continue;
+        if (found!=kMissing || !(q<m.interior)) return kMissing;
+        found=s.backgroundCount+index;
+    }
+    return found;
+}
 
 __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
                            const Candidates* list = nullptr) {
@@ -353,11 +367,11 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
     int top = 0;
     stack[top++] = 0;
     const int base = s.bvh.triangleCount - 1;
-    const bool useList = list && list->count <= Candidates::capacity;
+    const bool useList = list && list->valid();
     if (useList) top = list->count;
     while (top) {
         --top;
-        const int node = useList ? int(list->nodes[top]) : stack[top];
+        const int node = useList ? int(list->node(top)) : stack[top];
         if (surface::boxDistanceSq(s.bvh.boxes[node],xyz) > 0.0) continue;
         if (node < base) {
             stack[top++] = s.bvh.left[node];
@@ -384,8 +398,11 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
     return {best, error < kStrict};
 }
 
+// With deferred set, return a missing ID and the original world point
+// for background samples which still need the full inverse search.
 __device__ Hit sampleDonor(const Search& s, Face face, int i, unsigned* hint = nullptr,
-                           const Candidates* list = nullptr, unsigned* reused = nullptr) {
+                           const Candidates* list = nullptr, unsigned* reused = nullptr,
+                           Vec3d* deferred = nullptr) {
     const auto& grid = s.tree.grid;
     if (face.cell < s.backgroundCount) {
         const auto leaf = s.leaves[face.cell];
@@ -416,7 +433,12 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i, unsigned* hint = n
                                          (1.0 + q.y) * (hi.y - lo.y),
                                          (1.0 + q.z) * (hi.z - lo.z)};
         if (list && list->reused) atomicAdd(reused,1u);
-        auto hit = volumeDonor(s,p,kMissing,list);
+        Hit hit;
+        if (deferred) {
+            *deferred=p;
+            const auto id=singleInterior(s,p,*list);
+            hit={id,id!=kMissing};
+        } else hit=volumeDonor(s,p,kMissing,list);
         // A sample on a quadrant boundary can find a donor belonging only
         // to the adjacent quadrant. Keep the link but require interior evidence.
         if (sample.x != 0 && sample.y != 0) hit.holeBit = 1u << quadrant;
