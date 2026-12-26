@@ -26,6 +26,7 @@ void prepare(surface::LbvhView reference, Segment* bodies, unsigned count, const
 struct Limits {
     double hMin, hMax, layers;
     double* gap;
+    const unsigned* tieOrder = nullptr;
 #ifdef __CUDACC__
     __device__ void apply(unsigned face, unsigned other, double chord) const {
         const double h=fmax(hMin,fmin(hMax,chord/layers));
@@ -49,6 +50,7 @@ struct Field {
     void refresh(surface::LbvhView wall, std::span<const unsigned> changed);
     SizeFieldOptions options;
     double minimum, maximum;
+    const unsigned* tieOrder;
     std::vector<Segment> segments;
     gpu::DeviceArray<FaceAdjacency> adjacency;
     gpu::DeviceArray<Self> intrinsic;

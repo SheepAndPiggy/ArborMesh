@@ -68,11 +68,14 @@ __global__ void refitSizes(int n, const int* parent, const int* left, const int*
 
 SizeField::SizeField(const surface::SurfaceData& surface, double hMin, double hMax,
                      const SizeFieldOptions& options)
-    : SizeField(surface.view(),hMin,hMax,options) {}
+    : SizeField(surface.view(),hMin,hMax,options,surface.sortedTriangleIds().data()) {}
 
 SizeField::SizeField(surface::LbvhView surface, double hMin, double hMax,
-                     const SizeFieldOptions& options)
-    : bvh_(surface), hMin_(hMin), hMax_(hMax), gradient_(options.gradation - 1.) {
+                     const SizeFieldOptions& options, const unsigned* inputIds)
+    : bvh_(surface), hMin_(hMin), hMax_(hMax), gradient_(options.gradation - 1.),
+      tieOrder_(options.stableContacts ? inputIds : nullptr) {
+    if (options.stableContacts && !tieOrder_)
+        throw std::invalid_argument("stable contacts require input triangle indices");
     if (surface.triangleCount <= 0 || !surface.triangles || !surface.boxes ||
         !(hMin > 0. && hMin <= hMax && std::isfinite(hMax)) ||
         !(options.gradation > 1. && std::isfinite(options.gradation)) ||
@@ -94,7 +97,7 @@ SizeField::SizeField(surface::LbvhView surface, double hMin, double hMax,
     // A short chord can belong to an arbitrarily large tangent ball. A
     // radius cap derived from hMax would discard valid gap constraints.
     computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data(),
-                       adjacency.data(), options.sharpAngleDegrees);
+                       adjacency.data(), options.sharpAngleDegrees, tieOrder_);
     gpu::DeviceArray<int> parent(2*n-1), arrivals(n - 1);
     arrivals.fillBytes(0);
     const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
@@ -111,17 +114,17 @@ SizeField::SizeField(surface::LbvhView surface, double hMin, double hMax,
 }
 
 SizeFieldView SizeField::view() const noexcept {
-    return {bvh_, curvatureH_.data(), gapH_.data(), nodeMin_.data(), hMin_, hMax_, gradient_};
+    return {bvh_, curvatureH_.data(), gapH_.data(), nodeMin_.data(), hMin_, hMax_, gradient_,tieOrder_};
 }
 
 motion::Field::Field(surface::LbvhView reference, const std::vector<unsigned>& counts,
                      const unsigned* owners, const unsigned* sorted, double hMin, double hMax,
                      const SizeFieldOptions& settings, bool deforming)
-    : options(settings), minimum(hMin), maximum(hMax) {
+    : options(settings), minimum(hMin), maximum(hMax), tieOrder(settings.stableContacts ? sorted : nullptr) {
     if (!(minimum>0 && maximum>=minimum && std::isfinite(maximum)) ||
         !(options.gradation>1 && std::isfinite(options.gradation)) ||
         !(options.layersPerGap>0 && std::isfinite(options.layersPerGap)) ||
-        (!deforming && (!sorted || !owners)))
+        (settings.stableContacts && !tieOrder) || (!deforming && (!sorted || !owners)))
         throw std::invalid_argument("invalid motion field parameters");
     const unsigned n=reference.triangleCount;
     curvature.resizeDiscard(3ull*n);
@@ -175,13 +178,13 @@ SizeFieldView motion::Field::advance(surface::LbvhView posed, const int* parents
     initLeaves<<<blocks,threads>>>(n,maximum,gap.data(),nullptr,nullptr,nullptr);
     gpu::check(cudaGetLastError(),"initialize dynamic size bounds");
     update(posed,bodies.data(),bodies.size(),intrinsic.data(),witness.data(),adjacency.data(),
-           options.sharpAngleDegrees,{minimum,maximum,options.layersPerGap,gap.data()},counters.data());
+           options.sharpAngleDegrees,{minimum,maximum,options.layersPerGap,gap.data(),tieOrder},counters.data());
     // The geometry refit is complete on this stream. Reuse its hierarchy
     // and arrival counters rather than allocating a second copy.
     if (n>1) gpu::check(cudaMemset(arrivals,0,(n-1)*sizeof(int)),"reset moving size counters");
     refitSizes<<<blocks,threads>>>(n,parents,posed.left,posed.right,curvature.data(),gap.data(),
                                    arrivals,minima.data());
     gpu::check(cudaGetLastError(),"refit dynamic sizing");
-    return {posed,curvature.data(),gap.data(),minima.data(),minimum,maximum,options.gradation-1};
+    return {posed,curvature.data(),gap.data(),minima.data(),minimum,maximum,options.gradation-1,tieOrder};
 }
 } // namespace feature

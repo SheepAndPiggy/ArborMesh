@@ -191,6 +191,7 @@ struct Options {
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
         "          [--region-mesh <file> L surface|volume]\n"
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
+        "          [--stable-contacts]  resolve equal radii by input face index (requires --feature-size)\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
         "          [--motion poses.txt [--adaptive-motion] [--pivot x y z] [--axis x y z] [--export-every N]]\n"
         "          or --body-motion file: time then pivot xyz, axis xyz, degrees, translation xyz per body\n"
@@ -313,6 +314,9 @@ Options parse(int argc, char** argv) {
             oversetOptions = true;
         } else if (key == "--feature-size") {
             o.featureSizing = true;
+        } else if (key == "--stable-contacts") {
+            hasSizingParameter = true;
+            o.sizing.stableContacts = true;
         } else if (key == "--sharp-angle" || key == "--circle-points" ||
                    key == "--gap-layers" || key == "--gradation") {
             need(1);

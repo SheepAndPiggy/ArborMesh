@@ -46,8 +46,8 @@ def run(folder):
     common = [app, '--domain','-2','-2','-2','2','2','2','--seed','-1.8','-1.8','-1.8',
               '--root','1','1','1','--level','5','--cut-layers','2']
     cmd = [*common,'--surface',wall,'--deform',manifest]
-    for sizing in ([], ['--feature-size','--gradation','1.6']):
-        out = folder/('sized' if sizing else 'plain')
+    for sizing in ([], ['--feature-size','--gradation','1.6'], ['--feature-size','--stable-contacts']):
+        out = folder/('stable' if '--stable-contacts' in sizing else 'sized' if sizing else 'plain')
         subprocess.run([*cmd,'--adaptive-motion',*sizing,'--out',out],check=True)
         times = [float(e.get('timestep')) for e in ET.parse(out/'motion.pvd').findall('.//DataSet')]
         assert times == [0,.08,.2,.7,1]
@@ -110,6 +110,7 @@ def run(folder):
     reject('0 -\n0 -\n')
     reject('0 - extra\n')
     reject('0 -\n','--motion',manifest)
+    reject('0 -\n','--stable-contacts')
     (folder/'short.xyz').write_text('1 2 3\n')
     reject('0 short.xyz')
     (folder/'flat.xyz').write_text('0 0 0\n'*8)

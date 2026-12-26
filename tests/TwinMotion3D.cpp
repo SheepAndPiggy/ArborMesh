@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <numeric>
 #include <cmath>
 #include <iomanip>
 #include <unordered_map>
@@ -73,15 +74,23 @@ void auditTree(const octree::MotionGrid3D& grid, const octree::IbmMotion3D& moti
     gpu::check(cudaMemcpy(triangles.data(),field.bvh.triangles,triangles.size()*sizeof(triangles[0]),
                           cudaMemcpyDeviceToHost),"read posed triangles");
     mesh::Geometry merged;
-    for (const auto& t:triangles) {
+    std::vector<unsigned> input(triangles.size()), inverse(triangles.size());
+    if (field.tieOrder)
+        gpu::check(cudaMemcpy(input.data(),field.tieOrder,input.size()*sizeof(unsigned),
+            cudaMemcpyDeviceToHost),"read original triangle ids");
+    else std::iota(input.begin(),input.end(),0u);
+    merged.triangles.resize(triangles.size());
+    for (unsigned j=0;j<triangles.size();++j) {
         const auto k=unsigned(merged.positions.size());
-        for (const auto& v:t.v) merged.positions.push_back({v[0],v[1],v[2]});
-        merged.triangles.push_back({k,k+1,k+2});
+        for (const auto& v:triangles[j].v) merged.positions.push_back({v[0],v[1],v[2]});
+        merged.triangles.at(input[j])={k,k+1,k+2};
+        inverse[input[j]]=j;
     }
     surface::SurfaceData geometry;
     geometry.build(merged,{},false);
     const feature::SizeField sorted(geometry,field.hMin,field.hMax,*grid.sizing);
-    const auto ids=geometry.sortedTriangleIds().download();
+    auto ids=geometry.sortedTriangleIds().download();
+    for (auto& id:ids) id=inverse.at(id);
     const auto original=full.medialBalls().download(), reordered=sorted.medialBalls().download();
     std::size_t witnesses=0;
     double radius=0, chord=0;
@@ -99,12 +108,15 @@ void auditTree(const octree::MotionGrid3D& grid, const octree::IbmMotion3D& moti
         rebuilt.refineToSizeField(geometry,sorted,grid.level);
     } while (rebuilt.refineCutLayers(geometry,grid.layers).splitCount);
     rebuilt.classifyZones(grid.seed);
-    std::cout<<','<<a.codes.size()<<','<<rebuilt.leafCount()<<','<<matches(rebuilt.download())
+    const bool same=matches(rebuilt.download());
+    if (grid.sizing->stableContacts && (!same || witnesses || radius>1e-10 || chord>1e-10))
+        throw std::runtime_error("stable contact order mismatch at "+std::to_string(frame));
+    std::cout<<','<<a.codes.size()<<','<<rebuilt.leafCount()<<','<<same
              <<','<<witnesses<<','<<radius<<','<<chord;
 }
 #endif
 
-void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, bool sized, int repeats, bool flex) {
+void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, int sized, int repeats, bool flex) {
     std::ifstream input(dir/"poses.txt");
     double time;
     std::vector<Frame> poses;
@@ -159,6 +171,9 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
     octree::MotionGrid3D grid{{{-1,-1,-1},{2,1,1}},{.5,.5,.5},{-.9,-.9,-.9},
                               octree::Level(level),envelope,2};
     if (sized) grid.sizing=feature::SizeFieldOptions{20,4,1.5,45};
+#ifndef TWIN_BASELINE
+    if (sized==2) grid.sizing->stableContacts=true;
+#endif
     std::unique_ptr<octree::IbmMotion3D> im;
     std::unique_ptr<overset::Motion3D> ov;
     if (ibm) im=std::make_unique<octree::IbmMotion3D>(grid,std::array{wall,wall},adaptive);
@@ -192,7 +207,7 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
                 // posed coordinates and ordering, but recompute all contacts.
                 const auto view=ibm ? im->sizeField() : ov->sizeField();
                 const auto stats=ibm ? im->contactStats() : ov->contactStats();
-                const feature::SizeField full(view.bvh,view.hMin,view.hMax,*grid.sizing);
+                const feature::SizeField full(view.bvh,view.hMin,view.hMax,*grid.sizing,view.tieOrder);
                 const auto cold=full.view();
                 const auto compare=[](const double* a,const double* b,std::size_t n) {
                     std::vector<double> x(n), y(n);
@@ -256,13 +271,14 @@ int main(int argc,char** argv) {
         const bool audit=std::string(argv[6])=="--audit";
         const auto level=std::stoi(argv[4]), repeats=audit ? -1 : std::stoi(argv[6]);
 #ifdef TWIN_BASELINE
-        if (audit || flex) throw std::invalid_argument("audit and flex require the incremental build");
+        if (audit || flex || std::stoi(argv[5])==2) throw std::invalid_argument("requires incremental build");
 #endif
         const std::string kind=argv[2], mode=argv[3];
         if ((kind!="ibm" && kind!="overset") || (mode!="fixed" && mode!="adaptive") ||
-            level<1 || level>22 || (audit ? !std::stoi(argv[5]) : repeats<0))
+            level<1 || level>22 || std::stoi(argv[5])<0 || std::stoi(argv[5])>2 ||
+            (audit ? !std::stoi(argv[5]) : repeats<0))
             throw std::invalid_argument("invalid benchmark parameters");
-        run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5])!=0,repeats,flex);
+        run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5]),repeats,flex);
         if (!allocations.empty() || !peak) throw std::runtime_error("unexpected device allocation accounting");
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';

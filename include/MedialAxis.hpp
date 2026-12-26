@@ -26,6 +26,7 @@ void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* ball
 struct FaceAdjacency;
 // Reuses curvature's exact-welded manifold adjacency when already available.
 void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* balls,
-                       const FaceAdjacency* adjacency, double sharpAngleDegrees);
+                       const FaceAdjacency* adjacency, double sharpAngleDegrees,
+                       const unsigned* tieOrder = nullptr);
 
 }  // namespace feature

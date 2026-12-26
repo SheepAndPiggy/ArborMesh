@@ -88,6 +88,45 @@ void testOffNormalContactSize() {
         near(gaps[anchor], std::hypot(1.0, height) / 4.0);
     }
 }
+
+void testSharedEdgeOwnership() {
+    // The sphere from triangle 0 lands on the common diagonal. Triangle
+    // 1 has the smaller input index, but triangle 2 sorts before it.
+    mesh::Geometry geom;
+    geom.positions={{-1,-1,0},{1,-1,0},{0,2,0},{-1,-1,.4},{1,-1,.4},{1,1,.4},{-1,1,.4}};
+    geom.triangles={{0,1,2},{4,5,6},{3,4,6}};
+    const surface::SurfaceData surface(geom);
+    const auto ids=surface.sortedTriangleIds().download();
+    for (const bool stable:{false,true}) {
+        feature::SizeFieldOptions options;
+        options.stableContacts=stable;
+        const feature::SizeField field(surface,.01,1,options);
+        const auto balls=field.medialBalls().download();
+        for (unsigned i=0;i<ids.size();++i) if (!ids[i]) {
+            const auto& ball=balls[2*i];
+            if (ball.contact<0 || ids.at(ball.contact)!=(stable ? 1u : 2u))
+                throw std::runtime_error("wrong shared-edge witness");
+            near(ball.radius,.2);
+            near(ball.contactDistance,.4);
+        }
+    }
+    // A strictly closer face must still win regardless of input priority.
+    geom.positions.push_back({-1,-1,.3999});
+    geom.positions.push_back({1,-1,.3999});
+    geom.positions.push_back({-1,1,.3999});
+    geom.triangles[2]={7,8,9};
+    const surface::SurfaceData closer(geom);
+    feature::SizeFieldOptions options;
+    options.stableContacts=true;
+    const feature::SizeField field(closer,.01,1,options);
+    const auto order=closer.sortedTriangleIds().download();
+    const auto balls=field.medialBalls().download();
+    for (unsigned i=0;i<order.size();++i) if (!order[i]) {
+        const auto& ball=balls[2*i];
+        if (ball.contact<0 || order.at(ball.contact)!=2)
+            throw std::runtime_error("ordering changed the nearest contact");
+    }
+}
 void testSmoothContactsDoNotContribute() {
     mesh::Geometry geom;
     constexpr double pi = 3.14159265358979323846;
@@ -143,6 +182,7 @@ int main() {
         testSmoothContactsDoNotContribute();
         testMedialSizeAtBothContacts();
         testOffNormalContactSize();
+        testSharedEdgeOwnership();
         mesh::Geometry geom;
         geom.positions = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}};
         geom.triangles = {{0, 1, 2}};

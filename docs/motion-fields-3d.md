@@ -27,6 +27,16 @@ OverSet 先按当前物面和 Top 做局部拆并，再按物面尺寸场补充�
 ./build/twin_motion3d "$root/input" overset adaptive 6 1 --audit > overset-audit.csv
 ```
 
+## 稳定切点归属
+
+三维 IBM 和 OverSet都可以在 `--feature-size` 后追加 `--stable-contacts`。两个面共享同一条边时，可能同时给出最小相切半径。默认沿用 Morton 顺序中较早的三角面。若每步重新排序，可能把同一条弦长的尺寸约束写入另一个面，影响阈值附近的单元。启用本选项后以原始输入三角面编号打破完全相等的半径并列。半径严格更小的候选始终优先。多物体按命令行物体次序拼接编号，Top 不参与。
+
+比较两次运行时请在两边同时使用此选项，并保持物体及三角面输入顺序一致。该选项无法消除坐标舍入、近似相切或重新三角剖分导致的差异。对于整体刚体，参考场仍按初始几何构建。
+
+C++ 设置 `feature::SizeFieldOptions::stableContacts=true`。通过 `SurfaceData` 构造会自动借用其面编号数组。直接用 `LbvhView` 构造时最后一个参数需传入同一顺序的设备索引数组，生命周期须覆盖尺寸场。可从已启用稳定模式的 `SizeFieldView::tieOrder` 取得。
+
+在 `twin_motion3d` 的第 5 个参数中，`0` 关闭尺寸场，`1` 使用默认顺序，`2` 启用稳定归属。自适应 IBM 的 `--audit` 会重新计算所有收缩球，从根网格复核原排序的布局，还会对同一坐标按当前空间位置重排并独立执行静态生成。检查 `resorted_equal` 和 `changed_witnesses` 可分别确认网格一致性和切点归属。可在最后追加 `--flex` 检验变形输入。
+
 ## 数值检查
 
 ```bash

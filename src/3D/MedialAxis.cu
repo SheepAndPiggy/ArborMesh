@@ -171,13 +171,17 @@ __device__ double boxBound(const Box& box, const Frame& frame) {
 
 struct Winner {
     double radius;
+    const unsigned* order = nullptr;
     double chord = 0;
     int face = -1;
 
     __device__ void consider(surface::LbvhView bvh, int candidate, const Frame& frame) {
         double length;
         const double r = triangleRadius(bvh.triangles[candidate],frame,length);
-        if (isfinite(r) && (r<radius || (r==radius && (face<0 || candidate<face)))) {
+        // Only exact ties may change ownership. Nearer witnesses always
+        // win, including a competitor on a different moving body.
+        if (isfinite(r) && (r<radius || (r==radius && (face<0 ||
+            (order ? order[candidate]<order[face] : candidate<face))))) {
             radius=r;
             face=candidate;
             chord=length;
@@ -264,7 +268,8 @@ __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, 
 }
 
 __device__ MedialBall finish(const Frame& frame, Winner winner) {
-    const auto [best,contactDistance,witness] = winner;
+    const double best=winner.radius, contactDistance=winner.chord;
+    const int witness=winner.face;
     if (witness < 0 || best == 0) return {{}, 0, -1, 0};
     const double3 c = add(frame.centroid, {fma(frame.n.x, best, frame.centroidTail.x),
                                           fma(frame.n.y, best, frame.centroidTail.y),
@@ -460,7 +465,7 @@ __device__ bool makeFrame(const TriangleD& tri, int side, double cap, Frame& fra
     return true;
 }
 
-__global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls) {
+__global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls, const unsigned* order) {
     const int face = blockDim.x * blockIdx.x + threadIdx.x;
     if (face >= bvh.triangleCount) return;
     const unsigned i = 2u * face + blockIdx.y;
@@ -469,7 +474,7 @@ __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* ball
         balls[i] = {{},0,-1,0};
         return;
     }
-    balls[i] = finish(frame,search(bvh,face,frame,Winner{cap}));
+    balls[i] = finish(frame,search(bvh,face,frame,Winner{cap,order}));
 }
 
 // groupKeys prefixes the Morton key with the body ID. For a Karras node
@@ -589,13 +594,13 @@ __global__ void movingKernel(surface::LbvhView bvh, const motion::Segment* bodie
     // A changed shape has no invariant self-contact radius. The previous
     // witness may still bound the new search after exact reevaluation.
     const auto cached=records ? records[i] : motion::Self{};
-    Winner best{CUDART_INF};
+    Winner best{CUDART_INF,limits.tieOrder};
     for (int j=0;j<cached.count;++j) best.consider(bvh,cached.faces[j],frame);
     const bool reuse=records && wellResolved(bvh.triangles[face],frame) &&
                      (cached.count==0 || (cached.count>0 && best.face>=0 &&
                      fabs(best.radius-cached.radius)<=1.e-9*cached.radius));
     if (reuse) atomicAdd(counts,1u);
-    else best=Winner{CUDART_INF};
+    else best=Winner{CUDART_INF,limits.tieOrder};
     // The previous contact is an upper bound only after evaluating it at
     // this pose. All other bodies still compete with the intrinsic result.
     const int previous=witnesses[i];
@@ -681,7 +686,7 @@ void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* ball
 }
 
 void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* balls,
-                       const FaceAdjacency* adjacency, double sharpAngleDegrees) {
+                       const FaceAdjacency* adjacency, double sharpAngleDegrees, const unsigned* tieOrder) {
     if (bvh.triangleCount == 0) return;
     if (!balls || !adjacency || !(sharpAngleDegrees >= 0 && sharpAngleDegrees <= 180))
         throw std::invalid_argument("computeMedialAxis: invalid output, adjacency or sharp angle");
@@ -691,7 +696,7 @@ void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* ball
     gpu::check(cudaMemset(balls, 0, static_cast<std::size_t>(count) * sizeof(MedialBall)),
                "initialize medial records");
     const dim3 grid((bvh.triangleCount + block - 1) / block, 2);
-    medialKernel<<<grid, block>>>(bvh, radiusCap, balls);
+    medialKernel<<<grid, block>>>(bvh, radiusCap, balls, tieOrder);
     gpu::check(cudaGetLastError(), "medialKernel");
     classifyKernel<<<(count + block - 1) / block, block>>>(bvh, adjacency, sharpAngleDegrees, balls);
     gpu::check(cudaGetLastError(), "classify medial contacts");
