@@ -659,6 +659,15 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     pvd.exceptions(std::ios::badbit | std::ios::failbit);
     pvd << std::setprecision(17) << "<VTKFile type=\"Collection\" version=\"0.1\" "
            "byte_order=\"LittleEndian\">\n<Collection>\n";
+    // Keep every published prefix readable, even if the next geometry
+    // fails validation. Only overwrite the trailer after a completed VTU.
+    const auto publish=[&] {
+        const auto next=pvd.tellp();
+        pvd << "</Collection>\n</VTKFile>\n";
+        pvd.flush();
+        pvd.seekp(next);
+    };
+    publish();
     double updates = 0, exports = 0, dmhTime = 0, reads = 0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
@@ -667,7 +676,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     gpu::DeviceArray<double> targets;
     std::vector<std::vector<mesh::Vec3d>> coords(sequence ? bodies : 0);
     std::vector<octree::VertexFrame3D> shapes(coords.size());
-    for (std::size_t i = 0; i < times.size(); ++i) {
+    const auto advance=[&](std::size_t i) {
         mark = Clock::now();
         const std::span<const octree::Pose3D> frame(poses.data()+i*stride,stride);
         if (sequence) {
@@ -689,7 +698,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         }
         gpu::check(cudaDeviceSynchronize(), "complete motion frame");
         updates += lap(mark);
-        if (i % o.exportEvery && i+1 != times.size()) continue;
+        if (i % o.exportEvery && i+1 != times.size()) return;
         const auto stem = "frame_" + std::to_string(i);
         const auto file = stem + ".vtu";
         overset::Background bg;
@@ -710,6 +719,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             if (o.donors) overset::writeConnections(dir/(stem+"_donors.csv"),overlap->downloadConnections());
         }
         pvd << "<DataSet timestep=\"" << times[i] << "\" part=\"0\" file=\"" << file << "\"/>\n";
+        publish();
         exports += lap(mark);
 #ifdef ARBORMESH_FOUNDATION_EXPORT
         if (!o.dmhOut.empty() && dmhFailure.empty()) {
@@ -724,8 +734,16 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             dmhTime += lap(mark);
         }
 #endif
+    };
+    for (std::size_t i=0;i<times.size();++i) {
+        try {
+            advance(i);
+        } catch (const std::exception& e) {
+            std::ostringstream detail;
+            detail<<"motion frame "<<i<<" at time "<<std::setprecision(17)<<times[i]<<", "<<e.what();
+            throw std::runtime_error(detail.str());
+        }
     }
-    pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
     if (sequence) row("vertex file reads",reads);
     if (sequence && overlap)

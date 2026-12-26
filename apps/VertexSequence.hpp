@@ -3,6 +3,8 @@
 #include "VtuReader.hpp"
 
 #include <algorithm>
+#include <charconv>
+#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -72,10 +74,13 @@ public:
             points.reserve(n);
             while (std::getline(input,line)) {
                 ++lineNo;
-                std::istringstream fields(line);
-                if (done(fields)) continue;
+                const char* cursor=line.data();
+                const char* end=cursor+line.size();
+                skip(cursor,end);
+                if (cursor==end || *cursor=='#') continue;
                 mesh::Vec3d p;
-                if (points.size()>=n || !(fields>>p.x>>p.y>>p.z) || !done(fields))
+                if (points.size()>=n || !coordinate(cursor,end,p.x) || !coordinate(cursor,end,p.y) ||
+                    !coordinate(cursor,end,p.z) || (cursor!=end && *cursor!='#'))
                     throw std::invalid_argument(where+" invalid coordinate row "+std::to_string(lineNo));
                 if (displacement) {
                     const auto& v=ref.positions[points.size()];
@@ -93,6 +98,23 @@ public:
     }
 
 private:
+    static void skip(const char*& p, const char* end) {
+        while (p!=end && std::isspace(static_cast<unsigned char>(*p))) ++p;
+    }
+    static bool coordinate(const char*& p, const char* end, double& value) {
+        // from_chars is locale independent and needs no stream per vertex.
+        if (p!=end && *p=='+') {
+            ++p;
+            if (p==end || *p=='-') return false;
+        }
+        const auto result=std::from_chars(p,end,value,std::chars_format::general);
+        if (result.ec!=std::errc{}) return false;
+        p=result.ptr;
+        if (p!=end && *p!='#' && !std::isspace(static_cast<unsigned char>(*p))) return false;
+        skip(p,end);
+        return true;
+    }
+
     static bool done(std::istream& in) {
         in>>std::ws;
         return in.eof() || in.peek()=='#';

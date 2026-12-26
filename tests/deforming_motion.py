@@ -96,6 +96,19 @@ def run(folder):
     result = subprocess.run([*block,'--out',folder/'invalid-volume'],capture_output=True)
     assert result.returncode and b'Jacobian' in result.stderr
     assert not (folder/'invalid-volume'/'frame_0.vtu').exists()
+    assert not ET.parse(folder/'invalid-volume'/'motion.pvd').findall('.//DataSet')
+    manifest.write_text('0 -\n0.5 -\n0.75 fold.xyz\n1 -\n')
+    partial=folder/'partial'
+    result=subprocess.run([*block,'--out',partial],capture_output=True)
+    assert result.returncode and b'frame 2 at time 0.75' in result.stderr and b'Jacobian' in result.stderr
+    entries=ET.parse(partial/'motion.pvd').findall('.//DataSet')
+    assert [d.get('file') for d in entries]==['frame_0.vtu','frame_1.vtu']
+    assert frame(partial/'frame_0.vtu') == frame(partial/'frame_1.vtu')
+    assert not (partial/'frame_2.vtu').exists()
+
+    (folder/'valid.disp').write_text(' # comment\n'+('\t +0.0  -0.0e-4 +0E+2 # v\r\n'*len(old)))
+    manifest.write_text('0 valid.disp\n')
+    subprocess.run([*cmd, '--out',folder/'signed'],check=True,stdout=subprocess.DEVNULL)
 
     rejected = 0
 
@@ -113,6 +126,9 @@ def run(folder):
     reject('0 -\n','--stable-contacts')
     (folder/'short.xyz').write_text('1 2 3\n')
     reject('0 short.xyz')
+    for invalid in ('+-.1 0 0', '1-2 3', '0 0 0 4', '0 0 1e999'):
+        (folder/'bad.xyz').write_text((invalid+'\n')*len(old))
+        reject('0 bad.xyz')
     (folder/'flat.xyz').write_text('0 0 0\n'*8)
     reject('0 flat.xyz')
     (folder/'nan.xyz').write_text('nan 0 0\n'*8)
