@@ -273,6 +273,32 @@ void candidateRanges() {
     check(list.append(1) && !list.append(2) && !list.valid(),"candidate offset underflow");
 }
 
+void taperedDonors() {
+    // x' = x(1+t*y) preserves planar boundaries. With t=.2 the
+    // normalized XY term is between .044 and .071 in every HEX8.
+    // With t=.6 some cells exceed the certified range and need Newton.
+    const octree::MotionGrid3D cfg{{{-3,-3,-3},{3,3,3}},{1,1,1},{-2.6,2.6,2.6},
+                                  5,{{-1.8,-1.8,-1.8},{1.8,1.8,1.8}},1};
+    for (double taper:{.2,.6}) {
+        auto block=shell(0);
+        for (auto* points:{&block.wall.geometry.positions,&block.volume.points,&block.top.geometry.positions})
+            for (auto& p:*points) p.x*=1.+taper*p.y;
+        overset::Motion3D motion(cfg,{block},true);
+        const octree::Pose3D pose{{},{1,2,3},.13,{.02,-.01,.04}};
+        for (const auto& p:{octree::Pose3D{},pose,pose}) {
+            const auto view=motion.updateDevice(p);
+            if (taper==.2) check(view.interiorFaces>0,"tapered HEX8 certificates not used");
+            const auto actual=motion.downloadConnections();
+            const auto full=overset::connectivity(motion.tree(),motion.downloadBackground(),motion.downloadBlocks());
+            check(actual.size()==full.size(),"tapered block donor count");
+            for (std::size_t i=0;i<full.size();++i)
+                check(actual[i].receiver.cell==full[i].receiver.cell &&
+                      actual[i].receiver.side==full[i].receiver.side && actual[i].donor==full[i].donor,
+                      "tapered block donor mismatch");
+        }
+    }
+}
+
 void movingBlocks() {
     auto left = shell(-1.1), right = shell(1.1);
     // Split the right shell along a consistent body diagonal.
@@ -695,6 +721,7 @@ int main() {
         verifyDonorClearance();
         verifyWarpedTop();
         candidateRanges();
+        taperedDonors();
         movingBlocks();
         changingWindows();
         movingOwnership();

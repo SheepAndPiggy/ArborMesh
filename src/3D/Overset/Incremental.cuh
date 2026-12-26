@@ -11,32 +11,38 @@ __device__ double maximum(Vec3d p) { return fmax(fabs(p.x),fmax(fabs(p.y),fabs(p
 
 // Let B be the inverse centre Jacobian. In the reference cube,
 // B(F(q)-F(0)) = q + R(q). R is trilinear, so the maximum corner
-// defect e bounds |R|_inf and 3e bounds its Jacobian norm. For e<.03,
-// a first Newton iterate at least 2e inside the cube stays inside:
-// its next correction is <= e/(1-3e), then decreases quadratically.
-// Leave extra room for roundoff and skip poorly scaled elements.
-__device__ double interiorLimit(Cell cell, InitialMap& m) {
-    if (cell.count!=8 || !(m.inverse>0 && isfinite(m.inverse) && m.scale>0 && isfinite(m.scale))) return 0;
+// defect e_i bounds |R_i| and each mixed partial in that component.
+// With e=max(e_i), r=1-3e, Newton corrections after the first iterate
+// satisfy d0 <= e/r, d(n+1) <= (3e/r)*d(n)^2 in the infinity norm.
+// Each component obeys the same bounds with e_i in the numerator.
+// For e < 1/8 the geometric ratio 3(e/r)^2 is at most .12. Summing
+// gives the componentwise inset e_i*r/(r*r-3e*e) used below.
+__device__ void interiorLimits(Cell cell, InitialMap& m) {
+    if (!(m.inverse>0 && isfinite(m.inverse) && m.scale>0 && isfinite(m.scale))) return;
     const auto rowNorm=[](Vec3d d){ return fabs(d.x)+fabs(d.y)+fabs(d.z); };
     const double norm=m.inverse*fmax(rowNorm(m.yz),fmax(rowNorm(m.zx),rowNorm(m.xy)));
     const Vec3d origin=cell[0];
-    double span=0, error=0;
+    double span=0;
+    Vec3d defect{};
     for (unsigned k=0;k<8;++k) {
         const auto p=cell[k]-origin;
         span=fmax(span,maximum(p));
         const auto r=p-m.p;
         const auto q=m.inverse*Vec3d{dot(r,m.yz),dot(r,m.zx),dot(r,m.xy)};
-        if (!isfinite(q.x) || !isfinite(q.y) || !isfinite(q.z)) return 0;
+        if (!isfinite(q.x) || !isfinite(q.y) || !isfinite(q.z)) return;
         const Vec3d corner{k&1 ? 1. : -1.,k&2 ? 1. : -1.,k&4 ? 1. : -1.};
-        error=fmax(error,maximum(q-corner));
+        defect.x=fmax(defect.x,fabs(q.x-corner.x));
+        defect.y=fmax(defect.y,fabs(q.y-corner.y));
+        defect.z=fmax(defect.z,fabs(q.z-corner.z));
     }
-    if (!(norm*span<16 && norm*maximum(origin)<1.e6 && error<.03)) return 0;
-    // A strict inverse lies in [-a,a]^3. The sum of absolute trilinear
-    // weights there is at most a^3. Include the permitted world residual
-    // transformed by the inverse centre Jacobian, plus rounding allowance.
-    constexpr double a=1.+kStrict;
-    m.strictExtent=a+a*a*a*error+kStrict*norm*m.scale+1.e-5;
-    return 1.-2.*error-1.e-5;
+    const double e=maximum(defect);
+    if (!(norm*span<16 && norm*maximum(origin)<1.e6 && e<.125)) return;
+    const double r=1.-3.*e, factor=r/(r*r-3.*e*e);
+    const auto limit=[&](double x){return __double2float_rd(1.-factor*x-1.e-5);};
+    m.inner={limit(defect.x),limit(defect.y),limit(defect.z)};
+    // Include the permitted world residual transformed by the inverse
+    // centre Jacobian. Store both bounds conservatively in the same space.
+    m.strictBase=__double2float_ru(1.+kStrict+kStrict*norm*m.scale+1.e-5);
 }
 
 __global__ void seedNewton(const Cell* cells, unsigned count, InitialMap* initial) {
@@ -48,8 +54,8 @@ __global__ void seedNewton(const Cell* cells, unsigned count, InitialMap* initia
     const auto yz=cross(m.dy,m.dz);
     const double d=dot(m.dx,yz);
     InitialMap value{m.p,yz,cross(m.dz,m.dx),cross(m.dx,m.dy),d>0. && isfinite(d) ? 1./d : 0.,
-                     2.*length(m.p),0.,0.};
-    value.interior=interiorLimit(cell,value);
+                     2.*length(m.p),{},0.f};
+    interiorLimits(cell,value);
     initial[i]=value;
 }
 
@@ -173,18 +179,18 @@ __global__ void checkWholeFaces(Search s, const ReceiverKey* keys, unsigned n, C
         if (!surface::overlaps(s.bvh.boxes[node],query)) continue;
         const auto cell=s.sortedIds[node-(s.bvh.triangleCount-1)];
         const auto& m=s.initial[cell];
-        if (!(m.interior>0.)) return;
+        if (!m.strictBase) return;
         const auto r=lo-s.cells[cell][0]+half-m.p;
-        double upper=0.,lower=0.;
-        const auto axis=[&](Vec3d row){
+        bool inside=true, outside=false;
+        const auto axis=[&](Vec3d row,float limit){
             const double extent=fabs(row.x)*half.x+fabs(row.y)*half.y+fabs(row.z)*half.z;
             const auto d=fabs(dot(row,r));
-            upper=fmax(upper,d+extent);
-            lower=fmax(lower,d-extent);
+            inside &= m.inverse*(d+extent)<limit;
+            outside |= m.inverse*(d-extent)>m.outer(limit);
         };
-        axis(m.yz); axis(m.zx); axis(m.xy);
-        if (m.inverse*lower>m.strictExtent) continue;
-        if (found || !(m.inverse*upper<m.interior)) return;
+        axis(m.yz,m.inner.x); axis(m.zx,m.inner.y); axis(m.xy,m.inner.z);
+        if (outside) continue;
+        if (found || !inside) return;
         found=k+1;
     }
     list.interiorSlot=found;

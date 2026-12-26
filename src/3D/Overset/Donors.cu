@@ -265,8 +265,19 @@ __device__ double referenceDistance(Vec3d q, bool tet) {
 
 struct InitialMap {
     Vec3d p, yz, zx, xy;
-    double inverse, scale, interior, strictExtent;
+    double inverse, scale;
+    float3 inner;       // rounded down, per reference axis
+    float strictBase;   // rounded up, zero disables both certificates
+
+    __device__ double outer(float limit) const {
+        // A strict inverse lies in [-a,a]^3. The sum of the absolute
+        // trilinear weights there is at most a^3. The inset (1-limit)
+        // already bounds this component of the corner defect.
+        constexpr double a=1.+kStrict;
+        return strictBase+a*a*a*(1.-limit);
+    }
 };
+static_assert(sizeof(InitialMap)==128);
 
 // Newton inverse with analytic Jacobian. A small world residual alone
 // does not imply that the preimage belongs to the reference element.
@@ -348,11 +359,12 @@ __device__ unsigned singleInterior(const Search& s, Vec3d p, const Candidates& l
         if (surface::boxDistanceSq(s.bvh.boxes[node],xyz)>0.) continue;
         const auto index=s.sortedIds[node-base];
         const auto& m=s.initial[index];
-        if (!(m.interior>0.)) return kMissing;
+        if (!m.strictBase) return kMissing;
         const auto r=p-s.cells[index][0]-m.p;
-        const double q=m.inverse*fmax(fabs(dot(r,m.yz)),fmax(fabs(dot(r,m.zx)),fabs(dot(r,m.xy))));
-        if (q>m.strictExtent) continue;
-        if (found!=kMissing || !(q<m.interior)) return kMissing;
+        const double x=m.inverse*fabs(dot(r,m.yz)), y=m.inverse*fabs(dot(r,m.zx)),
+                     z=m.inverse*fabs(dot(r,m.xy));
+        if (x>m.outer(m.inner.x) || y>m.outer(m.inner.y) || z>m.outer(m.inner.z)) continue;
+        if (found!=kMissing || !(x<m.inner.x && y<m.inner.y && z<m.inner.z)) return kMissing;
         found=s.backgroundCount+index;
     }
     return found;
