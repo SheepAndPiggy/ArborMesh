@@ -83,11 +83,16 @@ endif()
 option(BUILD_TESTING "Build the ArborMesh test suite" OFF)
 include(CTest)
 if(BUILD_TESTING)
+    arbormesh_executable(pitch_flow2d tests/PitchFlow2D.cu)
+    arbormesh_executable(flow_field2d_test tests/FlowField2DTest.cu)
+    add_test(NAME flow_field2d_test COMMAND flow_field2d_test)
     arbormesh_executable(motion2d_test tests/Motion2DTest.cpp)
     arbormesh_executable(device_motion2d_test tests/DeviceMotion2DTest.cu)
     arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME pitch_flow2d COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/flow2d.py
+            $<TARGET_FILE:pitch_flow2d> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch2d.py)
         add_test(NAME fixed_motion2d_test COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/motion2d.py $<TARGET_FILE:arbormesh2d>
             $<TARGET_FILE:motion2d_test> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch2d.py
