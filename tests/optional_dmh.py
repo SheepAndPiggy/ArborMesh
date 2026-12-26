@@ -43,6 +43,16 @@ def test(work):
         assert (work/(mode+'-old')/'mesh.dmh').exists()
         run(app, args, mode+'-bad', '--dmh-out', directory, ok=False)
 
+    for typ, pair in [('ibm', ['--surface', examples/'wall.vtu']),
+                      ('overset', ['--overset-config', examples/'blocks.json'])]:
+        output = 'two-'+typ
+        args = pair*2 + ['--body-motion', examples/'two-bodies.txt', '--adaptive-motion']
+        run(standalone,args,output,'--level','4')
+        frames = [(work/output/f'frame_{i}.vtu').read_bytes() for i in range(5)]
+        assert frames[0] == frames[2] == frames[4] and frames[1] != frames[3]
+        run(app,pair,'wrong-count','--body-motion',examples/'two-bodies.txt',ok=False)
+        run(app,args,'global-axis','--pivot','1','2','3',ok=False)
+
     poses = work/'poses.txt'
     poses.write_text('0 0 0 0 0\n1 5 0 0 0\n')
     args = ['--surface', examples/'wall.vtu', '--motion', poses]

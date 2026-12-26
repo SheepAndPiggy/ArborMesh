@@ -215,6 +215,34 @@ void movingBlocks() {
             }
         }
         check(motion.deviceView().reusedSamples > 0,"repeated pose lost all donors");
+        const std::array<octree::Pose3D,2> poses{{
+            {{-1.1,0,0},{0,0,1},.12,{-.12,.07,.02}},
+            {{1.1,0,0},{0,1,0},-.17,{.1,-.09,.04}}
+        }};
+        motion.updateBodies(poses);
+        const auto moved = motion.downloadBlocks();
+        const auto actual = motion.downloadConnections();
+        const auto cold = overset::connectivity(motion.tree(),motion.downloadBackground(),moved);
+        check(actual.size()==cold.size(),"independent donor count");
+        for (unsigned j=0; j<actual.size(); ++j) {
+            check(actual[j].receiver.cell==cold[j].receiver.cell &&
+                  actual[j].receiver.side==cold[j].receiver.side && actual[j].donor==cold[j].donor,
+                  "independent donor mismatch");
+        }
+        std::array<mesh::Geometry,2> walls{left.wall.geometry,right.wall.geometry};
+        octree::IbmMotion3D ibm(cfg,walls,adaptive);
+        ibm.updateBodies(poses);
+        auto merged = moved[0].wall.geometry;
+        const auto& other = moved[1].wall.geometry;
+        const unsigned base = merged.positions.size();
+        merged.positions.insert(merged.positions.end(),other.positions.begin(),other.positions.end());
+        for (auto [a,b,c] : other.triangles) merged.triangles.push_back({a+base,b+base,c+base});
+        octree::IbmMotion3D reference(cfg,merged,adaptive);
+        reference.updateDevice({});
+        const auto a = ibm.tree().download(), b = reference.tree().download();
+        check(a.codes==b.codes && a.levels==b.levels && a.zones==b.zones,"independent IBM geometry");
+        check(std::abs(moved[0].wall.geometry.positions[0].z+0.33)<1e-12 &&
+              std::abs(moved[1].wall.geometry.positions[0].y+0.44)<1e-12,"wrong body transform");
     }
 }
 

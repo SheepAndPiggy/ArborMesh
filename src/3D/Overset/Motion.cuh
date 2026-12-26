@@ -15,11 +15,12 @@ struct RefitStorage {
     }
 };
 
-__global__ void movePoints(const mesh::Vec3d* reference, unsigned count, octree::rigid::Rigid pose,
-                           mesh::Vec3d* points, octree::Domain domain, unsigned* invalid) {
+__global__ void movePoints(const mesh::Vec3d* reference, unsigned count, octree::rigid::Rigid common,
+                           mesh::Vec3d* points, octree::Domain domain, unsigned* invalid,
+                           const octree::rigid::Rigid* poses, const unsigned* owners) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
-    const auto p = pose(reference[i]);
+    const auto p = (poses ? poses[owners[i]] : common)(reference[i]);
     if (!(p.x > domain.min.x && p.y > domain.min.y && p.z > domain.min.z &&
           p.x < domain.max.x && p.y < domain.max.y && p.z < domain.max.z)) atomicOr(invalid,1u);
     points[i] = p;
@@ -69,7 +70,9 @@ struct Motion3D::State {
     Partition partition;
     std::shared_ptr<DonorCache> cache;
     MotionView view;
-    octree::Pose3D pose;
+    std::vector<octree::Pose3D> poses;
+    DeviceArray<octree::rigid::Rigid> motions;
+    DeviceArray<unsigned> triangleOwners, pointOwners;
 
     State(const octree::MotionGrid3D& cfg, std::vector<Block> input, bool local)
         : grid(cfg), blocks(std::move(input)), adaptive(local) {
@@ -82,6 +85,7 @@ struct Motion3D::State {
         std::vector<Tag> host;
         std::vector<BoxD> boxes;
         std::vector<uint2> ids;
+        std::vector<unsigned> triangles, vertices;
         for (unsigned b = 0; b < blocks.size(); ++b) {
             const auto& v = blocks[b].volume;
             for (const auto type : v.types) {
@@ -91,6 +95,10 @@ struct Motion3D::State {
             }
             appendSurface(all,host,blocks[b].wall,b+1,false);
             appendSurface(all,host,blocks[b].top,b+1,true,tol);
+            if (blocks.size()>1) {
+                triangles.resize(host.size(),b);
+                vertices.insert(vertices.end(),v.points.size(),b);
+            }
             appendVolume(boxes,v);
         }
         interfaces.build(all,{},false);
@@ -106,20 +114,24 @@ struct Motion3D::State {
         near.resizeDiscard(boxes.size());
         bounds.resizeDiscard(boxes.size());
         blockIds.upload(ids);
+        triangleOwners.upload(triangles);
+        pointOwners.upload(vertices);
         invalid.resizeDiscard(1);
     }
 
-    MotionView update(const octree::Pose3D& next, bool connect) {
+    MotionView update(std::span<const octree::Pose3D> next, bool connect) {
+        const auto move = octree::rigid::prepare(next,blocks.size(),motions);
+        const auto transforms = next.size()>1 ? motions.data() : nullptr;
         const bool consecutive = ready && view.links;
         ready = false;
-        const auto move = octree::rigid::rotation(next);
         invalid.fillBytes(0);
         auto bvh = interfaces.view();
         octree::rigid::moveWall<<<gridSize(posed.size()),threads>>>(
-            bvh,move,grid.envelope,posed.data(),invalid.data());
+            bvh,move,grid.envelope,posed.data(),invalid.data(),transforms,triangleOwners.data(),
+            interfaces.sortedTriangleIds().data());
         gpu::check(cudaGetLastError(),"move OverSet interfaces");
         movePoints<<<gridSize(points.size()),threads>>>(reference->points.data(),points.size(),move,
-            points.data(),grid.domain,invalid.data());
+            points.data(),grid.domain,invalid.data(),transforms,pointOwners.data());
         gpu::check(cudaGetLastError(),"move near-wall points");
         if (invalid.download().front()) throw std::invalid_argument("OverSet motion outside envelope or domain");
         bvh.triangles = posed.data();
@@ -147,7 +159,7 @@ struct Motion3D::State {
             connectFrame(*cache,view,partition.neighbors.data(),volumes,index->sortedIds(),
                          consecutive ? layout.previousStarts() : nullptr);
         }
-        pose = next;
+        poses.assign(next.begin(),next.end());
         ready = true;
         return view;
     }
@@ -157,7 +169,10 @@ Motion3D::Motion3D(const octree::MotionGrid3D& grid, std::vector<Block> blocks, 
     : state_(std::make_unique<State>(grid,std::move(blocks),adaptive)) {}
 Motion3D::~Motion3D() = default;
 MotionView Motion3D::updateDevice(const octree::Pose3D& pose, bool connect) {
-    return state_->update(pose,connect);
+    return state_->update({&pose,1},connect);
+}
+MotionView Motion3D::updateBodies(std::span<const octree::Pose3D> poses, bool connect) {
+    return state_->update(poses,connect);
 }
 MotionView Motion3D::deviceView() const {
     if (!state_->ready) throw std::logic_error("no completed OverSet frame");
@@ -173,10 +188,12 @@ Background Motion3D::downloadBackground() const {
 std::vector<Block> Motion3D::downloadBlocks() const {
     deviceView();
     auto result = state_->blocks;
-    const auto move = octree::rigid::rotation(state_->pose);
-    for (auto& block : result) {
+    for (std::size_t i=0; i<result.size(); ++i) {
+        auto& block = result[i];
+        const auto& pose = state_->poses[state_->poses.size()==1 ? 0 : i];
+        const auto move = octree::rigid::rotation(pose);
         for (auto* surface : {&block.wall,&block.top}) {
-            octree::transform(surface->geometry,state_->pose);
+            octree::transform(surface->geometry,pose);
             surface->attributes.corner_normals.clear();
         }
         for (auto& p : block.volume.points) p = move(p);

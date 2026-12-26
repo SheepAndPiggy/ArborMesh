@@ -83,10 +83,29 @@ refine::RefineRegion motionRegion(const MotionGrid3D& cfg, const GridGeometry& g
 }
 
 IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall, bool adaptive)
-    : config_(cfg), adaptive_(adaptive), tree_(cfg.domain, cfg.root) {
+    : IbmMotion3D(cfg, std::span<const mesh::Geometry>(&wall,1), adaptive) {}
+
+IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry> bodies, bool adaptive)
+    : config_(cfg), adaptive_(adaptive), tree_(cfg.domain, cfg.root), bodies_(bodies.size()) {
     const auto region = motionRegion(cfg, tree_.grid());
-    if (wall.triangles.empty() || !finite(cfg.seed)) throw std::invalid_argument("missing wall or invalid seed");
-    reference_.build(wall, {}, false);
+    if (!bodies_ || !finite(cfg.seed)) throw std::invalid_argument("missing wall or invalid seed");
+    mesh::Geometry merged;
+    std::vector<unsigned> owners;
+    for (unsigned i=0; i<bodies_; ++i) {
+        const auto& wall = bodies[i];
+        if (wall.triangles.empty()) throw std::invalid_argument("empty IBM body");
+        if (bodies_ == 1) break;
+        if (wall.positions.size() > UINT32_MAX-merged.positions.size()) throw std::length_error("too many wall points");
+        const unsigned base = merged.positions.size();
+        merged.positions.insert(merged.positions.end(),wall.positions.begin(),wall.positions.end());
+        for (auto [a,b,c] : wall.triangles) {
+            if (std::max({a,b,c}) >= wall.positions.size()) throw std::invalid_argument("invalid wall index");
+            merged.triangles.push_back({a+base,b+base,c+base});
+        }
+        owners.resize(merged.triangles.size(),i);
+    }
+    owners_.upload(owners);
+    reference_.build(bodies_ == 1 ? bodies.front() : merged, {}, false);
     // Region-only refinement starts from the unmarked base grid. The
     // reference pose need not itself be one of the requested frames.
     if (!adaptive_) refine::applyRefineRegions(tree_, reference_, {region});
@@ -109,11 +128,16 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall, bo
 }
 
 OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose) {
-    const auto move = rotation(pose);
+    return updateBodies({&pose,1});
+}
+
+OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
+    const auto move = prepare(poses,bodies_,motions_);
     const auto n = tree_.leafCount();
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
-    moveWall<<<blocks(bvh.triangleCount),threads>>>(bvh, move, config_.envelope, posed_.data(), invalid_.data());
+    moveWall<<<blocks(bvh.triangleCount),threads>>>(bvh, move, config_.envelope, posed_.data(), invalid_.data(),
+        poses.size()>1 ? motions_.data() : nullptr,owners_.data(),reference_.sortedTriangleIds().data());
     gpu::check(cudaGetLastError(), "move IBM wall");
     bvh.triangles = posed_.data();
     bvh.boxes = boxes_.data();

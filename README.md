@@ -228,6 +228,20 @@ python3 examples/pitch3d.py pitch3d
 | 三维圆柱 | `--cylinder x0 y0 z0 x1 y1 z1 r L mode`，前六个数为两端面中心 |
 | 三维封闭几何 | `--region-mesh 文件.stl或.vtu L mode`，需闭合且法向朝外 |
 
+## 三维多物体独立运动
+
+使用 `--body-motion` 替代 `--motion`。文件中每行先写时间，随后按输入顺序为每个物体填写十个值 `px py pz ax ay az 角度 tx ty tz`。前三个为转心，随后是非零轴向、右手旋转角度（度）和平移。每帧使用参考坐标，所有物体共用时间列。保持一个物体静止时，重复填写它的姿态即可。不要再传全局 `--axis` 或 `--pivot`。
+
+以下例子将两个参考位置相同的立方体分别移动至左右两侧，绕不同轴反向转动。
+
+```bash
+./build/arbormesh3d --overset-config examples/blocks.json --overset-config examples/blocks.json \
+  --body-motion examples/two-bodies.txt --adaptive-motion --donors \
+  --domain -3 -2 -2 3 2 2 --root 1 1 1 --level 4 --seed -2.8 1.8 1.8 --out pair
+```
+
+IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式均可省略 `--adaptive-motion` 使用固定背景。C++ 传入多个几何或近壁块后调用 `updateBodies(poses)`。单个姿态在 API 中表示所有物体共同运动，独立姿态数量应与物体数一致。所有轨迹必须保持在域内，运动不会自动处理实体碰撞。
+
 ## 三维静态 OverSet
 
 每个物体都需要三份输入。示例的 [wall.vtu](examples/wall.vtu) 是真实物面，[near-wall.vtu](examples/near-wall.vtu) 包含 26 个近壁六面体，[top.vtu](examples/top.vtu) 是近壁层的外壳。Top 必须显式提供。物面和 Top 可用 STL 或表面 VTU，近壁体网格支持 VTU 的 HEX8、HEX27、TET4 和 TET10。VTU 可用 ASCII 或未压缩的 appended raw 编码。
@@ -290,7 +304,7 @@ python3 examples/overset_pitch3d.py wing
 - **仅生成网格**时去掉 `--donors`，省去供体搜索和表格输出。打开 `wing/frames/motion.pvd`，按 `overset_state` 着色。
 - **需要连接**时保留 `--donors`，每步计算并验证双向供体，只在保存帧写出 `frame_N_donors.csv`。编号对应本帧组合 VTU。每帧的活动单元数都可能变化。
 - **额外写 DMH**时追加 `--dmh-out wing/native`。DMH 独立组装，按所选帧导出。若某帧因供体超限而无法导出，程序停止追加 DMH，继续写完原生 VTU 序列并在最后报告失败。
-- 近壁块支持线性 HEX8 和 TET4，多个块共用一套刚体运动。文件格式、角度、旋转中心和采样间隔同三维 IBM。需要一个始终处于公共外流场的种子点。动网格以 `--level` 为壁面与 Top 的目标层级，暂不叠加静态额外层级、尺寸场、局部区域或壁距。壁面与 Top 仍同格时需提高层级。
+- 近壁块支持线性 HEX8 和 TET4，可共用姿态或独立运动。文件格式、角度、旋转中心和采样间隔同三维 IBM。需要一个始终处于公共外流场的种子点。动网格以 `--level` 为壁面与 Top 的目标层级，暂不叠加静态额外层级、尺寸场、局部区域或壁距。壁面与 Top 仍同格时需提高层级。
 
 参见[设备接口、缓存校验与翼型对照](docs/overset-motion-3d.md)。
 

@@ -138,6 +138,8 @@ void row(const char* name, double seconds, const std::string& detail = "") {
 
 struct Options {
     std::string motion;
+    bool independent = false, globalAxis = false;
+    std::vector<std::pair<std::string,bool>> extraWalls;
     bool adaptive = false;
     mesh::Vec3d pivot, axis{0,0,1};
     unsigned exportEvery = 1;
@@ -188,6 +190,7 @@ struct Options {
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
         "          [--motion poses.txt [--adaptive-motion] [--pivot x y z] [--axis x y z] [--export-every N]]\n"
+        "          or --body-motion file: time then pivot xyz, axis xyz, degrees, translation xyz per body\n"
         "          motion needs --seed and a new or empty --out directory\n"
         "          [--medial-points path.vtp]  export retained medial points and sizes (requires --feature-size)\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
@@ -251,18 +254,24 @@ Options parse(int argc, char** argv) {
         };
         if (key == "--stl" || key == "--surface") {
             need(1);
-            if (!o.surfacePath.empty()) throw std::invalid_argument("specify only one surface input");
+            if (!o.surfacePath.empty()) {
+                o.extraWalls.emplace_back(argv[++i],key == "--surface");
+                continue;
+            }
             o.surfacePath = argv[++i];
             o.surfaceVtu = key == "--surface";
         } else if (key == "--adaptive-motion") {
             o.adaptive = true;
             motionOptions = true;
-        } else if (key == "--motion") {
+        } else if (key == "--motion" || key == "--body-motion") {
             need(1);
+            if (!o.motion.empty()) throw std::invalid_argument("select one motion file");
+            o.independent = key == "--body-motion";
             o.motion = argv[++i];
             if (o.motion.empty()) throw std::invalid_argument("empty --motion path");
         } else if (key == "--pivot" || key == "--axis") {
             need(3);
+            o.globalAxis = true;
             motionOptions = true;
             const mesh::Vec3d value{number(),number(),number()};
             if (key == "--pivot") o.pivot = value;
@@ -397,6 +406,10 @@ Options parse(int argc, char** argv) {
         }
     }
     if (motionOptions && o.motion.empty()) throw std::invalid_argument("motion options require --motion");
+    if (o.independent && o.globalAxis)
+        throw std::invalid_argument("--body-motion specifies its own pivots and axes");
+    if (!o.extraWalls.empty() && (!o.independent || nearWall || top || !o.blocks.empty()))
+        throw std::invalid_argument("multiple IBM surfaces require --body-motion without OverSet inputs");
     if (!o.motion.empty() && (oversetOptions || o.seeds.size() != 1 ||
         o.featureSizing || !o.regions.empty() || !o.full || o.parts || o.slice || o.wallDistance ||
         o.dat || o.dmh || o.foundationVtu || o.iso)) {
@@ -521,28 +534,38 @@ Options parse(int argc, char** argv) {
 }
 
 int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
-              const mesh::Geometry& geometry, std::vector<overset::Block> blocks = {}) {
+              std::vector<mesh::Geometry> walls, std::vector<overset::Block> blocks = {}) {
     namespace fs = std::filesystem;
     std::ifstream input(o.motion);
     if (!input) throw std::invalid_argument("cannot open motion file " + o.motion);
     std::vector<double> times;
+    const auto bodies = blocks.empty() ? walls.size() : blocks.size();
+    const auto stride = o.independent ? bodies : 1;
     std::vector<octree::Pose3D> poses;
+    std::vector<std::vector<octree::Pose3D>> tracks(stride);
     std::string line;
     unsigned lineNo = 0;
     while (std::getline(input, line)) {
         ++lineNo;
         std::istringstream fields(line.substr(0,line.find('#')));
         if ((fields >> std::ws).eof()) continue;
-        mesh::Vec3d offset;
-        double t, deg;
+        double t;
         std::string extra;
-        if (!(fields >> t >> deg >> offset.x >> offset.y >> offset.z) || fields >> extra ||
-            !std::isfinite(t) || (!times.empty() && t <= times.back())) {
-            throw std::invalid_argument("expected increasing time, degrees, tx ty tz at motion line " +
-                                        std::to_string(lineNo));
+        const auto error = "invalid time or pose columns at motion line "+std::to_string(lineNo);
+        if (!(fields >> t) || !std::isfinite(t) || (!times.empty() && t <= times.back()))
+            throw std::invalid_argument(error);
+        for (std::size_t i=0; i<stride; ++i) {
+            auto p = o.pivot, a = o.axis;
+            mesh::Vec3d v;
+            double deg;
+            if (o.independent && !(fields >> p.x >> p.y >> p.z >> a.x >> a.y >> a.z))
+                throw std::invalid_argument(error);
+            if (!(fields >> deg >> v.x >> v.y >> v.z)) throw std::invalid_argument(error);
+            poses.push_back({p,a,deg*(std::numbers::pi/180),v});
+            tracks[i].push_back(poses.back());
         }
+        if (fields >> extra) throw std::invalid_argument(error);
         times.push_back(t);
-        poses.push_back({o.pivot,o.axis,deg*(std::numbers::pi/180),offset});
     }
     if (input.bad()) throw std::runtime_error("error reading motion file");
     const fs::path dir(o.out);
@@ -551,11 +574,25 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         throw std::invalid_argument("motion --out must be a new or empty directory");
     }
     auto mark = Clock::now();
-    const octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),
-                                  octree::motionEnvelope(geometry,poses),o.cutLayers};
+    octree::Domain envelope{domain.max,domain.min};
+    auto include = [&](const mesh::Geometry& g, std::size_t i) {
+        const auto [a,b] = octree::motionEnvelope(g,tracks[o.independent ? i : 0]);
+        auto& lo = envelope.min;
+        auto& hi = envelope.max;
+        lo = {std::min(lo.x,a.x),std::min(lo.y,a.y),std::min(lo.z,a.z)};
+        hi = {std::max(hi.x,b.x),std::max(hi.y,b.y),std::max(hi.z,b.z)};
+    };
+    for (std::size_t i=0; i<bodies; ++i) {
+        if (blocks.empty()) include(walls[i],i);
+        else {
+            include(blocks[i].wall.geometry,i);
+            include(blocks[i].top.geometry,i);
+        }
+    }
+    const octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),envelope,o.cutLayers};
     std::unique_ptr<octree::IbmMotion3D> ibm;
     std::unique_ptr<overset::Motion3D> overlap;
-    if (blocks.empty()) ibm = std::make_unique<octree::IbmMotion3D>(grid,geometry,o.adaptive);
+    if (blocks.empty()) ibm = std::make_unique<octree::IbmMotion3D>(grid,walls,o.adaptive);
     else overlap = std::make_unique<overset::Motion3D>(grid,std::move(blocks),o.adaptive);
     row(o.adaptive ? "adaptive setup" : "fixed setup", lap(mark));
     fs::create_directories(dir);
@@ -567,18 +604,19 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     double updates = 0, exports = 0, dmhTime = 0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
-    for (std::size_t i = 0; i < poses.size(); ++i) {
+    for (std::size_t i = 0; i < times.size(); ++i) {
         mark = Clock::now();
-        if (ibm) cells = ibm->updateDevice(poses[i]).count;
+        const std::span<const octree::Pose3D> frame(poses.data()+i*stride,stride);
+        if (ibm) cells = ibm->updateBodies(frame).count;
         else {
-            const auto view = overlap->updateDevice(poses[i],o.donors);
+            const auto view = overlap->updateBodies(frame,o.donors);
             cells = view.backgroundCount+view.nearCount;
             reused += view.reusedSamples;
             samples += view.totalSamples;
         }
         gpu::check(cudaDeviceSynchronize(), "complete motion frame");
         updates += lap(mark);
-        if (i % o.exportEvery && i+1 != poses.size()) continue;
+        if (i % o.exportEvery && i+1 != times.size()) continue;
         const auto stem = "frame_" + std::to_string(i);
         const auto file = stem + ".vtu";
         overset::Background bg;
@@ -609,7 +647,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
     row(o.adaptive ? "adaptive GPU updates" : "fixed GPU updates",updates,
-        std::to_string(poses.size())+" frames, "+std::to_string(cells)+" cells in last frame");
+        std::to_string(times.size())+" frames, "+std::to_string(cells)+" cells in last frame");
     if (samples) std::cout << "  reused donor samples: " << reused << " / " << samples << '\n';
     row("motion VTU and diagnostics", exports);
     if (!o.dmhOut.empty()) row("motion DMH exports", dmhTime);
@@ -641,15 +679,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     }
     row("Full OverSet input", lap(mark), std::to_string(blocks.size()) + " blocks, " +
         std::to_string(nearCells) + " near-wall cells");
-    if (!o.motion.empty()) {
-        mesh::Geometry envelope;
-        for (const auto& block : blocks) {
-            for (const auto* g : {&block.wall.geometry,&block.top.geometry}) {
-                envelope.positions.insert(envelope.positions.end(),g->positions.begin(),g->positions.end());
-            }
-        }
-        return runMotion(o,domain,rootSize,envelope,std::move(blocks));
-    }
+    if (!o.motion.empty()) return runMotion(o,domain,rootSize,{},std::move(blocks));
     octree::OcTreeData tree;
     tree.buildOversetGrid(domain, rootSize);
     const auto& grid = tree.grid();
@@ -755,10 +785,16 @@ int main(int argc, char** argv) {
         const double tContext = lap(mark);
         if (!o.blocks.empty()) return runOverset(o, domain, rootSize);
 
-        const mesh::MeshIR surfaceMesh = o.surfaceVtu
+        mesh::MeshIR surfaceMesh = o.surfaceVtu
             ? mesh::readVtu(o.surfacePath) : mesh::readStl(o.surfacePath);
         const double tRead = lap(mark);
-        if (!o.motion.empty()) return runMotion(o, domain, rootSize, surfaceMesh.geometry);
+        if (!o.motion.empty()) {
+            std::vector<mesh::Geometry> walls;
+            walls.push_back(std::move(surfaceMesh.geometry));
+            for (const auto& [path,vtu] : o.extraWalls)
+                walls.push_back((vtu ? mesh::readVtu(path) : mesh::readStl(path)).geometry);
+            return runMotion(o,domain,rootSize,std::move(walls));
+        }
 
         const surface::SurfaceData surfaceData(surfaceMesh);
         const double tLbvh = lap(mark);

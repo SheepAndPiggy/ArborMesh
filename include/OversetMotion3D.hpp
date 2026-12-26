@@ -31,12 +31,13 @@ struct MotionView {
     std::size_t totalSamples = 0;
 };
 
-// Co-moving explicit blocks. Select connectivity independently from output.
+// Explicit blocks. Select connectivity independently from output.
 class Motion3D {
 public:
     Motion3D(const octree::MotionGrid3D& grid, std::vector<Block> blocks, bool adaptive);
     ~Motion3D();
     MotionView updateDevice(const octree::Pose3D& pose, bool connect = true);
+    MotionView updateBodies(std::span<const octree::Pose3D> poses, bool connect = true);
     MotionView deviceView() const;
     const octree::OcTreeData& tree() const;
     Background downloadBackground() const;

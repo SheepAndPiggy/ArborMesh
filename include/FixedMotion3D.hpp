@@ -2,8 +2,10 @@
 
 #include "RefineRegion.hpp"
 #include "AdaptiveLayout3D.hpp"
+#include <span>
 
 namespace octree {
+namespace rigid { struct Rigid; }
 
 // Absolute rigid transform of the reference wall. Axis need not be normalized.
 struct Pose3D {
@@ -29,7 +31,9 @@ refine::RefineRegion motionRegion(const MotionGrid3D& config, const GridGeometry
 class IbmMotion3D {
 public:
     IbmMotion3D(const MotionGrid3D& config, const mesh::Geometry& wall, bool adaptive);
+    IbmMotion3D(const MotionGrid3D& config, std::span<const mesh::Geometry> bodies, bool adaptive);
     OcTreeDeviceView updateDevice(const Pose3D& pose);
+    OcTreeDeviceView updateBodies(std::span<const Pose3D> poses);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     const OcTreeData& tree() const;
 
@@ -45,6 +49,9 @@ private:
     gpu::DeviceArray<unsigned> neighbors_, invalid_;
     gpu::DeviceArray<std::uint8_t> nextFlags_;
     unsigned seed_;
+    std::size_t bodies_;
+    gpu::DeviceArray<unsigned> owners_;
+    gpu::DeviceArray<rigid::Rigid> motions_;
 };
 
 // Leaf IDs, levels and Morton codes stay fixed in this mode.

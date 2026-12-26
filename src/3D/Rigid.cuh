@@ -48,10 +48,22 @@ __global__ static void indexParents(surface::LbvhView bvh, int* parents) {
     }
 }
 
-__global__ static void moveWall(surface::LbvhView reference, Rigid pose, Domain limits,
-                         surface::TriangleD* posed, unsigned* invalid) {
+inline Rigid prepare(std::span<const Pose3D> poses, std::size_t count, gpu::DeviceArray<Rigid>& buffer) {
+    if (poses.size() == 1) return rotation(poses.front());
+    if (poses.size() != count) throw std::invalid_argument("pose count must match body count");
+    std::vector<Rigid> transforms;
+    transforms.reserve(count);
+    for (const auto& pose : poses) transforms.push_back(rotation(pose));
+    buffer.upload(transforms);
+    return transforms.front();
+}
+
+__global__ static void moveWall(surface::LbvhView reference, Rigid common, Domain limits,
+                         surface::TriangleD* posed, unsigned* invalid,
+                         const Rigid* poses, const unsigned* owners, const unsigned* sorted) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= reference.triangleCount) return;
+    const auto pose = poses ? poses[owners[sorted[i]]] : common;
     for (int j = 0; j < 3; ++j) {
         const auto v = reference.triangles[i].v[j];
         const auto q = pose({v[0],v[1],v[2]});
