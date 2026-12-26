@@ -1,5 +1,7 @@
 # 二维局部加密、粗化与供体更新
 
+如需在 CUDA 设备上直接使用网格与供体，请参考 [GPU 原生接口与按需导出](device-motion-2d.md)。
+
 GPU 版本 [7fdabe1](https://github.com/SheepAndPiggy/ArborMesh/commit/7fdabe1)，使用方式见 [README](../README.md#二维自适应动网格)。原有静态和固定背景入口继续可用。
 
 ## 适用场景

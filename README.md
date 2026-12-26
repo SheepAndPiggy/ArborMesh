@@ -102,6 +102,12 @@ IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个�
 - `results/overset2d.vtu` 包含全部保留单元。按 `overset_state` 着色，1 为外部背景，2 为与 Top 相交的背景，3 为近壁层。公共背景的 `block_id` 为 0，其余从 1 开始按输入顺序编号。近壁单元的 `level` 为 0。可用 `--tecplot` 同时输出 DAT。
 - `results/overset2d_links.csv` 每行对应接收边上的一段。单元编号与 VTU 一致，从 0 开始。`receiver` 的 `edge=i` 从局部节点 i 指向 (i+1) mod 4。`t0,t1` 是该段在边上的归一化区间。用 `w0..w3` 加权 `donor` 的四个节点值，可得到区间中点的双线性插值。背景孔边和近壁 Top 双向查找供体。此文件不包含守恒通量修正。
 
+## 二维 GPU 原生访问与按需导出
+
+固定背景和自适应动网格均提供 [DeviceMesh2D](include/DeviceMesh2D.hpp) 只读视图。调用 `updateDevice(pose)` 后，可直接将视图传入 CUDA 核函数读取背景叶子、邻接、近壁单元及供体插值数据。需要主机网格时调用 `download()`。原有 `update(pose)` 仍逐帧返回主机网格。
+
+下方任一运动命令均可追加 `--export-every 8`，保留首尾帧并每 8 步导出一次。中间步骤照常计算，不下载整帧数组。默认仍导出全部帧。详见 [CUDA 调用示例、指针有效期和性能对照](docs/device-motion-2d.md)。
+
 ## 二维固定背景动网格
 
 在二维 IBM 或 OverSet 命令上加 `--motion poses.txt`。每行按 `时间 角度(度) x平移 y平移` 填写，时间严格递增，可用 `#` 注释。每帧从原始坐标绕 `--pivot x y`（默认原点）逆时针旋转，再平移。所有物体共用同一刚体变换。保留一个始终位于外部流体的种子点，所有时刻的物面或 Top 应在域内并与外边界留出间距。
