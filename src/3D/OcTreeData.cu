@@ -722,6 +722,10 @@ BalanceStats OcTreeData::balance() {
 }
 
 BalanceStats OcTreeData::refineCutLayers(const surface::SurfaceData& surface, unsigned layers) {
+    return refineLayerView(surface.view(),layers);
+}
+
+BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers) {
     BalanceStats stats;
     stats.leafCount = leafCount();
     if (layers == 0 || leafCount() == 0) return stats;
@@ -731,7 +735,7 @@ BalanceStats OcTreeData::refineCutLayers(const surface::SurfaceData& surface, un
         const auto n = leafCount();
         targets.resizeDiscard(n);
         next.resizeDiscard(n);
-        initializeCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), surface.view(), flags_.data(), targets.data());
+        initializeCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), bvh, flags_.data(), targets.data());
         checkLaunch("initializeCutLevels");
         for (std::size_t layer = 0; layer < std::min<std::size_t>(layers, n); ++layer) {
             gpu::check(cudaMemcpy(next.data(), targets.data(), n * sizeof(unsigned), cudaMemcpyDeviceToDevice),
@@ -753,7 +757,7 @@ BalanceStats OcTreeData::refineCutLayers(const surface::SurfaceData& surface, un
             codes_.data(), levels_.data(), flags_.data(), n, split_.data(), keep_.data());
         checkLaunch("CUT layer balance");
         ++stats.rounds;
-        const auto splits = splitMarked(split_.data(), nullptr, surface.view());
+        const auto splits = splitMarked(split_.data(), nullptr, bvh);
         if (splits == 0) break;
         stats.splitCount += splits;
     }

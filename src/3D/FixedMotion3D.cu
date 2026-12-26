@@ -139,14 +139,14 @@ refine::RefineRegion motionRegion(const MotionGrid3D& cfg, const GridGeometry& g
                                       cfg.level, refine::RefineMode::Volume);
 }
 
-FixedMotion3D::FixedMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall)
-    : envelope_(cfg.envelope), tree_(cfg.domain, cfg.root) {
+IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall, bool adaptive)
+    : config_(cfg), adaptive_(adaptive), tree_(cfg.domain, cfg.root) {
     const auto region = motionRegion(cfg, tree_.grid());
     if (wall.triangles.empty() || !finite(cfg.seed)) throw std::invalid_argument("missing wall or invalid seed");
     reference_.build(wall, {}, false);
     // Region-only refinement starts from the unmarked base grid. The
     // reference pose need not itself be one of the requested frames.
-    refine::applyRefineRegions(tree_, reference_, {region});
+    if (!adaptive_) refine::applyRefineRegions(tree_, reference_, {region});
     seed_ = tree_.locateSeed(cfg.seed);
     const auto n = tree_.leafCount();
     neighbors_.resizeDiscard(6*n);
@@ -165,16 +165,34 @@ FixedMotion3D::FixedMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall
     gpu::check(cudaGetLastError(), "cache surface hierarchy parents");
 }
 
-OcTreeDeviceView FixedMotion3D::updateDevice(const Pose3D& pose) {
+OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose) {
     const auto move = rotation(pose);
     const auto n = tree_.leafCount();
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
-    moveWall<<<blocks(bvh.triangleCount),threads>>>(bvh, move, envelope_, posed_.data(), invalid_.data());
+    moveWall<<<blocks(bvh.triangleCount),threads>>>(bvh, move, config_.envelope, posed_.data(), invalid_.data());
     gpu::check(cudaGetLastError(), "move IBM wall");
     bvh.triangles = posed_.data();
     bvh.boxes = boxes_.data();
     surface::refitTriangles(bvh, parents_.data(), arrivals_.data(), boxes_.data());
+    if (adaptive_) {
+        if (invalid_.download().front()) throw std::invalid_argument("wall left adaptive motion envelope");
+        layout_.update(tree_,bvh,config_.level,config_.layers);
+        const auto count = tree_.leafCount();
+        seed_ = tree_.locateSeed(config_.seed);
+        std::uint8_t flag;
+        gpu::check(cudaMemcpy(&flag,tree_.deviceFlags()+seed_,1,cudaMemcpyDeviceToHost),"adaptive seed");
+        if (flag & LeafSurface) throw std::invalid_argument("moving wall cut the IBM seed cell");
+        neighbors_.resizeDiscard(6*count);
+        tree_.zones_.resizeDiscard(count);
+        indexFaces<<<blocks(count),threads>>>(tree_.deviceView(), neighbors_.data());
+        gpu::check(cudaGetLastError(), "adaptive IBM neighbors");
+        const auto labels = tree_.labelComponents(tree_.deviceFlags(), neighbors_.data());
+        zones<<<blocks(count),threads>>>(count,labels,tree_.deviceFlags(),seed_,tree_.zones_.data());
+        gpu::check(cudaGetLastError(), "adaptive IBM zones");
+        tree_.zonesValid_ = true;
+        return tree_.deviceView();
+    }
     updateCuts<<<blocks(n),threads>>>(tree_.deviceView(), bvh, seed_, nextFlags_.data(), invalid_.data());
     gpu::check(cudaGetLastError(), "update IBM CUT flags");
     const auto invalid = invalid_.download().front();
@@ -189,7 +207,7 @@ OcTreeDeviceView FixedMotion3D::updateDevice(const Pose3D& pose) {
     return tree_.deviceView();
 }
 
-const OcTreeData& FixedMotion3D::tree() const {
+const OcTreeData& IbmMotion3D::tree() const {
     if (!tree_.hasZones()) throw std::logic_error("call updateDevice before reading a 3D frame");
     return tree_;
 }

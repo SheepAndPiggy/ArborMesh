@@ -316,7 +316,9 @@ public:
     OcTreeHostData download() const;
 
 private:
-    friend class FixedMotion3D;
+    friend class IbmMotion3D;
+    friend class AdaptiveLayout3D;
+    BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers);
     void buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset);
 
     // Splits every leaf with split[i] != 0 into its eight children, keeping

@@ -44,6 +44,11 @@ def main(folder):
         assert curr[b'surface'] == bytes(z == 1 for z in zones)
         assert all(level == 6 for level, z in zip(curr[b'level'], zones) if z == 1)
 
+    adaptive = folder/'adaptive'
+    subprocess.run([*cmd, '--adaptive-motion', '--out', adaptive], check=True)
+    sizes = [len(frame(adaptive/item.get('file'))[b'zone']) for item in series]
+    assert sizes[0] == sizes[-1] and min(sizes) < max(sizes) < len(first[b'zone'])
+
     def reject(*options):
         result = subprocess.run([*cmd, *options], capture_output=True)
         assert result.returncode != 0 and result.stderr

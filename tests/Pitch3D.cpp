@@ -69,6 +69,16 @@ void otherPoses(const mesh::Geometry& wall) {
     rebuilt.balance();
     rebuilt.classifyZones(cfg.seed);
     compare(fixed.tree().download(),rebuilt.download(),rebuilt.grid());
+    for (const unsigned layers : {0u,1u,3u}) {
+        cfg.layers = layers;
+        AdaptiveMotion3D local(cfg,wall);
+        local.updateDevice(pose);
+        rebuilt.refineCutLayers(surface,layers);
+        rebuilt.classifyZones(cfg.seed);
+        const auto actual = local.tree().download(), reference = rebuilt.download();
+        compare(actual,reference,rebuilt.grid());
+        check(actual.codes == reference.codes && actual.levels == reference.levels, "adaptive layer layout");
+    }
     cfg.seed = rotated.positions.front();
     FixedMotion3D blocked(cfg,wall);
     mustFail([&] { blocked.updateDevice(pose); });
@@ -91,8 +101,8 @@ void run(const mesh::Geometry& wall, const std::vector<Pose3D>& poses, Level lev
     invalid.axis = {};
     mustFail([&] { motion.updateDevice(invalid); });
     check(first.zones == motion.tree().download().zones, "rejected pose damaged frame");
-
-    std::cout << "repeat,frame,fixed_ms,rebuild_ms,fixed_cells,rebuild_cells,cut,zone_mismatches\n";
+    AdaptiveMotion3D adaptive(cfg,wall);
+    std::cout << "repeat,frame,fixed_ms,rebuild_ms,fixed_cells,rebuild_cells,cut,zone_mismatches,adaptive_ms,adaptive_cells\n";
     for (int pass = -1; pass < repeats; ++pass) {
         const auto steps = pass < 0 ? std::size_t{1} : poses.size();
         for (std::size_t k = 0; k < steps; ++k) {
@@ -115,14 +125,21 @@ void run(const mesh::Geometry& wall, const std::vector<Pose3D>& poses, Level lev
                 check(current.codes == view.codes && current.levels == view.levels &&
                       current.count == view.count && current.zones, "changed fixed layout");
             });
+            const auto local = timed([&] { adaptive.updateDevice(pose); });
             if (pass < 0) continue;
             const auto frame = motion.tree().download();
             check(first.codes == frame.codes && first.levels == frame.levels, "fixed topology changed");
-            compare(frame, tree.download(), tree.grid());
+            const auto reference = tree.download();
+            const auto adapted = adaptive.tree().download();
+            compare(frame, reference, tree.grid());
+            compare(adapted, reference, tree.grid());
+            check(adapted.codes == reference.codes && adapted.levels == reference.levels &&
+                  adapted.zones == reference.zones, "adaptive tree does not match rebuild");
             check(stats.cutCount && stats.geomCount && stats.fluidCount, "empty zones");
             if (k == steps-1) check(frame.zones == first.zones, "cycle did not close");
             std::cout << pass << ',' << k << ',' << fixed << ',' << rebuild << ',' << view.count
-                      << ',' << tree.leafCount() << ',' << stats.cutCount << ",0\n";
+                      << ',' << tree.leafCount() << ',' << stats.cutCount << ",0," << local << ','
+                      << adapted.codes.size() << '\n';
         }
     }
 }

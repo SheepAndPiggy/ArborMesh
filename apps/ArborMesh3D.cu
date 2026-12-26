@@ -137,6 +137,7 @@ void row(const char* name, double seconds, const std::string& detail = "") {
 
 struct Options {
     std::string motion;
+    bool adaptive = false;
     mesh::Vec3d pivot, axis{0,0,1};
     unsigned exportEvery = 1;
     std::string surfacePath;
@@ -183,8 +184,8 @@ struct Options {
         "          [--region-mesh <file> L surface|volume]\n"
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
-        "          [--motion poses.txt [--pivot x y z] [--axis x y z] [--export-every N]]\n"
-        "          fixed IBM motion needs --seed and a new or empty --out directory\n"
+        "          [--motion poses.txt [--adaptive-motion] [--pivot x y z] [--axis x y z] [--export-every N]]\n"
+        "          motion needs --seed and a new or empty --out directory\n"
         "          [--medial-points path.vtp]  export retained medial points and sizes (requires --feature-size)\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
@@ -250,6 +251,9 @@ Options parse(int argc, char** argv) {
             if (!o.surfacePath.empty()) throw std::invalid_argument("specify only one surface input");
             o.surfacePath = argv[++i];
             o.surfaceVtu = key == "--surface";
+        } else if (key == "--adaptive-motion") {
+            o.adaptive = true;
+            motionOptions = true;
         } else if (key == "--motion") {
             need(1);
             o.motion = argv[++i];
@@ -391,7 +395,7 @@ Options parse(int argc, char** argv) {
     if (!o.motion.empty() && (!o.blocks.empty() || nearWall || top || o.seeds.size() != 1 ||
         o.featureSizing || !o.regions.empty() || !o.full || o.parts || o.slice || o.wallDistance ||
         o.dat || o.dmh || o.foundationVtu || o.iso)) {
-        throw std::invalid_argument("--motion supports fixed IBM with one --seed and full VTU output only");
+        throw std::invalid_argument("--motion requires IBM with one --seed and full VTU output");
     }
     if (nearWall || top) {
         if (!o.blocks.empty() || o.surfacePath.empty() || !nearWall || nearWall->empty() ||
@@ -538,8 +542,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     auto mark = Clock::now();
     const octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),
                                   octree::motionEnvelope(geometry,poses),o.cutLayers};
-    octree::FixedMotion3D motion(grid,geometry);
-    row("fixed IBM setup", lap(mark));
+    octree::IbmMotion3D motion(grid,geometry,o.adaptive);
+    row(o.adaptive ? "adaptive IBM setup" : "fixed IBM setup", lap(mark));
     fs::create_directories(dir);
     if (!o.dmhOut.empty()) fs::create_directory(o.dmhOut);
     std::ofstream pvd(dir/"motion.pvd");
@@ -550,7 +554,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     for (std::size_t i = 0; i < poses.size(); ++i) {
         mark = Clock::now();
         motion.updateDevice(poses[i]);
-        gpu::check(cudaDeviceSynchronize(), "complete fixed IBM frame");
+        gpu::check(cudaDeviceSynchronize(), "complete IBM frame");
         updates += lap(mark);
         if (i % o.exportEvery && i+1 != poses.size()) continue;
         const auto file = "frame_" + std::to_string(i) + ".vtu";
@@ -566,7 +570,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     }
     pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
-    row("fixed IBM GPU updates", updates, std::to_string(poses.size()) + " frames, " +
+    row(o.adaptive ? "adaptive IBM GPU updates" : "fixed IBM GPU updates", updates, std::to_string(poses.size()) + " frames, " +
         std::to_string(motion.tree().leafCount()) + " leaves");
     row("motion VTU exports", exports);
     if (!o.dmhOut.empty()) row("motion DMH exports", dmhTime);

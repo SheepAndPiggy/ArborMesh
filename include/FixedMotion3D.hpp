@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RefineRegion.hpp"
+#include "AdaptiveLayout3D.hpp"
 
 namespace octree {
 
@@ -24,17 +25,18 @@ void transform(mesh::Geometry& geometry, const Pose3D& pose);
 Domain motionEnvelope(const mesh::Geometry& geometry, const std::vector<Pose3D>& poses);
 refine::RefineRegion motionRegion(const MotionGrid3D& config, const GridGeometry& grid);
 
-// IBM only. Leaf IDs, levels and Morton codes stay fixed for the lifetime
-// of this object. Flags and zones are borrowed until the next update.
-class FixedMotion3D {
+// All device pointers are borrowed until the next update.
+class IbmMotion3D {
 public:
-    FixedMotion3D(const MotionGrid3D& config, const mesh::Geometry& wall);
+    IbmMotion3D(const MotionGrid3D& config, const mesh::Geometry& wall, bool adaptive);
     OcTreeDeviceView updateDevice(const Pose3D& pose);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     const OcTreeData& tree() const;
 
 private:
-    Domain envelope_;
+    MotionGrid3D config_;
+    bool adaptive_;
+    AdaptiveLayout3D layout_;
     OcTreeData tree_;
     surface::SurfaceData reference_;
     gpu::DeviceArray<surface::TriangleD> posed_;
@@ -43,6 +45,19 @@ private:
     gpu::DeviceArray<unsigned> neighbors_, invalid_;
     gpu::DeviceArray<std::uint8_t> nextFlags_;
     unsigned seed_;
+};
+
+// Leaf IDs, levels and Morton codes stay fixed in this mode.
+class FixedMotion3D : public IbmMotion3D {
+public:
+    FixedMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall)
+        : IbmMotion3D(cfg,wall,false) {}
+};
+
+class AdaptiveMotion3D : public IbmMotion3D {
+public:
+    AdaptiveMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall)
+        : IbmMotion3D(cfg,wall,true) {}
 };
 
 } // namespace octree
