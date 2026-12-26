@@ -1,0 +1,55 @@
+#pragma once
+#include "Overset2D.hpp"
+#include <optional>
+
+namespace mesh2d {
+// Absolute rigid transform, not an increment from the preceding frame.
+struct Pose2D {
+    Vec2 pivot;
+    double radians = 0;
+    Vec2 translation;
+};
+struct MotionGrid {
+    quadtree::Domain domain;
+    Vec2 root, seed;
+    quadtree::Level level;
+    Box envelope; // contains every posed wall (IBM) or Top (OverSet)
+    unsigned layers = 0;
+};
+
+void transform(Geometry& geometry, const Pose2D& pose);
+void transform(OversetInput& input, const Pose2D& pose);
+quadtree::RefineRegion motionRegion(const MotionGrid& config, quadtree::GridGeometry grid);
+
+// CPU connectivity and device Morton layout are built once. A frame remains
+// valid until the next update. Background IDs include masked OverSet cells.
+class FixedMotion2D {
+public:
+    FixedMotion2D(MotionGrid config, Geometry wall);
+    FixedMotion2D(MotionGrid config, OversetInput blocks);
+    const OversetMesh& update(const Pose2D& pose);
+    const quadtree::HostData& layout() const noexcept { return layout_; }
+    const std::vector<unsigned>& changedCells() const noexcept { return changed_; }
+    const std::vector<unsigned>& exposedCells() const noexcept { return exposed_; }
+    const Geometry& wall() const noexcept { return posed_ ? posed_->wall : boundary_; }
+private:
+    void initialize();
+    void classify();
+    void reconnect();
+    MotionGrid config_;
+    Geometry reference_, boundary_;
+    std::optional<OversetInput> blocks_, posed_;
+    quadtree::QuadTreeData tree_;
+    quadtree::HostData layout_;
+    OversetMesh frame_;
+    std::size_t fixedPoints_ = 0;
+    std::vector<std::uint8_t> nextZones_;
+    unsigned seed_ = 0;
+    bool initialized_ = false;
+    std::vector<unsigned> changed_, exposed_;
+    std::vector<Segment> segments_;
+    gpu::DeviceArray<Segment> deviceSegments_;
+    gpu::DeviceArray<unsigned> neighbors_, mask_, parent_;
+    gpu::DeviceArray<std::uint8_t> zones_;
+};
+}

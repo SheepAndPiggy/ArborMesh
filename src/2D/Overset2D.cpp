@@ -1,4 +1,4 @@
-#include "Overset2D.hpp"
+#include "FixedMotion2D.hpp"
 #include "VolumeMesh.hpp"
 #include <fstream>
 #include <iomanip>
@@ -125,11 +125,11 @@ OversetInput::OversetInput(const std::vector<std::string>& paths) {
     validateGeometry(top);
 }
 
-OversetMesh assembleOverset(const OversetInput& input, const quadtree::QuadTreeData& tree) {
-    const auto leaves = tree.download();
-    const auto grid = tree.grid();
-    if (!tree.hasZones()) throw std::invalid_argument("Classify against Top before assembly");
-    OversetMesh result;
+// Static exports compact the background. With a fixed layout the unperforated
+// mesh is already available and inactive cells keep their original IDs.
+static void connectOverset(OversetMesh& result, const OversetInput& input, const quadtree::HostData& leaves,
+                    const quadtree::GridGeometry& grid, std::size_t fixedPoints) {
+    result.links.clear();
     auto& m = result.mesh;
     std::vector<unsigned> strip;
     struct Edge { unsigned cell, side; std::vector<Span> spans; };
@@ -137,11 +137,13 @@ OversetMesh assembleOverset(const OversetInput& input, const quadtree::QuadTreeD
     std::vector<std::size_t> first;
     quadtree::HostData active;
     for (std::size_t i=0; i<leaves.codes.size(); ++i) {
-        if (leaves.zones[i]==mesh::GEOM_ZONE) continue;
-        const unsigned id = active.codes.size();
-        active.codes.push_back(leaves.codes[i]);
-        active.levels.push_back(leaves.levels[i]);
-        active.zones.push_back(mesh::FLUID_ZONE);
+        if (!fixedPoints && leaves.zones[i]==mesh::GEOM_ZONE) continue;
+        const unsigned id = fixedPoints ? i : active.codes.size();
+        if (!fixedPoints) {
+            active.codes.push_back(leaves.codes[i]);
+            active.levels.push_back(leaves.levels[i]);
+            active.zones.push_back(mesh::FLUID_ZONE);
+        }
         first.push_back(edges.size());
         if (leaves.zones[i]!=mesh::CUT_ZONE) continue;
         strip.push_back(id);
@@ -160,9 +162,17 @@ OversetMesh assembleOverset(const OversetInput& input, const quadtree::QuadTreeD
     }
     first.push_back(edges.size());
     if (strip.empty() || edges.empty()) throw std::invalid_argument("No resolved Top hole; increase --level");
-    m = makeMesh(grid,active);
+    if (!fixedPoints) m = makeMesh(grid,active);
+    const auto bgCount = fixedPoints ? leaves.codes.size() : active.codes.size();
+    const bool reuse = m.quads.size() > bgCount;
+    std::size_t point = fixedPoints ? fixedPoints : m.points.size();
+    std::size_t next = bgCount;
     m.oversetState.assign(m.quads.size(),1);
     m.blockId.assign(m.quads.size(),0);
+    if (fixedPoints) {
+        for (std::size_t i=0;i<bgCount;++i)
+            if (leaves.zones[i]==mesh::GEOM_ZONE) m.oversetState[i] = 0;
+    }
     for (unsigned i : strip) m.oversetState[i] = 2;
     Strip index;
     index.build(m,strip,0,strip.size());
@@ -171,18 +181,26 @@ OversetMesh assembleOverset(const OversetInput& input, const quadtree::QuadTreeD
         ++blockId;
         const auto& rings = block.loops;
         const unsigned n = rings.front().size();
-        const auto base = m.points.size();
+        const auto base = point;
         if (base + n*rings.size() >= UINT32_MAX) throw std::length_error("Too many 2D points");
-        for (const auto& ring : rings) m.points.insert(m.points.end(),ring.begin(),ring.end());
+        point += n*rings.size();
+        if (!reuse) m.points.resize(point);
+        auto dst = m.points.begin()+base;
+        for (const auto& ring : rings) dst = std::copy(ring.begin(),ring.end(),dst);
         bool hasHole = false;
         for (unsigned j=1;j<rings.size();++j) for (unsigned k=0;k<n;++k) {
             const unsigned a = base+(j-1)*n+k, b = base+(j-1)*n+(k+1)%n;
-            const unsigned donor = m.quads.size();
-            m.quads.push_back({a,a+n,b+n,b});
-            m.levels.push_back(0);
-            m.boundaryMask.push_back(0);
-            m.oversetState.push_back(3);
-            m.blockId.push_back(blockId);
+            const unsigned donor = next++;
+            if (!reuse) {
+                m.quads.push_back({a,a+n,b+n,b});
+                m.levels.push_back(0);
+                m.boundaryMask.push_back(0);
+                m.oversetState.push_back(3);
+                m.blockId.push_back(blockId);
+            } else {
+                m.oversetState[donor] = 3;
+                m.blockId[donor] = blockId;
+            }
             const auto q = vertices(m,donor);
             Box box{q[0],q[0]};
             for (int t=0;t<4;++t) {
@@ -230,6 +248,16 @@ OversetMesh assembleOverset(const OversetInput& input, const quadtree::QuadTreeD
         }
         if (start < 1-1e-10) throw std::runtime_error("Uncovered 2D receiver edge; check Top clearance and level");
     }
+}
+
+void FixedMotion2D::reconnect() {
+    connectOverset(frame_,*posed_,layout_,tree_.grid(),fixedPoints_);
+}
+
+OversetMesh assembleOverset(const OversetInput& input, const quadtree::QuadTreeData& tree) {
+    if (!tree.hasZones()) throw std::invalid_argument("Classify against Top before assembly");
+    OversetMesh result;
+    connectOverset(result,input,tree.download(),tree.grid(),0);
     return result;
 }
 

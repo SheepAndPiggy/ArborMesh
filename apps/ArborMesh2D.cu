@@ -1,4 +1,4 @@
-#include "Overset2D.hpp"
+#include "Motion2D.hpp"
 #include "SurfaceQueries2D.cuh"
 #include "MedialPointsWriter.hpp"
 #include <algorithm>
@@ -19,6 +19,8 @@ __global__ void sampleSizes(mesh2d::SizeFieldView field, const mesh2d::Vec2* poi
 struct Options {
     std::string geometry, output, medialOutput, sizeOutput, medialPoints;
     std::vector<std::string> blocks;
+    std::string motion;
+    std::optional<mesh2d::Vec2> pivot;
     quadtree::Domain domain;
     mesh2d::Vec2 root, seed;
     quadtree::Level level = 1;
@@ -30,6 +32,7 @@ struct Options {
 void usage() {
     std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
                  "  --root dx dy --level L --seed x y --out prefix\n"
+                 "  [--motion poses.txt --pivot x y]  rigid frames: time degrees dx dy; --out is a directory\n"
                  "  [--feature-size] [--gradation A] [--gap-layers N]\n"
                  "  [--circle-points N] [--sharp-angle degrees] [--wall-distance] [--tecplot]\n"
                  "  [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
@@ -78,6 +81,11 @@ Options parse(int argc, char** argv) {
         const auto option = token();
         if (option == "--geometry") o.geometry = token();
         else if (option == "--overset-block") o.blocks.push_back(token());
+        else if (option == "--motion") {
+            o.motion = token();
+            if (o.motion.empty()) throw std::invalid_argument("Empty motion path");
+        }
+        else if (option == "--pivot") o.pivot = point();
         else if (option == "--out") o.output = token();
         else if (option == "--medial-axis-csv") o.medialOutput = token();
         else if (option == "--medial-points") o.medialPoints = token();
@@ -116,6 +124,9 @@ Options parse(int argc, char** argv) {
     if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || !seed || !level) {
         throw std::invalid_argument("Required: exactly one of --geometry or --overset-block, plus --domain --root --level --seed --out");
     }
+    if (o.pivot && o.motion.empty()) throw std::invalid_argument("--pivot requires --motion");
+    if (!o.motion.empty() && (o.feature || !o.regions.empty() || !o.medialOutput.empty()))
+        throw std::invalid_argument("Fixed motion uses the trajectory envelope; feature fields, regions and medial output are unsupported");
     if (!o.blocks.empty()) {
         if (!o.sizeOutput.empty() || !o.medialOutput.empty() || !o.medialPoints.empty())
             throw std::invalid_argument("2D OverSet does not export IBM diagnostic files");
@@ -165,6 +176,12 @@ int main(int argc, char** argv) {
         std::unique_ptr<mesh2d::OversetInput> blocks;
         if (!options.blocks.empty()) blocks = std::make_unique<mesh2d::OversetInput>(options.blocks);
         const auto geometry = blocks ? blocks->wall : mesh2d::readGeometry(options.geometry);
+        if (!options.motion.empty()) {
+            runMotion({options.domain,options.root,options.seed,options.level,{},options.cutLayers},
+                      readMotion(options.motion,options.pivot.value_or(mesh2d::Vec2{})),
+                      geometry,blocks.get(),options.output,options.distance,options.tecplot);
+            return 0;
+        }
         const auto readEnd = std::chrono::steady_clock::now();
         mesh2d::SurfaceData surface(geometry);
         quadtree::QuadTreeData tree(options.domain, options.root);

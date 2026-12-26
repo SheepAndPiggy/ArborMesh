@@ -94,6 +94,12 @@ void Mesh::writeVtu(const std::string& path) const {
     if (!oversetState.empty()) {
         field("overset_state", oversetState);
         field("block_id", blockId);
+        if (std::find(oversetState.begin(),oversetState.end(),0) != oversetState.end()) {
+            std::vector<std::uint8_t> ghost;
+            ghost.reserve(oversetState.size());
+            for (auto state : oversetState) ghost.push_back(state ? 0 : 32); // VTK HIDDENCELL
+            field("vtkGhostType", ghost);
+        }
     }
     out << "</CellData>\n<PointData>\n";
     if (!pointDistance.empty()) {

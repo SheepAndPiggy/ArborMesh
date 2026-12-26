@@ -1,0 +1,97 @@
+#pragma once
+#include "FixedMotion2D.hpp"
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <numbers>
+#include <sstream>
+
+namespace {
+struct TimedPose {
+    double time;
+    mesh2d::Pose2D pose;
+};
+
+std::vector<TimedPose> readMotion(const std::string& path, mesh2d::Vec2 pivot) {
+    std::ifstream file(path);
+    if (!file) throw std::runtime_error("Cannot read motion file: "+path);
+    std::vector<TimedPose> poses;
+    std::string line;
+    while (std::getline(file,line)) {
+        std::istringstream row(line.substr(0,line.find('#')));
+        row >> std::ws;
+        if (row.eof()) continue;
+        double t, degrees, dx, dy;
+        std::string extra;
+        if (!(row >> t >> degrees >> dx >> dy) || (row >> extra) ||
+            !(std::isfinite(t) && std::isfinite(degrees) && std::isfinite(dx) && std::isfinite(dy)) ||
+            (!poses.empty() && t<=poses.back().time))
+            throw std::invalid_argument("Motion rows require increasing time, angle (degrees), dx, dy");
+        poses.push_back({t,{pivot,degrees*(std::numbers::pi/180),{dx,dy}}});
+    }
+    if (!file.eof() || poses.empty()) throw std::runtime_error("Empty or unreadable motion file");
+    return poses;
+}
+
+void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
+               const mesh2d::Geometry& wall, const mesh2d::OversetInput* blocks,
+               const std::filesystem::path& directory, bool distance, bool tecplot) {
+    using namespace mesh2d;
+    if (std::filesystem::exists(directory) && !std::filesystem::is_empty(directory))
+        throw std::invalid_argument("Motion output must be a new or empty directory");
+    const auto& boundary = blocks ? blocks->top : wall;
+    auto& box = config.envelope;
+    box = {config.domain.max,config.domain.min};
+    for (const auto& step : poses) {
+        auto g = boundary;
+        transform(g,step.pose);
+        for (const auto& ring : g.loops) for (auto p : ring) {
+            box.lo = {std::min(box.lo.x,p.x),std::min(box.lo.y,p.y)};
+            box.hi = {std::max(box.hi.x,p.x),std::max(box.hi.y,p.y)};
+        }
+    }
+    auto grid = blocks ? FixedMotion2D(config,*blocks) : FixedMotion2D(config,wall);
+    std::optional<SurfaceData> reference;
+    if (distance) reference.emplace(wall);
+    std::filesystem::create_directories(directory);
+    std::ofstream pvd(directory/"motion.pvd"), log(directory/"steps.csv");
+    pvd.exceptions(std::ios::failbit | std::ios::badbit);
+    log.exceptions(std::ios::failbit | std::ios::badbit);
+    pvd << std::setprecision(17)
+        << "<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n<Collection>\n";
+    log << std::setprecision(17) << "frame,time,update_ms,changed,exposed,links\n";
+    for (std::size_t i=0;i<poses.size();++i) {
+        const auto& step = poses[i];
+        const auto start = std::chrono::steady_clock::now();
+        const auto& frame = grid.update(step.pose);
+        const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        const auto name = "frame_"+std::to_string(i);
+        const auto prefix = (directory/name).string();
+        auto write = [&](const Mesh& mesh) {
+            mesh.writeVtu(prefix+".vtu");
+            if (tecplot) mesh.writeTecplot(prefix+".dat");
+        };
+        if (reference) {
+            // Query the reference wall in body coordinates; its LBVH stays fixed.
+            auto output = frame.mesh;
+            Geometry local{{output.points}};
+            const auto& p = step.pose;
+            transform(local,{p.pivot+p.translation,-p.radians,p.translation*(-1)});
+            output.pointDistance = reference->signedDistances(local.loops.front());
+            write(output);
+        } else write(frame.mesh);
+        if (blocks) frame.writeLinks(prefix+"_links.csv");
+        pvd << "<DataSet timestep=\"" << step.time << "\" part=\"0\" file=\"" << name << ".vtu\"/>\n";
+        log << i << ',' << step.time << ',' << ms << ',' << grid.changedCells().size()
+            << ',' << grid.exposedCells().size() << ',' << frame.links.size() << '\n';
+    }
+    pvd << "</Collection>\n</VTKFile>\n";
+    pvd.close();
+    log.close();
+    std::cout << "Fixed background: " << grid.layout().codes.size() << " leaves, "
+              << poses.size() << " frames, " << (directory/"motion.pvd") << '\n';
+}
+}
