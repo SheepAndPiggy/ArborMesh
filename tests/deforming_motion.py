@@ -39,10 +39,45 @@ def deform_wall(folder, wall):
     return shape, manifest
 
 
+def check_modes(folder, app, examples):
+    wall=Path(examples)/'wall.vtu'
+    _, points=coordinates(wall)
+    left=[(.02*z,.07*x*y,.015*y) for x,y,z in points]
+    right=[(-.035*y,.022*x,.013*x*z) for x,y,z in points]
+    def save(name, vectors):
+        (folder/name).write_text(''.join(' '.join(map(str,p))+'\n' for p in vectors))
+    save('left mode.disp',left)
+    save('right.disp',right)
+    modal=folder/'modes.txt'
+    expanded=folder/'expanded.txt'
+    poses=folder/'poses.txt'
+    with modal.open('w') as out, expanded.open('w') as full, poses.open('w') as rigid:
+        print('@mode "left mode.disp" -\n@mode right.disp right.disp',file=out)
+        for i,(t,a,b) in enumerate([(0,0,0),(.04,.5,-1),(.6,-1,.25),(1,0,0)]):
+            print(t,a,b,file=out)
+            print(t,0,0,0,0,0,1,3*a,-1.2,0,0,0,0,0,0,1,0,-3*b,1.2,0,0,file=rigid)
+            save(f'a{i}.disp',[[a*u+b*v for u,v in zip(p,q)] for p,q in zip(left,right)])
+            save(f'b{i}.disp',[[b*v for v in q] for q in right])
+            print(t,f'a{i}.disp',f'b{i}.disp',file=full)
+    block=['--overset-block',wall,Path(examples)/'near-wall.vtu',Path(examples)/'top.vtu']
+    for kind,geometry in [('ibm',['--surface',wall]*2),('ov',block*2+['--donors'])]:
+        prefix=[app,*geometry,'--body-motion',poses,'--domain','-3','-3','-3','3','3','3',
+                '--root','1','1','1','--seed','-2.8','2.8','2.8','--level','4',
+                '--adaptive-motion','--feature-size','--gradation','1.6','--stable-contacts']
+        results=[]
+        for path in [modal,expanded]:
+            output=folder/(kind+path.stem)
+            subprocess.run([*prefix,'--deform',path,'--out',output],check=True,stdout=subprocess.DEVNULL)
+            results.append({p.name:p.read_bytes() for p in output.iterdir()})
+        assert results[0]==results[1], kind
+        assert results[0]['frame_1.vtu']!=results[0]['frame_2.vtu']
+
+
 def run(folder):
     app, examples = sys.argv[1:]
     wall = Path(examples)/'wall.vtu'
     shape, manifest = deform_wall(folder, wall)
+    check_modes(folder,app,examples)
     common = [app, '--domain','-2','-2','-2','2','2','2','--seed','-1.8','-1.8','-1.8',
               '--root','1','1','1','--level','5','--cut-layers','2']
     cmd = [*common,'--surface',wall,'--deform',manifest]
@@ -124,6 +159,12 @@ def run(folder):
     reject('0 - extra\n')
     reject('0 -\n','--motion',manifest)
     reject('0 -\n','--stable-contacts')
+    reject('@mode -\n0 1')
+    reject('@mode "new points.xyz"\n0 1')
+    reject('0 -\n@mode valid.disp\n1 1')
+    reject('@mode valid.disp\n0 1 2')
+    reject('@mode valid.disp\n0 nan')
+    reject('@mode valid.disp\n0')
     (folder/'short.xyz').write_text('1 2 3\n')
     reject('0 short.xyz')
     for invalid in ('+-.1 0 0', '1-2 3', '0 0 0 4', '0 0 1e999'):

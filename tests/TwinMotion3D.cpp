@@ -145,7 +145,9 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
     std::vector<Pair> points;
 #ifndef TWIN_BASELINE
     if (flex) {
-        motion_io::VertexSequence path(dir/(ibm?"ibm":"overset")/"deform.txt",2);
+        const auto* reference=ibm ? &wall : &block.wall.geometry;
+        const std::array walls{reference,reference};
+        motion_io::VertexSequence path(dir/(ibm?"ibm":"overset")/"deform.txt",walls);
         if (path.times()!=times) throw std::invalid_argument("mismatched flexible wing times");
         points.resize(poses.size());
         for (unsigned i=0;i<poses.size();++i) for (unsigned b=0;b<2;++b)

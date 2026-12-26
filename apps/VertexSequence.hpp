@@ -6,21 +6,51 @@
 #include <charconv>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace motion_io {
 
-// Only filenames and times are kept across steps. Coordinates are streamed
-// in the body's original point order, so all topology remains reusable.
+// Each active column is one displacement field in original vertex order.
+// The same arithmetic is used for the host envelope and the CUDA frame.
+struct BasisView {
+    const mesh::Vec3d* values;
+    const unsigned* columns;
+    std::size_t points, modes;
+#ifdef __CUDACC__
+    __host__ __device__
+#endif
+    mesh::Vec3d at(std::size_t i, const double* weights) const {
+        mesh::Vec3d u{};
+        for (std::size_t j=0;j<modes;++j) {
+            const auto v=values[(j+1)*points+i];
+            const auto c=weights[columns[j]];
+            u.x=::fma(c,v.x,u.x);
+            u.y=::fma(c,v.y,u.y);
+            u.z=::fma(c,v.z,u.z);
+        }
+        const auto& p=values[i];
+        return {p.x+u.x,p.y+u.y,p.z+u.z};
+    }
+};
+
+struct Basis {
+    std::vector<mesh::Vec3d> values; // reference first
+    std::vector<unsigned> columns;
+};
+
+// Stream individual shapes, or retain fixed modes and a table of weights.
 class VertexSequence {
 public:
-    explicit VertexSequence(const std::filesystem::path& file, std::size_t bodies) {
+    VertexSequence(const std::filesystem::path& file, std::span<const mesh::Geometry* const> walls) {
         std::ifstream input(file);
         if (!input) throw std::invalid_argument("cannot open deformation manifest "+file.string());
         std::string line;
@@ -30,29 +60,95 @@ public:
             std::istringstream fields(line);
             if (done(fields)) continue;
             const auto where=file.string()+":"+std::to_string(lineNo);
+            if (fields.peek()=='@') {
+                std::string tag;
+                fields>>tag;
+                if (tag!="@mode" || !times_.empty() || width_==UINT32_MAX)
+                    throw std::invalid_argument(where+" expected @mode before all time rows");
+                if (basis_.empty()) {
+                    basis_.resize(walls.size());
+                    for (std::size_t i=0;i<walls.size();++i) basis_[i].values=walls[i]->positions;
+                }
+                bool any=false;
+                const auto paths=files(fields,walls.size(),file,where);
+                for (std::size_t i=0;i<walls.size();++i) {
+                    if (paths[i].empty()) continue;
+                    if (paths[i].extension()!=".disp")
+                        throw std::invalid_argument(where+" @mode requires .disp or -");
+                    const auto mode=coordinates(paths[i],*walls[i],where+" "+paths[i].string(),true);
+                    auto& b=basis_[i];
+                    b.columns.push_back(width_);
+                    b.values.insert(b.values.end(),mode.begin(),mode.end());
+                    any=true;
+                }
+                if (!any) throw std::invalid_argument(where+" no active displacement field");
+                ++width_;
+                continue;
+            }
             double time;
             if (!(fields>>time) || !std::isfinite(time) || (!times_.empty() && time<=times_.back()))
                 throw std::invalid_argument(where+" requires a strictly increasing finite time");
             times_.push_back(time);
-            auto& paths=rows_.emplace_back();
-            for (std::size_t i=0; i<bodies; ++i) {
-                std::string name;
-                if (done(fields) || !(fields>>std::quoted(name)) || name.empty())
-                    throw std::invalid_argument(where+" requires a path for every body");
-                paths.push_back(name=="-" ? std::filesystem::path{} : file.parent_path()/name);
+            if (!width_) {
+                rows_.push_back(files(fields,walls.size(),file,where));
+            } else {
+                for (unsigned i=0;i<width_;++i) {
+                    double c;
+                    if (!(fields>>c) || !std::isfinite(c))
+                        throw std::invalid_argument(where+" requires one finite weight per @mode");
+                    weights_.push_back(c);
+                }
+                if (!done(fields)) throw std::invalid_argument(where+" extra modal weight");
             }
-            if (!done(fields)) throw std::invalid_argument(where+" unexpected extra path");
         }
         if (input.bad() || times_.empty()) throw std::invalid_argument("invalid or empty deformation manifest");
     }
 
     const std::vector<double>& times() const { return times_; }
+    // Transfer the fields after the envelope pass. Only weights remain
+    // on the host during a modal run.
+    std::vector<Basis> takeBasis() { return std::move(basis_); }
+    std::span<const double> weights(std::size_t frame) const {
+        return std::span(weights_).subspan(frame*width_,width_);
+    }
 
     std::vector<mesh::Vec3d> read(std::size_t frame, std::size_t body, const mesh::Geometry& ref) const {
+        if (width_) {
+            const auto& b=basis_.at(body);
+            const BasisView mode{b.values.data(),b.columns.data(),ref.positions.size(),b.columns.size()};
+            std::vector<mesh::Vec3d> points(mode.points);
+            const auto c=weights(frame);
+            for (std::size_t i=0;i<mode.points;++i) {
+                const auto p=mode.at(i,c.data());
+                if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                    throw std::invalid_argument("non-finite modal position at frame "+std::to_string(frame));
+                points[i]=p;
+            }
+            return points;
+        }
         const auto& path=rows_.at(frame).at(body);
         if (path.empty()) return ref.positions;
         const auto where="deformation frame "+std::to_string(frame)+", body "+std::to_string(body+1)+
                          " ("+path.string()+")";
+        return coordinates(path,ref,where,false);
+    }
+
+private:
+    static std::vector<std::filesystem::path> files(std::istream& fields,std::size_t bodies,
+            const std::filesystem::path& file,const std::string& where) {
+        std::vector<std::filesystem::path> paths;
+        for (std::size_t i=0;i<bodies;++i) {
+            std::string name;
+            if (done(fields) || !(fields>>std::quoted(name)) || name.empty())
+                throw std::invalid_argument(where+" requires a path for every body");
+            paths.push_back(name=="-" ? std::filesystem::path{} : file.parent_path()/name);
+        }
+        if (!done(fields)) throw std::invalid_argument(where+" unexpected extra path");
+        return paths;
+    }
+
+    static std::vector<mesh::Vec3d> coordinates(const std::filesystem::path& path,
+            const mesh::Geometry& ref, const std::string& where, bool mode) {
         const auto n=ref.positions.size();
         std::vector<mesh::Vec3d> points;
         if (path.extension()==".vtu") {
@@ -82,7 +178,7 @@ public:
                 if (points.size()>=n || !coordinate(cursor,end,p.x) || !coordinate(cursor,end,p.y) ||
                     !coordinate(cursor,end,p.z) || (cursor!=end && *cursor!='#'))
                     throw std::invalid_argument(where+" invalid coordinate row "+std::to_string(lineNo));
-                if (displacement) {
+                if (displacement && !mode) {
                     const auto& v=ref.positions[points.size()];
                     p.x+=v.x; p.y+=v.y; p.z+=v.z;
                 }
@@ -97,7 +193,6 @@ public:
         return points;
     }
 
-private:
     static void skip(const char*& p, const char* end) {
         while (p!=end && std::isspace(static_cast<unsigned char>(*p))) ++p;
     }
@@ -121,6 +216,9 @@ private:
     }
     std::vector<double> times_;
     std::vector<std::vector<std::filesystem::path>> rows_;
+    std::vector<Basis> basis_;
+    std::vector<double> weights_;
+    unsigned width_=0;
 };
 
 } // namespace motion_io

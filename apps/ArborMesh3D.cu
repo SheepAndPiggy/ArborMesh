@@ -195,7 +195,7 @@ struct Options {
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
         "          [--motion poses.txt [--adaptive-motion] [--pivot x y z] [--axis x y z] [--export-every N]]\n"
         "          or --body-motion file: time then pivot xyz, axis xyz, degrees, translation xyz per body\n"
-        "          [--deform frames.txt]  time followed by .xyz, .disp or .vtu per wall\n"
+        "          [--deform frames.txt]  per-wall coordinates or @mode displacements and time weights\n"
         "          motion needs --seed and a new or empty --out directory\n"
         "          [--medial-points path.vtp]  export retained medial points and sizes (requires --feature-size)\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
@@ -568,6 +568,16 @@ __global__ void sampleTargets(feature::SizeFieldView field, octree::OcTreeDevice
     target[i] = field.at(p);
 }
 
+struct DeviceBasis {
+    gpu::DeviceArray<mesh::Vec3d> values,points;
+    gpu::DeviceArray<unsigned> columns;
+};
+
+__global__ void composeWall(motion_io::BasisView basis,const double* weights,mesh::Vec3d* points) {
+    const auto i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i<basis.points) points[i]=basis.at(i,weights);
+}
+
 int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
               std::vector<mesh::Geometry> walls, std::vector<overset::Block> blocks = {}) {
     namespace fs = std::filesystem;
@@ -606,10 +616,13 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         times.push_back(t);
     }
     if (input.bad()) throw std::runtime_error("error reading motion file");
+    auto mark = Clock::now();
     std::optional<motion_io::VertexSequence> sequence;
     std::vector<const mesh::Geometry*> reference;
     if (!o.deform.empty()) {
-        sequence.emplace(o.deform,bodies);
+        for (std::size_t i=0;i<bodies;++i)
+            reference.push_back(blocks.empty() ? &walls[i] : &blocks[i].wall.geometry);
+        sequence.emplace(o.deform,reference);
         if (o.motion.empty()) {
             times=sequence->times();
             poses.resize(times.size());
@@ -617,8 +630,6 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         } else if (sequence->times()!=times) {
             throw std::invalid_argument("deformation and rigid times must match");
         }
-        for (std::size_t i=0;i<bodies;++i)
-            reference.push_back(blocks.empty() ? &walls[i] : &blocks[i].wall.geometry);
     }
     if (times.empty()) throw std::invalid_argument("empty motion sequence");
     const fs::path dir(o.out);
@@ -626,7 +637,6 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     if (fs::exists(status) && (!fs::is_directory(status) || !fs::is_empty(dir))) {
         throw std::invalid_argument("motion --out must be a new or empty directory");
     }
-    auto mark = Clock::now();
     octree::Domain envelope{domain.max,domain.min};
     auto include = [&](const mesh::Geometry& g, const std::vector<octree::Pose3D>& path) {
         const auto [a,b] = octree::motionEnvelope(g,path);
@@ -648,6 +658,17 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     }
     octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),envelope,o.cutLayers};
     if (o.featureSizing) grid.sizing = o.sizing;
+    std::vector<DeviceBasis> modes;
+    gpu::DeviceArray<double> weights;
+    if (sequence) {
+        const auto basis=sequence->takeBasis();
+        modes.resize(basis.size());
+        for (std::size_t i=0;i<modes.size();++i) {
+            modes[i].values.upload(basis[i].values);
+            modes[i].columns.upload(basis[i].columns);
+            if (!basis[i].columns.empty()) modes[i].points.resizeDiscard(reference[i]->positions.size());
+        }
+    }
     std::unique_ptr<octree::IbmMotion3D> ibm;
     std::unique_ptr<overset::Motion3D> overlap;
     if (blocks.empty()) ibm = std::make_unique<octree::IbmMotion3D>(grid,walls,o.adaptive);
@@ -679,7 +700,23 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     const auto advance=[&](std::size_t i) {
         mark = Clock::now();
         const std::span<const octree::Pose3D> frame(poses.data()+i*stride,stride);
-        if (sequence) {
+        if (!modes.empty()) {
+            const auto c=sequence->weights(i);
+            weights.upload(c.data(),c.size());
+            for (std::size_t b=0;b<bodies;++b) {
+                auto& m=modes[b];
+                const auto& pose=frame[o.independent ? b : 0];
+                if (m.columns.empty()) {
+                    shapes[b]={{m.values.data(),m.values.size()},pose,octree::VertexMemory::Device};
+                    continue;
+                }
+                const auto n=m.points.size();
+                const motion_io::BasisView basis{m.values.data(),m.columns.data(),n,m.columns.size()};
+                composeWall<<<(n+255)/256,256>>>(basis,weights.data(),m.points.data());
+                gpu::check(cudaGetLastError(),"compose modal wall");
+                shapes[b]={{m.points.data(),n},pose,octree::VertexMemory::Device};
+            }
+        } else if (sequence) {
             for (std::size_t b=0;b<bodies;++b) {
                 coords[b]=sequence->read(i,b,*reference[b]);
                 shapes[b]={std::span<const mesh::Vec3d>(coords[b]),frame[o.independent ? b : 0]};
@@ -745,7 +782,10 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         }
     }
     pvd.close();
-    if (sequence) row("vertex file reads",reads);
+    if (!modes.empty())
+        std::cout<<"  modal input: "<<weights.size()<<" coefficients, "<<weights.size()*sizeof(double)
+                 <<" bytes per frame after initial upload\n";
+    else if (sequence) row("vertex file reads",reads);
     if (sequence && overlap)
         std::printf("  volume displacement: max iterations %u, max relative residual %.4e\n",
                     maxIterations,maxResidual);

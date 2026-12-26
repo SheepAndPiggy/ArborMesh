@@ -36,6 +36,32 @@ python3 -B examples/flexible_wings.py flex
 
 在 ParaView 中打开 `flex/frames/motion.pvd`。查看 `zone=1` 的 CUT 层和 `target_size` 尺寸场。去掉 `--adaptive-motion` 会固定背景拓扑。
 
+## 用模态和权重描述长轨迹
+
+如果每一帧能表示成几组固定位移的线性组合，在 `--deform` 清单的开头为每组位移写一行 `@mode`。每行仍按物体顺序提供 `.disp` 文件，用 `-` 表示当前物体不参与这个模态。随后的每一行是时间和每个模态的权重，列顺序与声明顺序一致。权重可以为负数。一个清单只使用一种格式。
+
+```text
+# first wing bends, second wing twists, both change camber
+@mode bend.disp    -
+@mode -            twist.disp
+@mode camber.disp  camber.disp
+0.00  0     0     0
+0.12  0.35 -0.8   0.1
+0.30  1     0.25 -0.4
+0.65  0     0     0
+```
+
+每个顶点的局部位置为参考位置加上位移场的加权和。输入点数、排列和单位与参考物面一致。CPU 用相同的双精度运算计算运动包围范围。随后只上传一次参考位置和有效位移场，逐帧上传权重，在 GPU 上组合出当前顶点。每个物体只存储其实际参与的模态。每帧的权重传输量为模态总数乘 8 字节，另有刚体姿态和网格控制数据。
+
+可直接在本页的两个示例生成命令后加 `--modes`，再使用对应的网格命令。以下命令生成三个基本位移场和两片翼的六条独立权重曲线。
+
+```bash
+python3 -B examples/flexible_wings.py flex --modes
+python3 -B examples/flexible_wings.py flex-ov --overset --modes
+```
+
+如需逐点独立指定运动，使用前面的逐帧坐标或位移文件。输入相同的权重函数，但按不同顺序计算位移时，浮点舍入可能不同。对照时使用相同顺序的双精度乘加，先累加位移，再加参考位置。
+
 ## C++ 调用
 
 `octree::VertexFrame3D` 按顶点顺序接收双精度绝对坐标、可选刚体姿态和数据位置。每个物体一项。主机输入默认 `VertexMemory::Host`，GPU 输入设置为 `VertexMemory::Device`。调用前保证输入已就绪，在调用完成前保持缓冲区有效。下例直接以设备指针更新一个物面。
