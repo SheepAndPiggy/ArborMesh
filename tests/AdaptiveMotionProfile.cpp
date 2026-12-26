@@ -1,4 +1,4 @@
-// Isolate the adaptive path for comparison across releases and Nsight capture.
+// Isolate frame updates for comparison across releases and Nsight capture.
 // Run from the directory containing the pitch/ files from examples/pitch2d.py.
 #include "AdaptiveMotion2D.hpp"
 #include <cuda_profiler_api.h>
@@ -10,9 +10,23 @@
 int main(int argc,char** argv) {
     using namespace mesh2d;
     using Clock=std::chrono::steady_clock;
-    if (argc<4 || argc>5 || (std::string(argv[1])!="ibm" && std::string(argv[1])!="ov")) {
-        std::cerr<<"usage: profile ibm|ov level repeats [trace]\n";
+    if (argc<4 || argc>7 || (std::string(argv[1])!="ibm" && std::string(argv[1])!="ov")) {
+        std::cerr<<"usage: profile ibm|ov level repeats [fixed] [device|stride=N] [trace]\n";
         return 1;
+    }
+    bool trace=false, device=false, fixed=false;
+    unsigned stride=0;
+    for (int i=4;i<argc;++i) {
+        const std::string arg=argv[i];
+        if (arg=="trace") trace=true;
+        else if (arg=="fixed") fixed=true;
+        else if (arg=="device") device=true;
+        else if (arg.starts_with("stride=")) {
+            const int n=std::stoi(arg.substr(7));
+            if (n<=0) return 1;
+            stride=n;
+            device=true;
+        } else return 1;
     }
     const bool overset=std::string(argv[1])=="ov";
     const int level=std::stoi(argv[2]), repeats=std::stoi(argv[3]);
@@ -27,20 +41,33 @@ int main(int argc,char** argv) {
     while (file>>t>>a>>x>>y) path.push_back({{.25,0},a*(std::numbers::pi/180),{x,y}});
     if (path.size()<2 || !file.eof()) return 1;
     std::cout<<"run,frame,setup,ms,n,output,links,reused,cache,search\n";
-    for (int r=-1;r<repeats;++r) {
-        const auto start=Clock::now();
-        auto grid=overset ? AdaptiveMotion2D(cfg,blocks) : AdaptiveMotion2D(cfg,wall);
-        const double setup=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-        for (std::size_t i=0;i<path.size();++i) {
-            if (r==0 && i==1 && argc>4) gpu::check(cudaProfilerStart(),"start capture");
-            const auto t0=Clock::now();
-            const auto& frame=grid.update(path[i]);
-            const double ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
-            const auto& s=grid.stats();
-            if (r>=0) std::cout<<r<<','<<i<<','<<setup<<','<<ms<<','<<grid.layout().codes.size()
-                <<','<<frame.mesh.quads.size()<<','<<frame.links.size()<<','<<s.reusedLinks
-                <<','<<s.cachedEdges<<','<<s.searchedEdges<<'\n';
+    auto measure=[&]<class Grid>() {
+        for (int r=-1;r<repeats;++r) {
+            const auto start=Clock::now();
+            auto grid=overset ? Grid(cfg,blocks) : Grid(cfg,wall);
+            const double setup=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            for (std::size_t i=0;i<path.size();++i) {
+                if (r==0 && i==1 && trace) gpu::check(cudaProfilerStart(),"start capture");
+                const auto t0=Clock::now();
+                DeviceMesh2D s;
+                if (device) {
+                    s=grid.updateDevice(path[i]);
+                    if (stride && (i%stride==0 || i+1==path.size())) grid.download();
+                } else {
+                    const auto& frame=grid.update(path[i]);
+                    s.leaves.count=grid.layout().codes.size();
+                    s.backgroundCount=frame.mesh.quads.size();
+                    s.linkCount=frame.links.size();
+                    if constexpr (std::is_same_v<Grid,AdaptiveMotion2D>) s=grid.deviceView();
+                }
+                const double ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
+                if (r>=0) std::cout<<r<<','<<i<<','<<setup<<','<<ms<<','<<s.leaves.count
+                    <<','<<s.cellCount()<<','<<s.linkCount<<','<<s.reusedLinks
+                    <<','<<s.cachedEdges<<','<<s.searchedEdges<<'\n';
+            }
+            if (r==0 && trace) gpu::check(cudaProfilerStop(),"stop capture");
         }
-        if (r==0 && argc>4) gpu::check(cudaProfilerStop(),"stop capture");
-    }
+    };
+    if (fixed) measure.operator()<FixedMotion2D>();
+    else measure.operator()<AdaptiveMotion2D>();
 }

@@ -40,7 +40,7 @@ std::vector<TimedPose> readMotion(const std::string& path, mesh2d::Vec2 pivot) {
 template<class Grid>
 void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
                const mesh2d::Geometry& wall, const mesh2d::OversetInput* blocks,
-               const std::filesystem::path& directory, bool distance, bool tecplot) {
+               const std::filesystem::path& directory, bool distance, bool tecplot, unsigned exportEvery) {
     using namespace mesh2d;
     if (std::filesystem::exists(directory) && !std::filesystem::is_empty(directory))
         throw std::invalid_argument("Motion output must be a new or empty directory");
@@ -72,7 +72,11 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
     for (std::size_t i=0;i<poses.size();++i) {
         const auto& step = poses[i];
         const auto start = std::chrono::steady_clock::now();
-        const auto& frame = grid.update(step.pose);
+        if (exportEvery) {
+            grid.updateDevice(step.pose);
+            if (i%exportEvery && i+1<poses.size()) continue;
+        }
+        const auto& frame = exportEvery ? grid.download() : grid.update(step.pose);
         const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         const auto name = "frame_"+std::to_string(i);
         const auto prefix = (directory/name).string();

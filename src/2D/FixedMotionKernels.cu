@@ -36,11 +36,11 @@ __global__ void cacheFaces(DeviceView tree, unsigned* neighbors) {
 
 // Only inspect the segment footprint, padded by one bin for contacts on
 // closed grid lines. Long segments are sliced along the dominant axis.
-template<bool sparse = false>
+template<bool sparse = false,bool moving = sparse>
 __global__ void raster(DeviceView tree, unsigned level, const Segment* segments, unsigned* mask,
                        motion::Requirements r = {}, DevicePose pose = {}) {
     auto s = segments[blockIdx.x];
-    if constexpr (sparse) {
+    if constexpr (moving) {
         s.a=pose(s.a);
         s.b=pose(s.b);
     }
@@ -113,9 +113,23 @@ __global__ void label(unsigned n, unsigned seed, unsigned* parents, const Flag* 
 }
 }
 
-__global__ void packLayout(DeviceView tree,const std::uint8_t* zones,std::uint8_t* packed) {
+// The sentinel distinguishes a parent from its first child. Disjoint
+// leaves stay sorted by these keys, even on a rectangular root lattice.
+__global__ void packLayout(DeviceView tree,const std::uint8_t* zones,std::uint8_t* packed,
+                           quadtree::MortonCode* keys,const quadtree::MortonCode* oldKeys,
+                           unsigned oldCount,unsigned* previous) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<tree.count) packed[i]=((tree.levels[i]-1)<<2)|zones[i];
+    if (i>=tree.count) return;
+    packed[i]=((tree.levels[i]-1)<<2)|zones[i];
+    const auto key=(tree.codes[i]<<1)|(1ull<<(2*(tree.grid.unitLevel-tree.levels[i])));
+    keys[i]=key;
+    unsigned lo=0,hi=oldCount;
+    while (lo<hi) {
+        const unsigned mid=lo+(hi-lo)/2;
+        if (oldKeys[mid]<key) lo=mid+1;
+        else hi=mid;
+    }
+    previous[i]=lo<oldCount && oldKeys[lo]==key ? lo : UINT32_MAX;
 }
 
 template<class T>
@@ -125,6 +139,9 @@ static void reserve(gpu::DeviceArray<T>& buf,std::size_t n) {
 
 void AdaptiveMotion2D::adapt(const Pose2D& pose) {
     const auto old=tree_.deviceView();
+    const double units=quadtree::cellUnits(old.grid,1);
+    const auto seed=quadtree::encode((config_.seed.x-old.grid.origin.x)/old.grid.rootSize.x*units,
+                                     (config_.seed.y-old.grid.origin.y)/old.grid.rootSize.y*units);
     const std::size_t n=old.count;
     counters_.resizeDiscard(motion::overflow+1);
     reserve(tree_.offsets_,n+1);
@@ -150,7 +167,7 @@ void AdaptiveMotion2D::adapt(const Pose2D& pose) {
                                                          nullptr,r,DevicePose(pose));
         for (unsigned k=config_.level;k>1;--k)
             motion::propagate<<<groups,threads>>>(r,k,config_.layers==2 && k==config_.level);
-        motion::sizes<<<(n+threads-1)/threads,threads>>>(r,old,offsets);
+        motion::sizes<<<(n+threads-1)/threads,threads>>>(r,old,offsets,seed,config_.level);
         gpu::check(cudaMemset(offsets+n,0,sizeof(*offsets)),"Morton scan tail");
         gpu::check(cub::DeviceScan::ExclusiveSum(scratch_.data(),bytes,offsets,offsets,n+1),"Morton scan");
         std::uint64_t total;
@@ -160,6 +177,7 @@ void AdaptiveMotion2D::adapt(const Pose2D& pose) {
             capacity*=2;
             continue;
         }
+        if (total>>62) throw std::invalid_argument("Moving interface crossed seed");
         if (!total || total>UINT32_MAX) throw std::length_error("Invalid moving leaf count");
         auto grow=[&](auto& buf) {
             buf.resizeDiscard((total+2047)/2048*2048);
@@ -190,7 +208,7 @@ __global__ void packZones(DeviceView tree, const unsigned* seed, unsigned* paren
         (root(parents,i)==root(parents,*seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
 }
 
-void AdaptiveMotion2D::classify(quadtree::HostData& current) {
+void AdaptiveMotion2D::classify() {
     const auto grid=tree_.grid();
     const auto p=config_.seed;
     const double units=quadtree::cellUnits(grid,1);
@@ -201,6 +219,8 @@ void AdaptiveMotion2D::classify(quadtree::HostData& current) {
     reserve(neighbors_,4*n);
     reserve(parents_,n);
     reserve(packed_,n);
+    reserve(keysNow_,n);
+    reserve(devicePrevious_,n);
     reserve(tree_.zones_,n);
     tree_.zones_.resizeDiscard(n);
     auto view=tree_.deviceView();
@@ -209,18 +229,24 @@ void AdaptiveMotion2D::classify(quadtree::HostData& current) {
     reset<<<blocks,threads>>>(n,parents_.data());
     join<<<blocks,threads>>>(n,neighbors_.data(),view.flags,parents_.data());
     packZones<<<blocks,threads>>>(view,counters_.data(),parents_.data(),tree_.zones_.data());
-    packLayout<<<blocks,threads>>>(view,tree_.zones_.data(),packed_.data());
+    packLayout<<<blocks,threads>>>(view,tree_.zones_.data(),packed_.data(),keysNow_.data(),
+                                  keysLast_.data(),view_.leaves.count,devicePrevious_.data());
     gpu::check(cudaGetLastError(),"classify adaptive motion");
+    tree_.zonesValid_=true;
+}
+
+quadtree::HostData AdaptiveMotion2D::readLayout(const std::uint8_t* data,unsigned n) const {
+    quadtree::HostData current;
+    const auto grid=tree_.grid();
     // A complete Morton partition needs just one byte per leaf at the host
     // boundary. Jump to the next sorted root across rectangular domain gaps.
     current.codes.resize(n);
     current.levels.resize(n);
     current.flags.resize(n);
     current.zones.resize(n);
-    gpu::check(cudaMemcpy(current.zones.data(),packed_.data(),n,cudaMemcpyDeviceToHost),"moving layout");
+    gpu::check(cudaMemcpy(current.zones.data(),data,n,cudaMemcpyDeviceToHost),"moving layout");
     std::size_t index=0;
     auto code=roots_.front();
-    const auto seed=quadtree::encode(x,y);
     for (std::size_t i=0;i<n;++i) {
         const auto value=current.zones[i];
         const auto level=static_cast<quadtree::Level>(1+(value>>2));
@@ -229,16 +255,22 @@ void AdaptiveMotion2D::classify(quadtree::HostData& current) {
         current.zones[i]=value&3;
         current.flags[i]=(value&3)==mesh::CUT_ZONE;
         const auto last=quadtree::lastDescendant(grid,code,level);
-        if (current.flags[i] && code<=seed && seed<=last)
-            throw std::invalid_argument("Moving interface crossed seed");
         code=last+1;
         if (last==quadtree::lastDescendant(grid,roots_[index],1) && i+1<n)
             code=roots_.at(++index);
     }
-    tree_.zonesValid_=true;
+    return current;
 }
 
-void FixedMotion2D::classify() {
+__global__ void fixedMetadata(unsigned n,const unsigned* mask,std::uint8_t* flags,
+                              unsigned* previous,bool hasPrior) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=n) return;
+    flags[i]=mask[i];
+    previous[i]=hasPrior ? i : UINT32_MAX;
+}
+
+void FixedMotion2D::classify(const Pose2D* devicePose) {
     const auto n = tree_.leafCount();
     const unsigned blocks = (n+threads-1)/threads;
     if (neighbors_.empty()) {
@@ -249,14 +281,32 @@ void FixedMotion2D::classify() {
         cacheFaces<<<blocks,threads>>>(tree_.deviceView(),neighbors_.data());
         gpu::check(cudaGetLastError(),"cache fixed neighbors");
     }
-    deviceSegments_.upload(segments_);
     mask_.fillBytes(0);
-    raster<<<segments_.size(),threads>>>(tree_.deviceView(),config_.level,deviceSegments_.data(),mask_.data());
+    if (devicePose) {
+        if (!view_.leaves.count) deviceSegments_.upload(validateGeometry(reference_));
+        nextDeviceZones_.resizeDiscard(n);
+        deviceFlags_.resizeDiscard(n);
+        devicePrevious_.resizeDiscard(n);
+        raster<false,true><<<segments_.size(),threads>>>(tree_.deviceView(),config_.level,
+            deviceSegments_.data(),mask_.data(),{},DevicePose(*devicePose));
+        fixedMetadata<<<blocks,threads>>>(n,mask_.data(),deviceFlags_.data(),devicePrevious_.data(),
+                                          initialized_ || view_.leaves.count);
+    } else {
+        deviceSegments_.upload(segments_);
+        raster<<<segments_.size(),threads>>>(tree_.deviceView(),config_.level,deviceSegments_.data(),mask_.data());
+    }
     gpu::check(cudaGetLastError(),"rasterize moving boundary");
     reset<<<blocks,threads>>>(n,parent_.data());
     join<<<blocks,threads>>>(n,neighbors_.data(),mask_.data(),parent_.data());
-    label<<<blocks,threads>>>(n,seed_,parent_.data(),mask_.data(),zones_.data());
+    auto* output=devicePose ? nextDeviceZones_.data() : zones_.data();
+    label<<<blocks,threads>>>(n,seed_,parent_.data(),mask_.data(),output);
     gpu::check(cudaGetLastError(),"classify moving boundary");
+    if (devicePose) {
+        unsigned blocked;
+        gpu::check(cudaMemcpy(&blocked,mask_.data()+seed_,sizeof(blocked),cudaMemcpyDeviceToHost),"fixed seed status");
+        if (blocked) throw std::invalid_argument("Moving interface crossed seed");
+        return;
+    }
     gpu::check(cudaMemcpy(nextZones_.data(),zones_.data(),n,cudaMemcpyDeviceToHost),"download motion zones");
 }
 }

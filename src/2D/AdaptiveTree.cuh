@@ -89,14 +89,19 @@ __device__ unsigned survivor(Requirements r,MortonCode code,unsigned k) {
     }
     return k;
 }
-__global__ void sizes(Requirements r, DeviceView old, std::uint64_t* counts) {
+__global__ void sizes(Requirements r, DeviceView old, std::uint64_t* counts, MortonCode seed, unsigned level) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=old.count) return;
     const auto code=old.codes[i];
     const unsigned k=old.levels[i];
     counts[i]=survivor(r,code,k) ? 1+3ull*r.children(code,k) : 0;
-    // Carry a failed hash insertion through the scan with the leaf count.
-    if (!i && r.counts[overflow]) counts[i]|=1ull<<63;
+    // All CUT leaves are at the finest requested level. Carry seed and
+    // hash errors in the existing count readback, before modifying the tree.
+    if (!i) {
+        const unsigned slot=r.find(seed,level);
+        if (r.counts[overflow]) counts[i]|=1ull<<63;
+        else if (slot<r.capacity && (r.bits[slot]&cut)) counts[i]|=1ull<<62;
+    }
 }
 
 // Each old leaf owns a contiguous output range. Locate each new leaf by

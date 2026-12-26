@@ -21,6 +21,7 @@ struct Options {
     std::vector<std::string> blocks;
     std::string motion;
     bool adaptiveMotion = false;
+    unsigned exportEvery = 0;
     std::optional<mesh2d::Vec2> pivot;
     quadtree::Domain domain;
     mesh2d::Vec2 root, seed;
@@ -33,6 +34,7 @@ struct Options {
 void usage() {
     std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
                  "  --root dx dy --level L --seed x y --out prefix\n"
+                 "  [--export-every N]  with --motion, export every N steps plus the first and last frames\n"
                  "  [--adaptive-motion]  locally refine/coarsen with --motion; reuse validated OverSet donors\n"
                  "  [--motion poses.txt --pivot x y]  rigid frames: time degrees dx dy; --out is a directory\n"
                  "  [--feature-size] [--gradation A] [--gap-layers N]\n"
@@ -84,6 +86,14 @@ Options parse(int argc, char** argv) {
         if (option == "--geometry") o.geometry = token();
         else if (option == "--overset-block") o.blocks.push_back(token());
         else if (option == "--adaptive-motion") o.adaptiveMotion = true;
+        else if (option == "--export-every") {
+            const auto text=token();
+            std::size_t used;
+            const auto n=std::stoll(text,&used);
+            if (used!=text.size() || n<1 || n>std::numeric_limits<unsigned>::max())
+                throw std::invalid_argument("--export-every needs a positive integer");
+            o.exportEvery=static_cast<unsigned>(n);
+        }
         else if (option == "--motion") {
             o.motion = token();
             if (o.motion.empty()) throw std::invalid_argument("Empty motion path");
@@ -127,6 +137,7 @@ Options parse(int argc, char** argv) {
     if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || !seed || !level) {
         throw std::invalid_argument("Required: exactly one of --geometry or --overset-block, plus --domain --root --level --seed --out");
     }
+    if (o.exportEvery && o.motion.empty()) throw std::invalid_argument("--export-every requires --motion");
     if (o.adaptiveMotion && o.motion.empty()) throw std::invalid_argument("--adaptive-motion requires --motion");
     if (o.pivot && o.motion.empty()) throw std::invalid_argument("--pivot requires --motion");
     if (!o.motion.empty() && (o.feature || !o.regions.empty() || !o.medialOutput.empty()))
@@ -184,7 +195,7 @@ int main(int argc, char** argv) {
             const auto run = options.adaptiveMotion ? runMotion<mesh2d::AdaptiveMotion2D> : runMotion<mesh2d::FixedMotion2D>;
             run({options.domain,options.root,options.seed,options.level,{},options.cutLayers},
                       readMotion(options.motion,options.pivot.value_or(mesh2d::Vec2{})),
-                      geometry,blocks.get(),options.output,options.distance,options.tecplot);
+                      geometry,blocks.get(),options.output,options.distance,options.tecplot,options.exportEvery);
             return 0;
         }
         const auto readEnd = std::chrono::steady_clock::now();

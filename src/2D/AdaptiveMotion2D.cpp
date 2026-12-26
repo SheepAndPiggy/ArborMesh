@@ -36,22 +36,35 @@ void AdaptiveMotion2D::initialize() {
     if (!(bound < UINT32_MAX)) throw std::length_error("Motion raster exceeds index range");
     hitCapacity_ = static_cast<unsigned>(bound);
     deviceSegments_.upload(segments);
-    roots_ = tree_.codes_.download();
 }
 
 const OversetMesh& AdaptiveMotion2D::update(const Pose2D& pose) {
-    if (blocks_) {
-        posed_ = *blocks_;
-        transform(*posed_,pose);
-    } else {
-        boundary_ = reference_;
-        transform(boundary_,pose);
-    }
-    const auto& g = posed_ ? posed_->top : boundary_;
+    advance(pose);
+    return download();
+}
+
+DeviceMesh2D AdaptiveMotion2D::deviceView() const {
+    if (!ready_) throw std::logic_error("No valid device frame");
+    return view_;
+}
+
+DeviceMesh2D AdaptiveMotion2D::updateDevice(const Pose2D& pose) {
+    advance(pose);
+    // OverSet already synchronizes to check its final validation status.
+    if (!blocks_) gpu::check(cudaStreamSynchronize(nullptr),"complete device frame");
+    return view_;
+}
+
+void AdaptiveMotion2D::advance(const Pose2D& pose) {
+    // Validate just the moving interface. The volume block stays in its
+    // original coordinates on the host until an export is requested.
+    ready_=false;
+    boundary_=reference_;
+    transform(boundary_,pose);
     std::size_t i=0;
     bool inside=false;
     const auto seed=config_.seed;
-    for (const auto& ring : g.loops) {
+    for (const auto& ring : boundary_.loops) {
         for (std::size_t j=0;j<ring.size();++j) {
             const auto a=ring[j], b=ring[(j+1)%ring.size()];
             if (!contains(config_.envelope,a)) throw std::invalid_argument("Pose outside motion envelope");
@@ -66,24 +79,59 @@ const OversetMesh& AdaptiveMotion2D::update(const Pose2D& pose) {
     // Wider belts can cross several coarse levels. Use the existing exact
     // graph propagation on the updated base, never accumulating old belts.
     if (config_.layers>2) tree_.propagateLayers(nullptr,config_.layers);
-    HostData current;
-    classify(current);
+    classify();
+    DeviceMesh2D next;
+    next.leaves=tree_.deviceView();
+    next.zones=tree_.zones_.data();
+    next.neighbors=neighbors_.data();
+    next.previous=devicePrevious_.data();
+    next.backgroundCount=next.leaves.count;
+    if (blocks_) reconnect(pose,next);
+    lastCount_=view_.leaves.count;
+    priorOnHost_=downloaded_;
+    keysLast_.swap(keysNow_);
+    lastPacked_.swap(packed_);
+    view_=next;
+    pose_=pose;
+    downloaded_=false;
+    ready_=true;
+}
+
+const OversetMesh& AdaptiveMotion2D::download() {
+    if (!ready_) throw std::logic_error("No valid device frame");
+    if (downloaded_) return frame_;
+    if (roots_.empty()) {
+        const auto grid=tree_.grid();
+        const auto h=cellUnits(grid,1);
+        for (unsigned y=0;y<grid.rootCount[1];++y)
+            for (unsigned x=0;x<grid.rootCount[0];++x) roots_.push_back(encode(x*h,y*h));
+        std::sort(roots_.begin(),roots_.end());
+    }
+    auto current=readLayout(lastPacked_.data(),view_.leaves.count);
+    // Sparse exports still report changes from the immediately preceding
+    // successful device update, not from the last exported frame.
+    HostData prior;
+    if (lastCount_ && !priorOnHost_) prior=readLayout(packed_.data(),lastCount_);
+    const auto& old=priorOnHost_ ? layout_ : prior;
     stats_={};
+    stats_.reusedLinks=view_.reusedLinks;
+    stats_.cachedEdges=view_.cachedEdges;
+    stats_.searchedEdges=view_.searchedEdges;
     previous_.assign(current.codes.size(),UINT32_MAX);
     std::size_t j=0;
     for (std::size_t k=0;k<current.codes.size();++k) {
         const auto code=current.codes[k];
-        while (j<layout_.codes.size() && layout_.codes[j]<code) ++j;
-        if (j<layout_.codes.size() && layout_.codes[j]==code && layout_.levels[j]==current.levels[k]) {
+        while (j<old.codes.size() && old.codes[j]<code) ++j;
+        if (j<old.codes.size() && old.codes[j]==code && old.levels[j]==current.levels[k]) {
             previous_[k]=j;
             ++stats_.retained;
         }
     }
-    if (!layout_.codes.empty()) {
+    if (!old.codes.empty()) {
         // Count internal nodes created and retired, including multi-level edits.
         std::size_t a=0,b=0;
-        while (a<layout_.codes.size() && b<current.codes.size()) {
-            auto x=lastDescendant(tree_.grid(),layout_.codes[a],layout_.levels[a]);
+        while (a<old.codes.size() && b<current.codes.size()) {
+            auto x=lastDescendant(tree_.grid(),old.codes[a],old.levels[a]);
             auto y=lastDescendant(tree_.grid(),current.codes[b],current.levels[b]);
             if (x<y) ++stats_.merges;
             if (y<x) ++stats_.splits;
@@ -95,13 +143,14 @@ const OversetMesh& AdaptiveMotion2D::update(const Pose2D& pose) {
     }
     std::swap(layout_,current);
     try {
-        if (posed_) reconnect(pose);
+        if (blocks_) frame_=downloadOverset();
         else frame_.mesh=materialize(layout_);
     } catch (...) {
         // Keep the last valid layout paired with its donor history.
         std::swap(layout_,current);
         throw;
     }
+    downloaded_=true;
     return frame_;
 }
 

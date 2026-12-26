@@ -1,8 +1,11 @@
 #pragma once
 #include "Overset2D.hpp"
+#include "DeviceMesh2D.hpp"
+#include <memory>
 #include <optional>
 
 namespace mesh2d {
+namespace motion { struct Donors; }
 // Absolute rigid transform, not an increment from the preceding frame.
 struct Pose2D {
     Vec2 pivot;
@@ -27,6 +30,9 @@ class FixedMotion2D {
 public:
     FixedMotion2D(MotionGrid config, Geometry wall);
     FixedMotion2D(MotionGrid config, OversetInput blocks);
+    DeviceMesh2D updateDevice(const Pose2D& pose);
+    DeviceMesh2D deviceView() const;
+    const OversetMesh& download();
     const OversetMesh& update(const Pose2D& pose);
     const quadtree::HostData& layout() const noexcept { return layout_; }
     const std::vector<unsigned>& changedCells() const noexcept { return changed_; }
@@ -34,7 +40,11 @@ public:
     const Geometry& wall() const noexcept { return posed_ ? posed_->wall : boundary_; }
 private:
     void initialize();
-    void classify();
+    void classify(const Pose2D* devicePose=nullptr);
+    void prepare(const Pose2D& pose,bool device);
+    void commitZones();
+    void connectDevice(const Pose2D& pose,DeviceMesh2D& view);
+    void downloadOverset();
     void reconnect();
     MotionGrid config_;
     Geometry reference_, boundary_;
@@ -50,6 +60,11 @@ private:
     std::vector<Segment> segments_;
     gpu::DeviceArray<Segment> deviceSegments_;
     gpu::DeviceArray<unsigned> neighbors_, mask_, parent_;
-    gpu::DeviceArray<std::uint8_t> zones_;
+    gpu::DeviceArray<std::uint8_t> zones_, nextDeviceZones_, deviceFlags_;
+    gpu::DeviceArray<unsigned> devicePrevious_;
+    std::shared_ptr<motion::Donors> donors_;
+    DeviceMesh2D view_;
+    Pose2D pose_;
+    bool ready_=false, downloaded_=false, skipped_=false;
 };
 }

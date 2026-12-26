@@ -6,7 +6,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
-app, compare, example = sys.argv[1:]
+app, compare, example, device = sys.argv[1:]
 
 
 def check_frames(folder, overset):
@@ -62,6 +62,11 @@ def adaptive_frames(root, flag, source):
     for prev,cur in zip(stats[1:],stats[2:]):
         assert min(cur['splits'],cur['merges'])>0
         assert prev['leaves']+3*cur['splits']==cur['leaves']+3*cur['merges']
+    sparse = root/('sparse'+flag)
+    subprocess.run(args+['--motion',str(trajectory),'--adaptive-motion','--pivot','.25','0',
+                         '--export-every','3','--out',str(sparse)],check=True)
+    assert len(ET.parse(sparse/'motion.pvd').findall('.//DataSet'))==3
+    assert not (sparse/'frame_1.vtu').exists()
     suffixes = ['.vtu']
     if flag=='--overset-block':
         suffixes.append('_links.csv')
@@ -70,6 +75,8 @@ def adaptive_frames(root, flag, source):
         assert stats[2]['reused_links']==0 and stats[2]['searched_edges']>0
     subprocess.run(args+['--out',str(folder/'reference')],check=True)
     for suffix in suffixes:
+        for i in (0,3,4):
+            assert (folder/(f'frame_{i}'+suffix)).read_bytes()==(sparse/(f'frame_{i}'+suffix)).read_bytes()
         ref = (folder/('reference'+suffix)).read_bytes()
         for i in (0,1,4):
             assert (folder/(f'frame_{i}'+suffix)).read_bytes()==ref
@@ -106,6 +113,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     aligned_blocks(root)
     subprocess.run([sys.executable,example,tmp,'--steps','8'],check=True)
+    subprocess.run([device,tmp],check=True)
     for layers in ('0','2','3'):
         subprocess.run([compare,tmp,'6','1',layers],check=True)
     poses = root/'poses.txt'
@@ -118,6 +126,11 @@ with tempfile.TemporaryDirectory() as tmp:
         cmd = common+[flag,str(root/src),'--out',str(out)]
         subprocess.run(cmd,check=True)
         check_frames(out,name=='overset')
+        sparse=root/(name+'-sparse')
+        subprocess.run(cmd[:-1]+[str(sparse),'--export-every','3'],check=True)
+        for i in (0,3,4):
+            for f in out.glob(f'frame_{i}*'):
+                assert f.read_bytes()==(sparse/f.name).read_bytes()
         assert subprocess.run(cmd,capture_output=True).returncode != 0
     poses.write_text('0 0 0 0\n0 1 0 0\n')
     assert subprocess.run(common+['--geometry',str(root/'wall.xy'),'--out',str(root/'bad')],

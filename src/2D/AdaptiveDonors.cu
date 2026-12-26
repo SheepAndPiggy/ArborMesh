@@ -15,15 +15,8 @@ constexpr unsigned threads = 128;
 using Prefix = unsigned long long;
 unsigned groups(std::size_t n) { return (n+threads-1)/threads; }
 
-struct Quad {
-    Vec2 p[4];
-    __device__ Vec2 operator[](int i) const { return p[i&3]; }
-};
-struct Near {
-    Quad quad;
-    unsigned block, outer;
-    bool wall;
-};
+using Quad = DeviceQuad2D;
+using Near = DeviceNear2D;
 struct Node {
     Box bounds;
     unsigned end, index;
@@ -79,7 +72,7 @@ struct Totals {
     unsigned used, cached, reused, errors;
     Prefix words;
 };
-enum Error : unsigned { InvalidQuad=1, Wall=2, Multiple=4, NoOwner=8, Gap=16, Inverse=32, Boundary=64 };
+enum Error : unsigned { InvalidQuad=1, Wall=2, Multiple=4, NoOwner=8, Gap=16, Inverse=32, Boundary=64, MissingHole=128 };
 
 struct Work {
     DeviceView tree;
@@ -90,6 +83,8 @@ struct Work {
     History current;
     unsigned background, capacity;
     Totals* totals;
+    unsigned* hole;
+    bool fixed;
 
     __device__ unsigned adjacent(unsigned i,unsigned side) const {
         constexpr unsigned direction[]={2,1,3,0};
@@ -153,7 +148,7 @@ __global__ void countCells(Work w,Prefix* offsets) {
         if (j==i) atomicOr(&w.totals->errors,Boundary);
         edges+=w.zones[j]==mesh::GEOM_ZONE;
     }
-    offsets[i]=(Prefix(edges)<<32)|(w.zones[i]!=mesh::GEOM_ZONE);
+    offsets[i]=(Prefix(edges)<<32)|(w.fixed || w.zones[i]!=mesh::GEOM_ZONE);
 }
 
 __device__ bool lessSpan(const Span& a,const Span& b) {
@@ -216,8 +211,9 @@ __device__ void seedEdge(Work w,History old,unsigned index,Edge edge) {
     w.current.edges[index]=edge;
 }
 
-__global__ void seed(Work w,History old,const unsigned* outer,unsigned topCount) {
+__global__ void seed(Work w,History old,const unsigned* outer,unsigned topCount,unsigned* active) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<w.tree.count && w.zones[i]!=mesh::GEOM_ZONE) active[static_cast<unsigned>(w.offsets[i])]=i;
     if (i<topCount) {
         const auto cell=outer[i];
         const auto& q=w.near[cell].quad;
@@ -281,6 +277,7 @@ __global__ void finalize(Work w, unsigned n, Prefix* counts) {
         if (s.lo>start+1e-10) break;
         s.lo=start;
         start=s.hi;
+        if (i<w.current.bgEdges) atomicExch(w.hole+w.near[s.key].block-1,1u);
         if (s.reused) atomicAdd(&w.totals->reused,1u);
         ++size;
         link=&s.next;
@@ -289,11 +286,9 @@ __global__ void finalize(Work w, unsigned n, Prefix* counts) {
     if (start<1-1e-10) atomicOr(&w.totals->errors,Gap);
     // Two header words, then donor ID and three doubles per segment.
     // An exact terminal 1.0 is implicit; retain all other endpoint bits.
-    counts[i]=2+7ull*size-(start==1 ? 2 : 0);
+    // High word indexes device links. Low word indexes optional export.
+    counts[i]=(Prefix(size)<<32)|(2+7ull*size-(start==1 ? 2 : 0));
 }
-
-// Only the two independent bilinear coordinates and the right endpoint
-// need to cross PCIe. The host expands these to the public Transfer layout.
 
 
 __device__ Vec2 inverse(const Quad& q,Vec2 target,Totals* totals) {
@@ -320,24 +315,38 @@ __device__ void putDouble(unsigned* data,Prefix& out,double x) {
     data[out++]=__double2hiint(x);
 }
 
-__global__ void pack(Work w,unsigned n,const Prefix* offsets,unsigned* data) {
+__global__ void makeLinks(Work w,unsigned n,const Prefix* offsets,DeviceTransfer2D* links,unsigned blocks) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<blocks && !w.hole[i]) atomicOr(&w.totals->errors,MissingHole);
     if (i>=n) return;
     if (i==0) w.totals->words=offsets[n];
     const auto& e=w.current.edges[i];
-    auto out=offsets[i];
-    const auto words=offsets[i+1]-out;
-    data[out++]=e.cell;
-    data[out++]=(words<<2)|e.side;
+    unsigned out=offsets[i]>>32;
     for (unsigned j=e.head;j!=none;j=w.current.spans[j].next) {
         const auto& span=w.current.spans[j];
         const auto q=i<w.current.bgEdges ? w.near[span.key].quad : w.box(w.find(span.key));
         const auto target=e.a+(e.b-e.a)*(.5*(span.lo+span.hi));
         const auto uv=inverse(q,target,w.totals);
-        data[out++]=span.donor;
-        putDouble(data,out,uv.x);
-        putDouble(data,out,uv.y);
-        if (span.next!=none || span.hi!=1) putDouble(data,out,span.hi);
+        const auto block=w.near[i<w.current.bgEdges ? span.key : e.cell-w.background].block;
+        links[out++]={e.cell,e.side,span.donor,block,span.lo,span.hi,uv.x,uv.y};
+    }
+}
+
+// Pack the tight host wire format only on explicit download.
+__global__ void pack(unsigned n,const Prefix* offsets,const DeviceTransfer2D* links,unsigned* data) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=n) return;
+    Prefix out=static_cast<unsigned>(offsets[i]);
+    const auto words=static_cast<unsigned>(offsets[i+1]-offsets[i]);
+    const unsigned first=offsets[i]>>32, last=offsets[i+1]>>32;
+    data[out++]=links[first].receiver;
+    data[out++]=(words<<2)|links[first].edge;
+    for (unsigned j=first;j<last;++j) {
+        const auto& l=links[j];
+        data[out++]=l.donor;
+        putDouble(data,out,l.u);
+        putDouble(data,out,l.v);
+        if (j+1!=last || l.end!=1) putDouble(data,out,l.end);
     }
 }
 
@@ -366,6 +375,7 @@ void checkErrors(unsigned error) {
     if (error&Wall) throw std::invalid_argument("Wall and Top share a leaf; increase --level");
     if (error&Multiple) throw std::invalid_argument("Top blocks share a leaf; increase --level");
     if (error&NoOwner) throw std::runtime_error("Top cell has no block owner");
+    if (error&MissingHole) throw std::invalid_argument("Unresolved OverSet block; increase --level");
     if (error&Gap) throw std::runtime_error("Uncovered 2D receiver edge; check Top clearance and level");
     if (error&Inverse) throw std::runtime_error("Failed 2D donor inverse mapping");
 }
@@ -375,23 +385,24 @@ struct Donors {
     DeviceArray<Near> local, world;
     DeviceArray<Node> nodes;
     DeviceArray<Prefix> offsets;
-    DeviceArray<unsigned> outer, payload;
+    DeviceArray<unsigned> outer, payload, active, hole;
+    DeviceArray<DeviceTransfer2D> links;
+    unsigned words=0;
     DeviceArray<Prefix> counts;
     DeviceArray<Edge> edges, previousEdges;
     DeviceArray<Span> spans, previousSpans;
     DeviceArray<Totals> totals{1};
     DeviceArray<std::uint8_t> scratch, owners;
     std::vector<unsigned> hostPayload;
-    unsigned nextCount=0;
     std::vector<std::uint8_t> hostOwners;
     unsigned previousCount=0;
     double scale=1;
 
-    explicit Donors(const OversetInput& input) {
+    explicit Donors(const OversetInput& input) : hole(input.blocks.size()) {
         std::vector<Near> quads;
         std::vector<unsigned> top;
         std::vector<Box> boxes;
-        unsigned block=0;
+        unsigned block=0, base=0;
         for (const auto& b : input.blocks) {
             ++block;
             const auto& rings=b.loops;
@@ -401,11 +412,17 @@ struct Donors {
                 const auto next=(k+1)%n;
                 Quad q{{rings[j-1][k],rings[j][k],rings[j][next],rings[j-1][next]}};
                 const bool last=j+1==rings.size();
-                quads.push_back({q,block,last ? static_cast<unsigned>(top.size()) : none,j==1});
+                const unsigned count=n, cell=quads.size();
+                const unsigned a=base+(j-1)*n+k, bnext=base+(j-1)*n+next;
+                quads.push_back({q,block,last ? static_cast<unsigned>(top.size()) : none,j==1,j,
+                                 {a,a+count,bnext+count,bnext},
+                                 {k ? cell-1 : cell+count-1,last ? none : cell+count,
+                                  next ? cell+1 : cell+1-count,j==1 ? none : cell-count}});
                 if (last) top.push_back(quads.size()-1);
                 boxes.push_back(boundsOf(q));
                 for (auto p:q.p) scale=std::max({scale,std::abs(p.x),std::abs(p.y)});
             }
+            base+=rings.size()*n;
         }
         std::vector<unsigned> order(quads.size());
         std::iota(order.begin(),order.end(),0u);
@@ -417,18 +434,22 @@ struct Donors {
         outer.upload(top);
     }
 
-    void update(DeviceView view,const unsigned* neighbors,const std::uint8_t* zones,
-                const Pose2D& pose,bool multi,AdaptiveStats& stats,OversetMesh& result);
+    void update(DeviceMesh2D& frame,const Pose2D& pose,bool fixed=false);
+    void exportLinks(OversetMesh& result,unsigned n,bool multi);
 };
 
-void Donors::update(DeviceView view,const unsigned* neighbors,const std::uint8_t* zones,
-                    const Pose2D& pose,bool multi,AdaptiveStats& stats,OversetMesh& result) {
+void Donors::update(DeviceMesh2D& frame,const Pose2D& pose,bool fixed) {
+    const auto view=frame.leaves;
+    const auto neighbors=frame.neighbors;
+    const auto zones=frame.zones;
     const auto n=view.count;
     ensure(offsets,n+1ull);
     ensure(owners,n);
-    if (multi) owners.fillBytes(0);
+    owners.fillBytes(0);
+    hole.fillBytes(0);
+    ensure(active,n);
     totals.fillBytes(0);
-    Work w{view,neighbors,zones,offsets.data(),world.data(),{},0,0,totals.data()};
+    Work w{view,neighbors,zones,offsets.data(),world.data(),{},0,0,totals.data(),hole.data(),fixed};
     DevicePose rotation(pose);
     poseCells<<<groups(local.size()),threads>>>(local.data(),world.data(),local.size(),rotation,totals.data());
     countCells<<<groups(n),threads>>>(w,offsets.data());
@@ -450,7 +471,7 @@ void Donors::update(DeviceView view,const unsigned* neighbors,const std::uint8_t
         if (spans.size()>=UINT32_MAX) throw std::length_error("Too many 2D donor spans");
         w.current={edges.data(),spans.data(),static_cast<unsigned>(holes)};
         w.capacity=spans.size();
-        seed<<<groups(std::max<std::size_t>(n,outer.size())),threads>>>(w,old,outer.data(),outer.size());
+        seed<<<groups(std::max<std::size_t>(n,outer.size())),threads>>>(w,old,outer.data(),outer.size(),active.data());
         discover<<<groups(n),threads>>>(w,nodes.data(),rotation,tolerance,owners.data());
         gpu::check(cudaGetLastError(),"search moving donors");
         const auto status=read(totals.data());
@@ -463,19 +484,36 @@ void Donors::update(DeviceView view,const unsigned* neighbors,const std::uint8_t
     }
     finalize<<<groups(num),threads>>>(w,num,counts.data());
     scan(scratch,counts.data(),num);
-    ensure(payload,7ull*w.capacity+2ull*num);
-    pack<<<groups(num),threads>>>(w,num,counts.data(),payload.data());
-    gpu::check(cudaGetLastError(),"pack moving donors");
+    ensure(links,w.capacity);
+    makeLinks<<<groups(num),threads>>>(w,num,counts.data(),links.data(),hole.size());
+    gpu::check(cudaGetLastError(),"build device donor links");
     const auto status=read(totals.data());
     checkErrors(status.errors);
-    if (status.words>UINT32_MAX) throw std::length_error("Too many packed 2D links");
+    frame.reusedLinks=status.reused;
+    frame.cachedEdges=status.cached;
+    frame.searchedEdges=num-status.cached;
+    previousCount=holes;
+    previousEdges.swap(edges);
+    previousSpans.swap(spans);
+    words=static_cast<unsigned>(status.words);
+    frame.backgroundCount=w.background;
+    frame.nearCount=world.size();
+    frame.linkCount=status.words>>32;
+    frame.links=links.data();
+    frame.nearCells=world.data();
+    frame.activeLeaves=fixed ? nullptr : active.data();
+    frame.offsets=fixed ? nullptr : offsets.data();
+    frame.owners=owners.data();
+}
+
+void Donors::exportLinks(OversetMesh& result,unsigned n,bool multi) {
+    const unsigned num=previousCount+outer.size();
+    ensure(payload,words);
+    pack<<<groups(num),threads>>>(num,counts.data(),links.data(),payload.data());
+    gpu::check(cudaGetLastError(),"pack moving donors");
     if (multi) download(hostOwners,owners.data(),n);
-    download(hostPayload,payload.data(),status.words);
-    stats.reusedLinks=status.reused;
-    stats.cachedEdges=status.cached;
-    stats.searchedEdges=num-status.cached;
-    nextCount=holes;
-    result.links.reserve(status.used);
+    download(hostPayload,payload.data(),words);
+    result.links.reserve(words/7);
     std::size_t pos=0;
     auto getDouble=[&] {
         const std::uint64_t bits=hostPayload[pos] | (std::uint64_t(hostPayload[pos+1])<<32);
@@ -503,13 +541,59 @@ void Donors::update(DeviceView view,const unsigned* neighbors,const std::uint8_t
 } // namespace mesh2d::motion
 
 namespace mesh2d {
-void AdaptiveMotion2D::reconnect(const Pose2D& pose) {
+static void appendNear(Mesh& m,const std::vector<Geometry>& posed) {
+    unsigned block=0;
+    for (const auto& b:posed) {
+        ++block;
+        const unsigned n=b.loops.front().size();
+        if (m.points.size()+n*b.loops.size()>=UINT32_MAX) throw std::length_error("Too many 2D points");
+        const unsigned base=m.points.size();
+        for (const auto& ring:b.loops) m.points.insert(m.points.end(),ring.begin(),ring.end());
+        for (unsigned j=1;j<b.loops.size();++j) for (unsigned i=0;i<n;++i) {
+            const unsigned a=base+(j-1)*n+i, next=base+(j-1)*n+(i+1)%n;
+            m.quads.push_back({a,a+n,next+n,next});
+            m.blockId.push_back(block);
+        }
+    }
+    m.oversetState.resize(m.quads.size(),3);
+    m.zones.resize(m.quads.size(),mesh::FLUID_ZONE);
+    m.levels.resize(m.quads.size(),0);
+    m.boundaryMask.resize(m.quads.size(),0);
+}
+
+void FixedMotion2D::connectDevice(const Pose2D& pose, DeviceMesh2D& view) {
     if (!donors_) donors_=std::make_shared<motion::Donors>(*blocks_);
+    donors_->update(view,pose,true);
+}
+
+void FixedMotion2D::downloadOverset() {
+    const unsigned n=layout_.codes.size();
+    const bool multi=blocks_->blocks.size()>1;
+    frame_.links.clear();
+    donors_->exportLinks(frame_,n,multi);
+    auto& m=frame_.mesh;
+    m.points.resize(fixedPoints_);
+    m.quads.resize(n);
+    m.blockId.resize(n);
+    m.oversetState.resize(n);
+    for (unsigned i=0;i<n;++i) {
+        const auto zone=layout_.zones[i];
+        m.oversetState[i]=zone==mesh::GEOM_ZONE ? 0 : zone==mesh::CUT_ZONE ? 2 : 1;
+        m.blockId[i]=zone==mesh::CUT_ZONE ? (multi ? donors_->hostOwners[i] : 1) : 0;
+    }
+    appendNear(m,posed_->blocks);
+}
+
+void AdaptiveMotion2D::reconnect(const Pose2D& pose, DeviceMesh2D& view) {
+    if (!donors_) donors_=std::make_shared<motion::Donors>(*blocks_);
+    donors_->update(view,pose);
+}
+
+OversetMesh AdaptiveMotion2D::downloadOverset() {
     auto& cache=*donors_;
     OversetMesh result;
     const bool multi=blocks_->blocks.size()>1;
-    cache.update(tree_.deviceView(),neighbors_.data(),tree_.zones_.data(),pose,multi,stats_,result);
-
+    cache.exportLinks(result,layout_.codes.size(),multi);
     // Materialize the existing compact host API only after GPU validation.
     quadtree::HostData active;
     std::vector<std::uint8_t> owners,states;
@@ -526,31 +610,9 @@ void AdaptiveMotion2D::reconnect(const Pose2D& pose) {
     m=materialize(active);
     m.oversetState=std::move(states);
     m.blockId=std::move(owners);
-    const auto bg=m.quads.size();
-    unsigned block=0;
-    for (const auto& b:posed_->blocks) {
-        ++block;
-        const unsigned n=b.loops.front().size();
-        if (m.points.size()+n*b.loops.size()>=UINT32_MAX) throw std::length_error("Too many 2D points");
-        const unsigned base=m.points.size();
-        for (const auto& ring:b.loops) m.points.insert(m.points.end(),ring.begin(),ring.end());
-        for (unsigned j=1;j<b.loops.size();++j) for (unsigned i=0;i<n;++i) {
-            const unsigned a=base+(j-1)*n+i, next=base+(j-1)*n+(i+1)%n;
-            m.quads.push_back({a,a+n,next+n,next});
-            m.blockId.push_back(block);
-        }
-    }
-    m.oversetState.resize(m.quads.size(),3);
-    m.zones.resize(m.quads.size(),mesh::FLUID_ZONE);
-    m.levels.resize(m.quads.size(),0);
-    m.boundaryMask.resize(m.quads.size(),0);
-    std::vector<bool> hole(block+1);
-    for (const auto& l:result.links) if (l.receiver<bg) hole[m.blockId[l.donor]]=true;
-    if (std::find(hole.begin()+1,hole.end(),false)!=hole.end())
-        throw std::invalid_argument("Unresolved OverSet block; increase --level");
-    cache.previousCount=cache.nextCount;
-    cache.previousEdges.swap(cache.edges);
-    cache.previousSpans.swap(cache.spans);
-    frame_=std::move(result);
+    auto posed=blocks_->blocks;
+    for (auto& b:posed) transform(b,pose_);
+    appendNear(m,posed);
+    return result;
 }
 }

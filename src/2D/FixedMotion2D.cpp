@@ -66,15 +66,15 @@ void FixedMotion2D::initialize() {
     segments_ = surface.hostSegments();
 }
 
-const OversetMesh& FixedMotion2D::update(const Pose2D& pose) {
-    if (blocks_) {
+void FixedMotion2D::prepare(const Pose2D& pose,bool device) {
+    if (blocks_ && !device) {
         posed_ = *blocks_;
         transform(*posed_,pose);
     } else {
         boundary_ = reference_;
         transform(boundary_,pose);
     }
-    const auto& g = posed_ ? posed_->top : boundary_;
+    const auto& g = !device && posed_ ? posed_->top : boundary_;
     std::size_t i = 0;
     bool inside = false;
     const auto seed = config_.seed;
@@ -85,13 +85,23 @@ const OversetMesh& FixedMotion2D::update(const Pose2D& pose) {
             if (a.x == b.x && a.y == b.y) continue; // optional repeated closing point
             if ((a.y > seed.y) != (b.y > seed.y) &&
                 seed.x < a.x+(b.x-a.x)*((seed.y-a.y)/(b.y-a.y))) inside = !inside;
-            auto& segment = segments_.at(i++);
-            segment.a = a;
-            segment.b = b;
+            if (!device) {
+                segments_.at(i).a=a;
+                segments_[i].b=b;
+            }
+            ++i;
         }
     }
     if (i != segments_.size()) throw std::invalid_argument("Collapsed segment after rigid transform");
     if (inside) throw std::invalid_argument("Motion requires an exterior fluid seed at every frame");
+}
+
+const OversetMesh& FixedMotion2D::update(const Pose2D& pose) {
+    if (view_.leaves.count) {
+        updateDevice(pose);
+        return download();
+    }
+    prepare(pose,false);
     classify();
     if (nextZones_[seed_] == mesh::CUT_ZONE) throw std::invalid_argument("Moving interface crossed seed");
     layout_.zones.swap(nextZones_);
@@ -105,6 +115,11 @@ const OversetMesh& FixedMotion2D::update(const Pose2D& pose) {
             throw;
         }
     }
+    commitZones();
+    return frame_;
+}
+
+void FixedMotion2D::commitZones() {
     changed_.clear();
     exposed_.clear();
     for (unsigned j=0; j<tree_.leafCount(); ++j) {
@@ -118,6 +133,53 @@ const OversetMesh& FixedMotion2D::update(const Pose2D& pose) {
         }
     }
     initialized_ = true;
+}
+
+DeviceMesh2D FixedMotion2D::updateDevice(const Pose2D& pose) {
+    ready_=false;
+    prepare(pose,true);
+    classify(&pose);
+    DeviceMesh2D next;
+    next.leaves=tree_.deviceView();
+    next.leaves.flags=deviceFlags_.data();
+    next.zones=nextDeviceZones_.data();
+    next.neighbors=neighbors_.data();
+    next.previous=devicePrevious_.data();
+    next.backgroundCount=next.leaves.count;
+    if (blocks_) connectDevice(pose,next);
+    skipped_=view_.leaves.count && !downloaded_;
+    zones_.swap(nextDeviceZones_);
+    pose_=pose;
+    view_=next;
+    downloaded_=false;
+    ready_=true;
+    return view_;
+}
+
+DeviceMesh2D FixedMotion2D::deviceView() const {
+    if (!ready_) throw std::logic_error("No valid device frame");
+    return view_;
+}
+
+const OversetMesh& FixedMotion2D::download() {
+    if (!ready_) throw std::logic_error("No valid device frame");
+    if (downloaded_) return frame_;
+    if (skipped_) {
+        nextZones_=nextDeviceZones_.download();
+        // commitZones patches the last host flags. After skipped frames
+        // start from the immediately preceding device classification.
+        for (std::size_t i=0;i<nextZones_.size();++i)
+            layout_.flags[i]=nextZones_[i]==mesh::CUT_ZONE;
+        initialized_=true;
+    } else nextZones_=layout_.zones;
+    layout_.zones=zones_.download();
+    if (blocks_) {
+        posed_=*blocks_;
+        transform(*posed_,pose_);
+        downloadOverset();
+    }
+    commitZones();
+    downloaded_=true;
     return frame_;
 }
 }
