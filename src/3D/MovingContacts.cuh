@@ -24,6 +24,7 @@ struct Segment {
     unsigned begin, end;
     int root = -1;
     surface::BoxD box{};
+    const Self* held=nullptr;
 };
 
 void prepare(surface::LbvhView reference, Segment* bodies, unsigned count, const unsigned* owners,
@@ -45,9 +46,6 @@ struct Limits {
 #endif
 };
 
-void update(surface::LbvhView posed, Segment* bodies, unsigned count, const Self* intrinsic, int* witness,
-            const FaceAdjacency* adjacency, double sharpAngle, Limits limits, unsigned* counters);
-
 struct Field {
     Field(surface::LbvhView reference, const std::vector<unsigned>& counts, const unsigned* owners,
           const unsigned* sorted, double minimum, double maximum, const SizeFieldOptions& options,
@@ -55,6 +53,13 @@ struct Field {
     SizeFieldView advance(surface::LbvhView posed, const int* parents, int* arrivals,
                           std::span<const unsigned> changed, RigidAxes axes);
     void refresh(surface::LbvhView wall, std::span<const unsigned> changed);
+    void updateContacts(surface::LbvhView posed, std::span<const unsigned> changed, RigidAxes axes);
+    struct HeldShape {
+        unsigned repeated=0;
+        unsigned char referenceAxes=0;
+        gpu::DeviceArray<Self> contacts;
+    };
+    std::vector<HeldShape> held;
     SizeFieldOptions options;
     double minimum, maximum;
     const unsigned* tieOrder;

@@ -121,6 +121,9 @@ void test() {
             rejected=std::string(e.what()).find("Jacobian")!=std::string::npos;
         }
         check(rejected,"inverted volume accepted without donors");
+        rejected=false;
+        try { motion.deviceView(); } catch (const std::logic_error&) { rejected=true; }
+        check(rejected,"inverted OverSet frame remained readable");
         const octree::VertexFrame3D original{ref.wall.geometry.positions};
         motion.updateVertices({&original,1},false);
         verify(ref,motion.downloadBlocks().front());
@@ -146,6 +149,12 @@ void test() {
                 check(!repeated.displacementIterations,"repeated system not recycled");
             }
         }
+        motion.updateDevice({});
+        verify(ref,motion.downloadBlocks().front());
+        rejected=false;
+        try { motion.updateBodies({}); } catch (const std::invalid_argument&) { rejected=true; }
+        check(rejected,"missing OverSet pose accepted");
+        verify(ref,motion.downloadBlocks().front());
         motion.updateDevice({});
         verify(ref,motion.downloadBlocks().front());
     }

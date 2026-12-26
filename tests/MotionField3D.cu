@@ -97,11 +97,20 @@ void vertexInput() {
         bool rejected=false;
         try { motion.updateVertices({&invalid,1}); } catch (const std::invalid_argument&) { rejected=true; }
         check(rejected,"degenerate triangle accepted");
+        rejected=false;
+        try { motion.deviceView(); } catch (const std::logic_error&) { rejected=true; }
+        check(rejected,"invalid IBM frame remained readable");
         motion.updateDevice({});
         const auto ref=motion.tree().download();
         const VertexFrame3D restore{patch.positions};
         motion.updateVertices({&restore,1});
         check(motion.tree().download().zones==ref.zones,"stale deformed geometry after rigid frame");
+        rejected=false;
+        try { motion.updateBodies({}); } catch (const std::invalid_argument&) { rejected=true; }
+        check(rejected,"missing IBM pose accepted");
+        check(motion.tree().download().zones==ref.zones,"early rejection damaged valid IBM grid");
+        motion.updateVertices({&restore,1});
+        check(motion.tree().download().zones==ref.zones,"IBM motion did not recover");
     }
 }
 
@@ -217,6 +226,32 @@ void rotatedCap() {
     check(sawGrazing,"missing grazing cap fixture");
 }
 
+void alternatingShapes() {
+    mesh::Geometry wall;
+    wall.positions={{-.3,-.21,-.18},{.32,-.25,-.18},{.1,.19,-.1},{.07,.09,.28}};
+    wall.triangles={{0,2,1},{0,1,3},{1,2,3},{2,0,3}};
+    MotionGrid3D cfg{{{-2,-2,-2},{2,2,2}},{1,1,1},{-1.8,-1.8,-1.8},5,
+                     {{-1.5,-1.5,-1.5},{1.5,1.5,1.5}},2,feature::SizeFieldOptions{20,4,1.6,45}};
+    cfg.sizing->stableContacts=true;
+    IbmMotion3D motion(cfg,std::array{wall,wall},true);
+    for (int k=0;k<10;++k) {
+        auto a=wall.positions, b=a;
+        a[1].z+=k<4 ? .09 : .002*k;
+        b[3].x+=k<4 ? .015*k : k<8 ? -.1 : .09*k-.75;
+        const std::array frame{
+            VertexFrame3D{a,{{},{0,0,1},.013*k,{-.55,.02*k,0}}},
+            VertexFrame3D{b,{{},{1,2,3},-.027*k,{.6,-.01*k,0}}}};
+        motion.updateVertices(frame);
+        const bool reusable=k==2 || k==3 || k==6 || k==7;
+        check((motion.contactStats().reusedSelf>0)==reusable,"incorrect per-body cache lifetime");
+        const auto v=motion.sizeField();
+        const feature::SizeField full(v.bvh,v.hMin,v.hMax,*cfg.sizing,v.tieOrder);
+        const auto x=evaluate(v,motion.tree()), y=evaluate(full.view(),motion.tree());
+        for (unsigned j=0;j<x.size();++j)
+            check(std::abs(x[j]-y[j])<1.e-10,"stale stationary-block size");
+    }
+}
+
 void pitch(const mesh::Geometry& wall, unsigned level, unsigned steps) {
     std::vector<Pose3D> poses;
     for (unsigned i=0; i<=steps; ++i) {
@@ -275,6 +310,7 @@ int main(int argc, char** argv) {
         grazingWitness();
         layerRepair();
         rotatedCap();
+        alternatingShapes();
         vertexInput();
         if (argc==4) {
             const auto level = std::stoul(argv[2]), steps = std::stoul(argv[3]);

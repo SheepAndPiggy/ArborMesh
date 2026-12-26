@@ -139,7 +139,7 @@ motion::Field::Field(surface::LbvhView reference, const std::vector<unsigned>& c
     if (!deforming) {
         refresh(reference,{});
         intrinsic.resizeDiscard(2ull*n);
-    }
+    } else if (segments.size()<=16) held.resize(segments.size());
     bodies.upload(segments);
     prepare(reference,bodies.data(),bodies.size(),owners,sorted,intrinsic.data());
     witness.resizeDiscard(2ull*n);
@@ -177,8 +177,7 @@ SizeFieldView motion::Field::advance(surface::LbvhView posed, const int* parents
     // must be able to release a smaller target on either witness.
     initLeaves<<<blocks,threads>>>(n,maximum,gap.data(),nullptr,nullptr,nullptr);
     gpu::check(cudaGetLastError(),"initialize dynamic size bounds");
-    update(posed,bodies.data(),bodies.size(),intrinsic.data(),witness.data(),adjacency.data(),
-           options.sharpAngleDegrees,{minimum,maximum,options.layersPerGap,gap.data(),tieOrder,axes},counters.data());
+    updateContacts(posed,changed,axes);
     // The geometry refit is complete on this stream. Reuse its hierarchy
     // and arrival counters rather than allocating a second copy.
     if (n>1) gpu::check(cudaMemset(arrivals,0,(n-1)*sizeof(int)),"reset moving size counters");

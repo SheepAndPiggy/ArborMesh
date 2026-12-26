@@ -501,7 +501,8 @@ __global__ void initRoots(surface::LbvhView reference, motion::Segment* bodies, 
 
 // Float LBVH boxes are intentionally inflated. Use actual double bounds
 // at body roots, particularly for broad planar caps at the same height.
-__global__ void bodyBounds(surface::LbvhView posed, motion::Segment* bodies) {
+struct HeldViews { const motion::Self* data[16]{}; };
+__global__ void bodyBounds(surface::LbvhView posed, motion::Segment* bodies, HeldViews held) {
     auto& body=bodies[blockIdx.x];
     __shared__ surface::BoxD tile[128];
     const unsigned t=threadIdx.x;
@@ -522,7 +523,10 @@ __global__ void bodyBounds(surface::LbvhView posed, motion::Segment* bodies) {
             tile[t].hi[k]=fmax(tile[t].hi[k],tile[t+step].hi[k]);
         }
     }
-    if (!t) body.box=tile[0];
+    if (!t) {
+        body.box=tile[0];
+        body.held=held.data[blockIdx.x];
+    }
 }
 
 // In a sliver, coordinate rounding can rotate the normal enough to
@@ -591,22 +595,29 @@ __device__ unsigned supportDirections(surface::LbvhView tree, int root, int face
 }
 
 __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segment* bodies,
-                                const unsigned* owners, const unsigned* sorted, motion::Self* records) {
-    const int face=blockIdx.x*blockDim.x+threadIdx.x;
-    if (face>=reference.triangleCount) return;
-    auto& cached=records[2u*face+blockIdx.y];
+                                const unsigned* owners, const unsigned* sorted, motion::Self* records,
+                                unsigned first, unsigned end, unsigned body=0, const int* previous=nullptr) {
+    const unsigned face=first+blockIdx.x*blockDim.x+threadIdx.x;
+    if (face>=end) return;
+    const auto owner=owners ? owners[sorted[face]] : body;
+    auto& cached=records[2u*(face-first)+blockIdx.y];
     cached={};
-    cached.root=bodies[owners[sorted[face]]].root;
+    cached.root=bodies[owner].root;
     Frame frame;
     if (cached.root<0 || !makeFrame(reference.triangles[face],blockIdx.y,CUDART_INF,frame) ||
         !wellResolved(reference.triangles[face],frame)) {
         cached.count=-1;
         return;
     }
-    const auto best=search<true>(reference,face,frame,Winner{CUDART_INF},cached.root);
+    Winner bound{CUDART_INF};
+    if (previous) {
+        const int hint=previous[2u*face+blockIdx.y];
+        if (unsigned(hint)>=first && unsigned(hint)<end) bound.consider(reference,hint,frame);
+    }
+    const auto best=search<true>(reference,face,frame,bound,cached.root);
     cached.radius=best.radius;
     if (best.face<0) {
-        cached.plane={owners[sorted[face]],supportDirections(reference,cached.root,face,frame)};
+        cached.plane={owner,supportDirections(reference,cached.root,face,frame)};
         return;
     }
     if (!(best.radius>0)) {
@@ -626,7 +637,7 @@ __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segme
         if (other<0) {
             stack[top++]=reference.left[node];
             stack[top++]=reference.right[node];
-        } else if (other!=face) {
+        } else if (unsigned(other)!=face) {
             double chord;
             if (triangleRadius(reference.triangles[other],frame,chord)<=reach) {
                 if (cached.count==4) { cached.count=-1; return; }
@@ -639,7 +650,7 @@ __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segme
 
 __global__ void movingKernel(surface::LbvhView bvh, const motion::Segment* bodies, unsigned count,
                              const motion::Self* records, int* witnesses, motion::Limits limits,
-                             unsigned* counts) {
+                             unsigned* counts, bool mixed) {
     const int face=blockIdx.x*blockDim.x+threadIdx.x;
     if (face>=bvh.triangleCount) return;
     const unsigned i=2u*face+blockIdx.y;
@@ -650,7 +661,14 @@ __global__ void movingKernel(surface::LbvhView bvh, const motion::Segment* bodie
     }
     // A changed shape has no invariant self-contact radius. The previous
     // witness may still bound the new search after exact reevaluation.
-    const auto cached=records ? records[i] : motion::Self{};
+    unsigned origin=0;
+    if (mixed) {
+        unsigned b=0;
+        while (bodies[b].end<=unsigned(face)) ++b;
+        origin=2u*bodies[b].begin;
+        records=bodies[b].held;
+    }
+    const auto cached=records ? records[i-origin] : motion::Self{};
     Winner best{CUDART_INF,limits.tieOrder};
     for (int j=0;j<cached.count;++j) best.consider(bvh,cached.faces[j],frame);
     bool reuse=records && wellResolved(bvh.triangles[face],frame);
@@ -721,21 +739,49 @@ void motion::prepare(surface::LbvhView reference, Segment* bodies, unsigned coun
     gpu::check(cudaGetLastError(),"resolve body subtrees");
     if (!intrinsic) return;
     const dim3 grid((reference.triangleCount+127)/128,2);
-    intrinsicKernel<<<grid,128>>>(reference,bodies,owners,sorted,intrinsic);
+    intrinsicKernel<<<grid,128>>>(reference,bodies,owners,sorted,intrinsic,0,reference.triangleCount);
     gpu::check(cudaGetLastError(),"cache intrinsic contacts");
 }
 
-void motion::update(surface::LbvhView posed, Segment* bodies, unsigned count, const Self* intrinsic,
-                    int* witness, const FaceAdjacency* adjacency, double sharpAngle, Limits limits,
-                    unsigned* counters) {
+void motion::Field::updateContacts(surface::LbvhView posed, std::span<const unsigned> changed,
+                                    RigidAxes axes) {
+    const unsigned count=segments.size();
+    // A deforming sequence may contain rigid blocks or intervals with
+    // constant local shape. Ignore isolated duplicate endpoints. Invalidate
+    // on the first changed vertex, before any witness is reused.
+    bool mixed=false;
+    HeldViews views;
+    for (unsigned b=0;b<held.size();++b) {
+        auto& shape=held[b];
+        if (changed[b]) {
+            shape.repeated=0;
+            shape.contacts.reset();
+            continue;
+        }
+        if (shape.repeated<2 && ++shape.repeated==2) {
+            const auto range=segments[b];
+            const unsigned n=range.end-range.begin;
+            shape.contacts.resizeDiscard(2ull*n);
+            shape.referenceAxes=axes.preserved[b];
+            intrinsicKernel<<<dim3((n+127)/128,2),128>>>(posed,bodies.data(),nullptr,nullptr,
+                shape.contacts.data(),range.begin,range.end,b,witness.data());
+            gpu::check(cudaGetLastError(),"cache unchanged wall shape");
+        }
+        if (shape.contacts.empty()) continue;
+        axes.preserved[b]&=shape.referenceAxes;
+        views.data[b]=shape.contacts.data();
+        mixed=true;
+    }
     if (count && count<=16) {
-        bodyBounds<<<count,128>>>(posed,bodies);
+        bodyBounds<<<count,128>>>(posed,bodies.data(),views);
         gpu::check(cudaGetLastError(),"refit body bounds");
     }
-    const dim3 grid((posed.triangleCount+127)/128,2);
-    movingKernel<<<grid,128>>>(posed,bodies,count,intrinsic,witness,limits,counters);
+    const Limits limits{minimum,maximum,options.layersPerGap,gap.data(),tieOrder,axes};
+    movingKernel<<<dim3((posed.triangleCount+127)/128,2),128>>>(posed,bodies.data(),count,intrinsic.data(),
+        witness.data(),limits,counters.data(),mixed);
     gpu::check(cudaGetLastError(),"update moving contacts");
-    resolveSmall<<<(2u*posed.triangleCount+127)/128,128>>>(posed,adjacency,witness,sharpAngle,limits);
+    resolveSmall<<<(2u*posed.triangleCount+127)/128,128>>>(posed,adjacency.data(),witness.data(),
+                                                           options.sharpAngleDegrees,limits);
     gpu::check(cudaGetLastError(),"classify moving contacts");
 }
 

@@ -3,6 +3,7 @@ import argparse
 import csv
 from itertools import product
 from pathlib import Path
+import shlex
 import sys
 from xml.etree import ElementTree as ET
 
@@ -43,15 +44,30 @@ def check(folder, output, baseline):
     weight = 1/np.sum((points[a]-points[b])**2,axis=1)
     diag = np.bincount(a,weight)
     rigid = np.loadtxt(folder/'rigid.txt')
-    motion = (folder/'deform.txt').read_text().splitlines()
+    motion, modes = [], []
+    for line in (folder/'deform.txt').read_text().splitlines():
+        fields=shlex.split(line,comments=True)
+        if not fields:
+            continue
+        if fields[0]=='@mode':
+            assert not motion and len(fields)==3
+            modes.append([np.zeros((len(wall),3)) if p=='-' else np.loadtxt(folder/p)
+                         for p in fields[1:]])
+        else:
+            motion.append(fields)
+    assert len(motion)==len(rigid)
+    if modes:
+        modes=np.stack(modes)
     writer = csv.writer(sys.stdout)
     writer.writerow(['frame','time','wall_error','top_error','internal_residual','min_jacobian',
                      'min_scaled_jacobian','max_point_delta','links'])
     series = ET.parse(output/'motion.pvd').findall('.//DataSet')
+    assert series and (not baseline or
+        [e.attrib for e in series]==[e.attrib for e in ET.parse(baseline/'motion.pvd').findall('.//DataSet')])
     for entry in series:
         path = output/entry.get('file')
         i = int(path.stem.split('_')[-1])
-        assert float(entry.get('timestep')) == rigid[i,0] == float(motion[i].split()[0])
+        assert float(entry.get('timestep')) == rigid[i,0] == float(motion[i][0])
         data = frame(path)
         cells = np.frombuffer(data[b'connectivity'],dtype='<i4').reshape(-1,8)
         vertices = np.frombuffer(data[b'Points'],dtype='<f8').reshape(-1,3)
@@ -83,8 +99,11 @@ def check(folder, output, baseline):
             c,s = np.cos(theta),np.sin(theta)
             rotate = np.array([[c,-s,0],[s,c,0],[0,0,1]])
             displacement = (placed-shift-pivot)@rotate + pivot-points
-            name = motion[i].split()[1+block]
-            expected = np.zeros((len(wall),3)) if name=='-' else np.loadtxt(folder/name)
+            if len(modes):
+                expected=np.einsum('i,ijk->jk',np.array(motion[i][1:],float),modes[:,block])
+            else:
+                name=motion[i][1+block]
+                expected=np.zeros((len(wall),3)) if name=='-' else np.loadtxt(folder/name)
             worst_wall=max(worst_wall,np.max(np.abs(displacement[wall]-expected)))
             worst_top=max(worst_top,np.max(np.abs(displacement[top])))
             weighted = np.stack([np.bincount(a, weight*displacement[b,k]) for k in range(3)],axis=1)
@@ -100,6 +119,8 @@ def check(folder, output, baseline):
         assert worst_wall<1e-12 and worst_top<1e-12 and worst_residual<1e-9
         links=0
         csv_path=path.with_name(path.stem+'_donors.csv')
+        if baseline:
+            assert csv_path.exists()==(baseline/csv_path.name).exists()
         if csv_path.exists():
             values=csv_path.read_bytes()
             links=values.count(b'\n')-1

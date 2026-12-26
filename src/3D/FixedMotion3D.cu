@@ -155,6 +155,9 @@ OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> fram
 
 OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion* vertices) {
     const auto move = prepare(poses,bodies_,motions_);
+    // Preserve the last valid grid on early rigid pose rejection. A
+    // vertex update starts overwriting the posed wall from here on.
+    if (vertices) tree_.zonesValid_=false;
     currentField_ = {};
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
@@ -168,6 +171,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
     const auto invalid=invalid_.download().front();
     if (invalid&1) throw std::invalid_argument("wall left motion envelope");
     if (invalid&2) throw std::invalid_argument("degenerate deformed IBM triangle");
+    tree_.zonesValid_=false;
     if (sizing_) currentField_=sizing_->update(config_,tree_.grid(),reference_,bvh,owners_.data(),
                                               poses,parents_.data(),arrivals_.data(),
                                               vertices ? std::span<const unsigned>(vertices->changed)
@@ -242,7 +246,8 @@ mesh3d::DeviceMesh3D IbmMotion3D::deviceMesh() const {
 }
 
 std::size_t IbmMotion3D::partitionLeafCount() const {
-    return local_->graph.count ? local_->graph.count-1 : tree().leafCount();
+    const auto& active=tree();
+    return local_->graph.count ? local_->graph.count-1 : active.leafCount();
 }
 
 const OcTreeData& IbmMotion3D::tree() const {
