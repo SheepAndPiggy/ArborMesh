@@ -125,7 +125,7 @@ python3 examples/pitch2d.py pitch --steps 64
 
 ## 二维自适应动网格
 
-在 `--motion` 后增加 `--adaptive-motion`，即可让局部细网格随物体移动。沿用上节生成的输入文件，分别运行两种方法。
+在 `--motion` 后增加 `--adaptive-motion`，即可让局部细网格随物体移动。GPU 自动处理加密、粗化和供体复核，命令与输出格式不变。详见[性能与传输量对照](docs/adaptive-motion-2d.md#gpu-更新性能)。沿用上节生成的输入文件，分别运行两种方法。
 
 ```bash
 ./build/arbormesh2d --geometry pitch/wall.xy \
