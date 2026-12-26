@@ -28,7 +28,10 @@ __device__ inline double edgeEnvelope(const double* a, const double* b, double h
     }
     const double proj = dot3(d, v), slope = (hb - ha) / len;
     double t;
-    if (slope >= g) {
+    if (ha == hb) {
+        // The gap contribution is constant along each edge.
+        t = fmin(len, fmax(0., proj));
+    } else if (slope >= g) {
         t = 0;
     } else if (slope <= -g) {
         t = len;
@@ -75,7 +78,21 @@ static __device__ __noinline__ double triangleEnvelope(const surface::TriangleD&
     }
     double normal[3] = {u[1] * b[2] - u[2] * b[1], u[2] * b[0] - u[0] * b[2],
                         u[0] * b[1] - u[1] * b[0]};
-    const double height = sqrt(dot3(normal, normal));
+    const double bx = dot3(b, u);
+    double height = sqrt(dot3(normal, normal));
+    if (height <= fabs(bx) / 256.) {
+        // A nearly parallel pair loses at least eight bits here. Normalizing
+        // the first edge before the cross product can tilt the plane enough
+        // to move even a point on the face. Recover the product residuals
+        // on the original edges and scale only after the subtraction.
+        for (int k = 0; k < 3; ++k) {
+            const int i = (k+1)%3, j = (k+2)%3;
+            const double x = tri.v[1][i]-tri.v[0][i], y = tri.v[1][j]-tri.v[0][j];
+            const double rounded = __dmul_rn(y, b[i]);
+            normal[k] = (fma(x, b[j], -rounded) + fma(-y, b[i], rounded)) / length;
+        }
+        height = sqrt(dot3(normal, normal));
+    }
     if (height == 0) {
         return fmin(edges(true), gap + edges(false));
     }
@@ -85,7 +102,6 @@ static __device__ __noinline__ double triangleEnvelope(const surface::TriangleD&
     const double v[3] = {normal[1] * u[2] - normal[2] * u[1], normal[2] * u[0] - normal[0] * u[2],
                          normal[0] * u[1] - normal[1] * u[0]};
     const double px = dot3(d, u), py = dot3(d, v), z = fabs(dot3(d, normal));
-    const double bx = dot3(b, u);
     // Test the projection in the triangle frame, preserving a sliver's altitude.
     const double sProj = py / height, tProj = (px - sProj * bx) / length;
     const double gradedDistance = sProj >= 0 && tProj >= 0 && sProj + tProj <= 1 ? g * z : edges(false);
@@ -110,8 +126,12 @@ static __device__ __noinline__ double triangleEnvelope(const surface::TriangleD&
 // the graded field is elsewhere. A separating plane through the query
 // gives a lower bound by linearity at all three corners. Only decisive
 // bounds bypass the full interpolant, including on very skinny faces.
-__device__ inline bool triangleRequiresSplit(const surface::TriangleD& tri, const double* h,
-                                             double gap, const double* p, double g, double edge) {
+// In value queries, keep the current best on rejection and always
+// evaluate the interpolant for a possible improvement. A threshold
+// query only needs a value strictly below edge for a certified hit.
+__device__ inline double triangleCandidate(const surface::TriangleD& tri, const double* h,
+                                            double gap, const double* p, double g, double edge,
+                                            bool decisionOnly) {
     double q[3], d[3];
     surface::closestPointOnTriangle(tri,p,q);
     double scale=0;
@@ -122,7 +142,8 @@ __device__ inline bool triangleRequiresSplit(const surface::TriangleD& tri, cons
     const double radius=sqrt(dot3(d,d));
     const double margin=1024*DBL_EPSILON*(g*scale+edge);
     const double upper=fmin(gap,fmax(h[0],fmax(h[1],h[2])));
-    if (upper+g*radius < edge-margin) return true;
+    if (upper+g*radius < edge-margin)
+        return decisionOnly ? 0. : triangleEnvelope(tri,h,gap,p,g);
     bool separated=radius>0, awayFromGap=radius>0;
     for (int i=0;i<3;++i) {
         double v[3];
@@ -132,7 +153,7 @@ __device__ inline bool triangleRequiresSplit(const surface::TriangleD& tri, cons
         awayFromGap &= projection > radius*((edge-gap)+margin);
     }
     if (awayFromGap || gap>=edge) {
-        if (separated) return false;
+        if (separated) return edge;
         // Curvature may increase steeply away from an edge. Use an
         // independent supporting direction for the linear interpolant.
         // The edge opposite the largest value only chooses a direction.
@@ -153,9 +174,9 @@ __device__ inline bool triangleRequiresSplit(const surface::TriangleD& tri, cons
             for (int k=0;k<3;++k) v[k]=p[k]-tri.v[i][k];
             reject &= g*dot3(d,v)>length*((edge-h[i])+margin);
         }
-        if (reject) return false;
+        if (reject) return edge;
     }
-    return triangleEnvelope(tri,h,gap,p,g)<edge;
+    return triangleEnvelope(tri,h,gap,p,g);
 }
 
 struct SizedPoint {
@@ -239,10 +260,8 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
     for (int a=0;a<3;++a) {
         const auto& bounds=bvh.boxes[0];
         scale+=fabs(p[a])+fabs(double(bounds.lo[a]))+fabs(double(bounds.hi[a]));
-        if (decisionOnly) {
-            point[a]=__double2float_rn(p[a]);
-            error=__dadd_ru(error,fabs(p[a]-double(point[a])));
-        }
+        point[a]=__double2float_rn(p[a]);
+        error=__dadd_ru(error,fabs(p[a]-double(point[a])));
     }
     const double margin=128*DBL_EPSILON*(gradient*scale+best);
     const double inverse=decisionOnly ? __ddiv_ru(1.,gradient) : 0.;
@@ -250,12 +269,14 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
         const double h=nodeMin[node];
         if (h>=best) return best;
         const auto& box=bvh.boxes[node];
-        if (!decisionOnly) return h+gradient*sqrt(surface::boxDistanceSq(box,p))-margin;
         float d2=0;
         for (int k=0;k<3;++k) {
             const auto d=fmaxf(0.f,fmaxf(__fsub_rd(box.lo[k],point[k]),__fsub_rd(point[k],box.hi[k])));
             d2=__fmaf_rd(d,d,d2);
         }
+        // Subtract the conversion error from the distance to get a
+        // lower bound for the original double-precision query point.
+        if (!decisionOnly) return h+gradient*fmax(0.,double(__fsqrt_rd(d2))-error)-margin;
         const double r=__dmul_ru(__dadd_ru(__dsub_ru(best,h),margin),inverse);
         const auto rad=__double2float_ru(__dadd_ru(r,error));
         const auto radius2=__fmul_ru(rad,rad);
@@ -263,6 +284,17 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
         // A nonpositive score retains the node. Visit the larger overlap
         // first, handling infinite or equal bounds without subtracting them.
         return d2<radius2 ? double(d2-radius2) : 0.;
+    };
+    const auto visitOrder = [&](int node, double bound) {
+        if (decisionOnly) return bound;
+        // Overlapping boxes often share the same minimum. A small
+        // preference for the closer centre finds a tight cutoff early
+        // on rotated surfaces. This score is never used for pruning.
+        const auto& box=bvh.boxes[node];
+        float d=0;
+        for (int k=0;k<3;++k)
+            d+=fabsf(point[k]-(.5f*box.lo[k]+.5f*box.hi[k]));
+        return bound+.25*gradient*d;
     };
     int stack[surface::kLbvhStackSize];
     int top = 0;
@@ -276,17 +308,14 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
         }
         const int t = node - (bvh.triangleCount - 1);
         if (t >= 0) {
-            if (decisionOnly) {
-                if (detail::triangleRequiresSplit(bvh.triangles[t],curvatureH+3ull*t,gapH[t],p,gradient,cutoff))
-                    return hMin;
-                continue;
-            }
-            best = fmin(best, detail::triangleEnvelope(bvh.triangles[t], curvatureH + 3ull * t, gapH[t],
-                                                       p, gradient));
+            const auto value=detail::triangleCandidate(bvh.triangles[t],curvatureH+3ull*t,
+                                                        gapH[t],p,gradient,best,decisionOnly);
+            if (decisionOnly && value<cutoff) return hMin;
+            best=fmin(best,value);
         } else {
             const int l = bvh.left[node], r = bvh.right[node];
             const double ll = priority(l), rr = priority(r);
-            if (ll < rr) {
+            if (visitOrder(l,ll) < visitOrder(r,rr)) {
                 if (rr < best) {
                     stack[top++] = r;
                 }

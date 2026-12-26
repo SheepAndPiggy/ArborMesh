@@ -39,6 +39,23 @@ __global__ void queryThinFace(double* result) {
     *result = feature::detail::triangleEnvelope(tri, h, 0.1, p, 0.5);
 }
 
+// (3,6,-5) is normal to both (1,2,3) and (2,-1,0). The projection
+// has barycentric weights (3/8,1/8,1/2), including the collapsed limit.
+__global__ void checkObliqueSliver(unsigned* errors) {
+    const int i=threadIdx.x;
+    const double v=i%52 ? ldexp(1.,-(i%52)) : 0.;
+    const double w=(i/52-1)/128.;
+    const surface::TriangleD tri={{{0.,0.,0.},{1.,2.,3.},{.5+2*v,1.-v,1.5}}};
+    const double p[]={.375+v+3*w,.75-.5*v+6*w,1.125-5*w};
+    const double h[]={.25,.25,.25};
+    const double exact=.01+.5*fabs(w)*sqrt(70.);
+    const double sampled=feature::detail::triangleEnvelope(tri,h,.01,p,.5);
+    if (!(fabs(sampled-exact)<1.e-13) ||
+        feature::detail::triangleCandidate(tri,h,.01,p,.5,sampled,true)<sampled ||
+        feature::detail::triangleCandidate(tri,h,.01,p,.5,nextafter(sampled,CUDART_INF),false)!=sampled)
+        atomicAdd(errors,1u);
+}
+
 __global__ void checkDecision(unsigned* errors) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     const double width=i%8==0 ? 1.e-10 : .07*(i%17+1);
@@ -49,9 +66,13 @@ __global__ void checkDecision(unsigned* errors) {
     const double g=.1*(i%20+1);
     const double exact=feature::detail::triangleEnvelope(tri,h,gap,p,g);
     const double thresholds[]={exact,nextafter(exact,CUDART_INF),nextafter(exact,0.),.05,.5,1.};
-    for (double edge:thresholds)
-        if (feature::detail::triangleRequiresSplit(tri,h,gap,p,g,edge)!=(exact<edge))
+    for (double edge:thresholds) {
+        const double candidate=feature::detail::triangleCandidate(tri,h,gap,p,g,edge,false);
+        const double decision=feature::detail::triangleCandidate(tri,h,gap,p,g,edge,true);
+        if (!isfinite(candidate) || fmin(candidate,edge)!=fmin(exact,edge) ||
+            (decision<edge)!=(exact<edge))
             atomicAdd(errors,1u);
+    }
 }
 
 // Compare the fast threshold traversal with the double-precision field,
@@ -221,6 +242,9 @@ int main() {
     try {
         gpu::DeviceArray<unsigned> errors(1);
         errors.fillBytes(0);
+        checkObliqueSliver<<<1,3*52>>>(errors.data());
+        gpu::check(cudaGetLastError(),"check oblique sliver distances");
+        if (errors.download().front()) throw std::runtime_error("oblique sliver projection error");
         checkDecision<<<256,256>>>(errors.data());
         gpu::check(cudaGetLastError(),"compare triangle split decisions");
         if (errors.download().front()) throw std::runtime_error("triangle decision disagrees with envelope");
