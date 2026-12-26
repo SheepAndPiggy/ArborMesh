@@ -61,6 +61,10 @@ __global__ void volumeBoxes(const coverage::Cell* source, const mesh::Vec3d* poi
     }
     bounds[i] = box;
 }
+__global__ void resolveGroups(LbvhView tree, Group* groups, unsigned count) {
+    const auto i=threadIdx.x;
+    if (i<count) groups[i].root=surface::groupRoot(tree,groups[i].first,groups[i].last);
+}
 } // namespace
 
 struct Motion3D::State {
@@ -77,6 +81,7 @@ struct Motion3D::State {
     octree::MotionSizing sizing;
     feature::SizeFieldView currentField{};
     DeviceArray<Tag> tags;
+    DeviceArray<Group> groups;
     DeviceArray<surface::TriangleD> posed;
     DeviceArray<unsigned> invalid;
     DeviceArray<uint2> blockIds;
@@ -115,6 +120,8 @@ struct Motion3D::State {
         std::vector<BoxD> boxes;
         std::vector<uint2> ids;
         std::vector<unsigned> triangles, vertices, cellOwners;
+        std::vector<unsigned> roles;
+        std::vector<Group> ranges;
         for (unsigned b = 0; b < blocks.size(); ++b) {
             const auto& v = blocks[b].volume;
             for (const auto type : v.types) {
@@ -124,7 +131,14 @@ struct Motion3D::State {
             }
             wallStarts.push_back(all.triangles.size());
             appendSurface(all,host,blocks[b].wall,b+1,false);
+            const unsigned middle=host.size();
             appendSurface(all,host,blocks[b].top,b+1,true,tol);
+            if (blocks.size()<=16) {
+                roles.resize(middle,2*b);
+                roles.resize(host.size(),2*b+1);
+                ranges.push_back({wallStarts.back(),middle});
+                ranges.push_back({middle,unsigned(host.size())});
+            }
             local.addBody(blocks[b].wall.geometry,&blocks[b].top.geometry);
             if (blocks.size()>1) {
                 triangles.resize(host.size(),b);
@@ -133,7 +147,12 @@ struct Motion3D::State {
             }
             appendVolume(boxes,v);
         }
-        interfaces.build(all,{},false,triangles);
+        interfaces.build(all,{},false,roles.empty() ? triangles : roles);
+        if (!ranges.empty()) {
+            groups.upload(ranges);
+            resolveGroups<<<1,32>>>(interfaces.view(),groups.data(),groups.size());
+            gpu::check(cudaGetLastError(),"index wall and Top subtrees");
+        }
         if (!adaptive) {
             refine::applyRefineRegions(tree,interfaces,octree::fixedRegions(cfg,tree.grid(),region));
             octree::LocalPartition::finishSetup(tree);
@@ -257,15 +276,16 @@ struct Motion3D::State {
             currentField = sizing.update(grid,tree.grid(),physical,wall,physicalOwners.data(),next,
                                          physicalIndex.parents.data(),physicalIndex.arrivals.data(),
                                          deformed ? std::span<const unsigned>(vertices.changed) : std::span<const unsigned>{});
-            if (adaptive) layout.fitField(tree,currentField,grid.level,grid.layers);
+            if (adaptive) layout.fitField(tree,currentField,grid.level,grid.layers,true);
         }
         Timings times;
         const auto graph=local.build(tree,grid,next,!adaptive,
             deformed ? std::span<const BoxD>(vertices.bounds) : std::span<const BoxD>{});
         if (adaptive) neighborsValid=false;
-        partition.compute(tree,{bvh,interfaces.sortedTriangleIds().data(),tags.data()},blocks.size(),
+        partition.compute(tree,{bvh,interfaces.sortedTriangleIds().data(),tags.data(),
+                          groups.data(),unsigned(groups.size())},blocks.size(),
                           {grid.seed},{volumes,index->sortedIds(),bounds.data()},
-                          {cells.data(),points.data()},times,!adaptive,grid.sizing.has_value(),&local);
+                          {cells.data(),points.data()},times,!adaptive,&local);
         if (!graph.count) neighborsValid=true;
         if (partition.active.size()+cells.size() >= UINT32_MAX)
             throw std::length_error("moving OverSet exceeds cell index limit");

@@ -381,6 +381,105 @@ void changingWindows() {
     }
 }
 
+void movingOwnership() {
+    // The 16th Top occupies the high bit of a dense mask. The 17th
+    // block forces the general traversal. Use an independent box oracle
+    // with closed contacts, including both sides of grid-aligned faces.
+    for (unsigned count:{1u,3u,16u,17u}) for (bool adaptive:{false,true}) {
+        const double extent=3*count+3;
+        const double extra=count==3 ? .31 : 0.;
+        octree::MotionGrid3D cfg{{{-3,-3,-3},{extent+extra,3,3}},{1,1,1},{-2.6,2.6,2.6},
+                                 3,{{-1,-1,-1},{extent-2,1,1}},2};
+        std::vector<overset::Block> walls;
+        for (unsigned i=0;i<count;++i) walls.push_back(shell(3.*i,.25,.75));
+        overset::Motion3D motion(cfg,walls,adaptive);
+        for (double shift:{0.,.043,0.}) {
+            octree::Pose3D pose{};
+            pose.translation.x=shift;
+            motion.updateDevice(pose,false);
+            const auto tree=motion.tree().download();
+            const auto bg=motion.downloadBackground();
+            const auto& grid=motion.tree().grid();
+            std::vector<unsigned> owners(count);
+            unsigned active=0;
+            for (unsigned i=0;i<tree.codes.size();++i) {
+                const auto box=octree::cellBox(grid,tree.codes[i],tree.levels[i]);
+                unsigned top=0;
+                bool touches=false;
+                for (unsigned b=0;b<count;++b) for (double r:{.25,.75}) {
+                    bool outside=false,inside=true;
+                    for (int d=0;d<3;++d) {
+                        const double c=d==0 ? 3.*b+shift : 0.;
+                        outside|=box.hi[d]<c-r || box.lo[d]>c+r;
+                        inside&=box.lo[d]>c-r && box.hi[d]<c+r;
+                    }
+                    if (!outside && !inside) {
+                        touches=true;
+                        if (r==.75) top=b+1;
+                    }
+                }
+                check(tree.flags[i]==unsigned(touches),"lost interface flag");
+                if (active<bg.leaves.size() && bg.leaves[active]==i) {
+                    check(bg.topBlock[active]==top,"wrong moving Top owner");
+                    if (top) ++owners.at(top-1);
+                    ++active;
+                }
+            }
+            for (auto n:owners) check(n>0,"missing active Top");
+        }
+    }
+    const octree::MotionGrid3D cfg{{{-3,-3,-3},{3,3,3}},{1,1,1},{-2.5,2.5,2.5},
+                                  4,{{-1,-1,-1},{1,1,1}},1};
+    for (bool adaptive : {false,true}) {
+        for (auto blocks : {std::vector{shell(0),shell(0)},std::vector{shell(0,.35,.36)}}) {
+            overset::Motion3D motion(cfg,blocks,adaptive);
+            bool conflict=false;
+            try { motion.updateDevice({},false); }
+            catch (const std::runtime_error& e) {
+                conflict=std::string(e.what()).find("unresolved wall/Top")!=std::string::npos;
+            }
+            check(conflict,"overlapping walls or wall/Top conflict missed");
+        }
+    }
+}
+
+// A rotated large face spans more candidate cells than the per-triangle
+// budget. Recheck every interface flag with direct triangle/box tests.
+void largeFaceFallback() {
+    const octree::MotionGrid3D cfg{{{-3,-3,-3},{3,3,3}},{1,1,1},{-2.6,-2.6,-2.6},5,
+        {{-1.65,-1.65,-1.65},{1.65,1.65,1.65}},2,feature::SizeFieldOptions{20,4,1.5,45}};
+    const octree::Pose3D pose{{},{1,2,3},.76,{}};
+    for (bool adaptive:{false,true}) {
+        overset::Motion3D motion(cfg,{shell(0)},adaptive);
+        motion.updateDevice({},false);
+        motion.updateDevice(pose,false);
+        const auto block=motion.downloadBlocks().front();
+        const auto tree=motion.tree().download();
+        std::vector<surface::TriangleD> triangles;
+        for (const auto* g:{&block.wall.geometry,&block.top.geometry})
+            for (auto [a,b,c]:g->triangles) {
+                surface::TriangleD tri{};
+                unsigned j=0;
+                for (auto k:{a,b,c}) {
+                    const auto v=g->positions[k];
+                    tri.v[j][0]=v.x;
+                    tri.v[j][1]=v.y;
+                    tri.v[j++][2]=v.z;
+                }
+                triangles.push_back(tri);
+            }
+        for (unsigned i=0;i<tree.codes.size();++i) {
+            const auto box=octree::cellBox(motion.tree().grid(),tree.codes[i],tree.levels[i]);
+            bool expected=false;
+            for (const auto& tri:triangles) if (surface::triangleIntersectsBox(tri,box)) {
+                expected=true;
+                break;
+            }
+            check(tree.flags[i]==unsigned(expected),"incorrect interface after large-face fallback");
+        }
+    }
+}
+
 void verifyWarpedTop() {
     // The diagonal is at z=0.95 but the bilinear face crosses the
     // z=[0.8125,0.875] cell at its center, independently of diagonal.
@@ -581,6 +680,8 @@ int main() {
         verifyWarpedTop();
         movingBlocks();
         changingWindows();
+        movingOwnership();
+        largeFaceFallback();
         verifyPartialFaces();
         verifyNarrowOverlap();
         verify({shell(-1.25), shell(1.25)});

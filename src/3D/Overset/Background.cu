@@ -2,6 +2,7 @@
 #include "DeviceMesh3D.hpp"
 #include "Interface.hpp"
 #include "../Rigid.cuh"
+#include "../InterfaceCells.cuh"
 #include "../Refit.cuh"
 #include "../MotionSizing.cuh"
 #include "../LocalPartition.cuh"
@@ -38,10 +39,17 @@ struct Tag {
     unsigned wall, top, patch;
 };
 
+struct Group {
+    unsigned first, last;
+    int root=-1;
+};
+
 struct Surfaces {
     LbvhView tree;
     const unsigned* ids;
     const Tag* tags;
+    const Group* groups=nullptr;
+    unsigned groupCount=0;
 };
 
 struct Hit {
@@ -100,6 +108,38 @@ __device__ Hit contacts(Surfaces s, const BoxD& box) {
                     break;
                 }
             }
+        }
+    }
+    return hit;
+}
+
+// Each group contains just one block's wall or its explicit Top. Only
+// ownership is required here, unlike seam detection during static setup.
+__device__ Hit surfaceOwners(Surfaces s, const BoxD& box, bool known) {
+    if (!s.groupCount) return contacts(s,box);
+    const auto query=surface::toBoxF(box);
+    unsigned possible=0;
+    for (unsigned g=0;g<s.groupCount;++g) {
+        const int root=s.groups[g].root;
+        if (root<0) return contacts(s,box);
+        if (surface::overlaps(s.tree.boxes[root],query)) possible|=1u<<g;
+    }
+    Hit hit;
+    while (possible) {
+        const unsigned g=__ffs(possible)-1;
+        possible&=possible-1;
+        // The adaptive mask already proves some group intersects. If
+        // every other group missed, the final group is certain.
+        const bool certain=known && !possible && !hit.wall && !hit.top;
+        if (!certain && !surface::boxIntersectsSurface(s.tree,box,s.groups[g].root)) continue;
+        const unsigned b=g/2+1;
+        if (g&1) {
+            hit.coincident |= hit.wall==b;
+            hit.multiple |= hit.top!=0;
+            if (!hit.top) hit.top=b;
+        } else {
+            hit.multipleWalls |= hit.wall!=0;
+            hit.wall=b;
         }
     }
     return hit;
@@ -297,9 +337,25 @@ struct Owner {
     unsigned multiple:1;
 };
 
+__global__ void markUniformCells(OcTreeDeviceView tree, Surfaces s, const unsigned* leaves,
+                                 unsigned limit, unsigned* mask, unsigned* fallback) {
+    const unsigned f=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+    if (f>=unsigned(s.tree.triangleCount)) return;
+    const auto level=tree.levels[leaves[1]];
+    const auto tag=s.tags[s.ids[f]];
+    const unsigned bit=1u<<(tag.wall ? tag.wall-1 : tag.top+15);
+    const bool ok=octree::interfaces::visitCells(tree.grid,level,s.tree,f,limit,
+        [&](octree::MortonCode code,unsigned,unsigned,unsigned) {
+            const auto leaf=octree::findLeaf(tree.codes,tree.count,code);
+            if (tree.levels[leaf]!=level || tree.codes[leaf]!=code) atomicExch(fallback,0u);
+            else atomicOr(mask+leaf,bit);
+        });
+    if (!ok && !(threadIdx.x&31)) atomicExch(fallback,0u);
+}
+
 __global__ void indexLeaves(OcTreeDeviceView tree, Surfaces surfaces, Owner* hits,
                             unsigned* neighbors, Byte* blocked, unsigned* conflict, Byte* fixedFlags,
-                            LocalGraph graph) {
+                            LocalGraph graph, const unsigned* uniform) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (graph.count ? graph.count : tree.count)) return;
     if (graph.count && !i) {
@@ -309,8 +365,14 @@ __global__ void indexLeaves(OcTreeDeviceView tree, Surfaces surfaces, Owner* hit
     }
     const auto leaf=graph.count ? graph.leaves[i] : i;
     Hit hit;
-    if (fixedFlags || (tree.flags[leaf] & octree::LeafSurface)) {
-        hit = contacts(surfaces, octree::cellBox(tree.grid, tree.codes[leaf], tree.levels[leaf]));
+    if (uniform && conflict[1]==UINT32_MAX) {
+        const unsigned wall=uniform[leaf]&65535u, top=uniform[leaf]>>16;
+        hit.wall=__ffs(wall);
+        hit.top=__ffs(top);
+        hit.multiple=__popc(top)>1;
+        if ((wall&top) || __popc(wall)>1) atomicMin(conflict,leaf);
+    } else if (fixedFlags || (tree.flags[leaf] & octree::LeafSurface)) {
+        hit = surfaceOwners(surfaces,octree::cellBox(tree.grid,tree.codes[leaf],tree.levels[leaf]),!fixedFlags);
         if (hit.coincident || hit.multipleWalls) atomicMin(conflict, leaf);
     }
     if (fixedFlags) fixedFlags[leaf] = hit.wall || hit.top ? octree::LeafSurface : octree::LeafNone;
@@ -443,14 +505,14 @@ struct Partition {
 
     void compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
                  const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
-                 coverage::View elements, Timings& times, bool fixed = false, bool refresh = false,
+                 coverage::View elements, Timings& times, bool fixed = false,
                  const octree::LocalPartition* window = nullptr);
     Background download(const octree::OcTreeData& tree, bool cacheDmhNeighbors) const;
 };
 
 void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
                         const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
-                        coverage::View elements, Timings& times, bool fixed, bool refresh,
+                        coverage::View elements, Timings& times, bool fixed,
                         const octree::LocalPartition* window) {
     StageClock clock;
     ++times.partitions;
@@ -469,15 +531,26 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
     if (graph.count) {
         localState.resizeDiscard(n);
         state.fillBytes(Outer);
-        if (fixed || refresh)
+        if (fixed)
             gpu::check(cudaMemset(tree.deviceFlags(),0,total*sizeof(Byte)),"clear exterior surface flags");
     }
     auto* work=graph.count ? localState.data() : state.data();
     embedded.resizeDiscard(n);
     invalid.fillBytes(0xff);
+    owners.resizeDiscard(total);
+    // Reuse the eventual owner array as two 16-bit sets of wall and
+    // Top IDs. A failed budget or layout check disables the entire mask.
+    const auto limit=octree::interfaces::workLimit(n,surfaces.tree.triangleCount);
+    const bool uniform=fixed && graph.strides && surfaces.groupCount && limit;
+    if (uniform) {
+        owners.fillBytes(0);
+        markUniformCells<<<gridSize(32ull*surfaces.tree.triangleCount),threads>>>(
+            tree.deviceView(),surfaces,graph.leaves,limit,owners.data(),invalid.data()+1);
+        gpu::check(cudaGetLastError(),"classify uniform motion cells");
+    }
     indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits,
         cached || graph.count ? nullptr : neighbors.data(),barriers.data(), invalid.data(),
-        fixed || refresh ? tree.deviceFlags() : nullptr,graph);
+        fixed ? tree.deviceFlags() : nullptr,graph,uniform ? owners.data() : nullptr);
     gpu::check(cudaGetLastError(), "index OverSet leaves");
     const auto conflict = invalid.download()[0];
     if (conflict != UINT32_MAX) {
@@ -536,7 +609,6 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
     gpu::check(cudaGetLastError(), "verify near-wall volume coverage");
     times.covered = invalid.download()[0];
     clock.record(times.coverage);
-    owners.resizeDiscard(total);
     if (graph.count) owners.fillBytes(0);
     active.resizeDiscard(total);
     invalid.fillBytes(0);

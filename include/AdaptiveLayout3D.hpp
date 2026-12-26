@@ -8,7 +8,10 @@ namespace octree {
 class AdaptiveLayout3D {
 public:
     void update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers);
-    void fitField(OcTreeData& tree, const feature::SizeFieldView& field, Level level, unsigned layers);
+    // protectedInterfaces is valid only just after an OverSet update
+    // with all wall and Top leaves already at the requested level.
+    void fitField(OcTreeData& tree, const feature::SizeFieldView& field, Level level, unsigned layers,
+                  bool protectedInterfaces = false);
     // First output rank of each old leaf, valid until the next topology change.
     // Merged leaves can map past the end. Always verify spatial containment.
     const std::uint64_t* previousStarts() const noexcept { return previous_; }

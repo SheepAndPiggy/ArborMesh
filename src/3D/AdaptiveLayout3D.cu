@@ -1,4 +1,5 @@
 #include "AdaptiveLayout3D.hpp"
+#include "InterfaceCells.cuh"
 
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
@@ -91,6 +92,14 @@ __global__ void discover(Table t, surface::LbvhView bvh, OcTreeDeviceView old) {
     if (i < old.count) t.test(bvh,old.codes[i],old.levels[i],0);
 }
 
+__global__ void markInterfaceCells(Table t, surface::LbvhView bvh, unsigned limit) {
+    const unsigned f=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+    if (f>=unsigned(bvh.triangleCount)) return;
+    const bool ok=interfaces::visitCells(t.grid,t.level,bvh,f,limit,
+        [&](MortonCode,unsigned x,unsigned y,unsigned z){ t.add(t.level,x,y,z); });
+    if (!ok && !(threadIdx.x&31)) atomicExch(t.counts,1u);
+}
+
 __global__ void descend(Table t, surface::LbvhView bvh, unsigned start, unsigned count) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i/8 >= count) return;
@@ -173,6 +182,7 @@ void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level lev
         throw std::invalid_argument("invalid moving interface or depth");
     unsigned cap = std::max<std::size_t>(keys_.size(),4096);
     unsigned pendingCapacity = std::max<std::size_t>(queue_.size()/2,1024);
+    unsigned limit=old.grid.overset ? interfaces::workLimit(old.count,bvh.triangleCount) : 0;
     for (;;) {
         if (cap > (1u<<28)) throw std::length_error("adaptive interface exceeds sparse table capacity");
         keys_.resizeDiscard(cap);
@@ -186,9 +196,18 @@ void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level lev
         counters_.fillBytes(0);
         const Table t{old.grid,cap,level,pendingCapacity,keys_.data(),below_.data(),slots_.data(),counters_.data(),
                       queue_.data(),depths_.data()};
-        discover<<<blocks(old.count),threads>>>(t,bvh,old);
-        gpu::check(cudaGetLastError(),"discover moving CUT cells");
-        for (unsigned start = 0;; start = pendingCapacity-start) {
+        if (limit) {
+            markInterfaceCells<<<blocks(32ull*bvh.triangleCount),threads>>>(t,bvh,limit);
+            gpu::check(cudaGetLastError(),"mark moving interface cells");
+            unsigned fallback;
+            gpu::check(cudaMemcpy(&fallback,t.counts,sizeof(unsigned),cudaMemcpyDeviceToHost),
+                       "check interface traversal budget");
+            if (fallback) { limit=0; continue; }
+        } else {
+            discover<<<blocks(old.count),threads>>>(t,bvh,old);
+            gpu::check(cudaGetLastError(),"discover moving CUT cells");
+        }
+        for (unsigned start=0; !limit; start=pendingCapacity-start) {
             unsigned n;
             gpu::check(cudaMemcpy(&n,t.counts+pending,sizeof(n),cudaMemcpyDeviceToHost),"read moving front");
             if (!n) break;

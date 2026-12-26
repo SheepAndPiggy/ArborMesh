@@ -482,26 +482,9 @@ __global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* ball
     balls[i] = finish(frame,search(bvh,face,frame,Winner{cap,order}));
 }
 
-// groupKeys prefixes the Morton key with the body ID. For a Karras node
-// the left child index (minus leafBase for a leaf) is its split position.
-__device__ int subtree(surface::LbvhView tree, motion::Segment body) {
-    unsigned begin=0, end=tree.triangleCount;
-    int node=0;
-    const int base=tree.triangleCount-1;
-    while (begin!=body.begin || end!=body.end) {
-        if (node>=base) return -1;
-        const int left=tree.left[node];
-        const unsigned split=unsigned(left>=base ? left-base : left)+1;
-        if (body.end<=split) { node=left; end=split; }
-        else if (body.begin>=split) { node=tree.right[node]; begin=split; }
-        else return -1;
-    }
-    return node;
-}
-
 __global__ void initRoots(surface::LbvhView reference, motion::Segment* bodies, unsigned count) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<count) bodies[i].root=subtree(reference,bodies[i]);
+    if (i<count) bodies[i].root=surface::groupRoot(reference,bodies[i].begin,bodies[i].end);
 }
 
 // Float LBVH boxes are intentionally inflated. Use actual double bounds

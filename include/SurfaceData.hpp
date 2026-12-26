@@ -252,8 +252,26 @@ __device__ __forceinline__ BoxF toBoxF(const BoxD& box) {
 // index tie-break, so 128 entries always suffice.
 inline constexpr int kLbvhStackSize = 128;
 
+// Return the subtree of a contiguous group-key prefix, or -1 when the
+// requested range is not a subtree. In the Karras layout the left child
+// index (minus the leaf base for a leaf) identifies the split position.
+__device__ inline int groupRoot(LbvhView tree, unsigned first, unsigned last) {
+    unsigned begin=0, end=tree.triangleCount;
+    int node=0;
+    const int base=tree.triangleCount-1;
+    while (begin!=first || end!=last) {
+        if (node>=base) return -1;
+        const int left=tree.left[node];
+        const unsigned split=unsigned(left>=base ? left-base : left)+1;
+        if (last<=split) { node=left; end=split; }
+        else if (first>=split) { node=tree.right[node]; begin=split; }
+        else return -1;
+    }
+    return node;
+}
+
 // Returns true when any surface triangle shares a point with the box.
-__device__ inline bool boxIntersectsSurface(const LbvhView& bvh, const BoxD& box) {
+__device__ inline bool boxIntersectsSurface(const LbvhView& bvh, const BoxD& box, int root=0) {
     const std::int32_t n = bvh.triangleCount;
     if (n == 0) {
         return false;
@@ -263,7 +281,7 @@ __device__ inline bool boxIntersectsSurface(const LbvhView& bvh, const BoxD& box
 
     std::int32_t stack[kLbvhStackSize];
     int top = 0;
-    stack[top++] = 0;
+    stack[top++] = root;
     while (top > 0) {
         const std::int32_t node = stack[--top];
         if (!overlaps(bvh.boxes[node], query)) {

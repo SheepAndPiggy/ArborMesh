@@ -184,6 +184,16 @@ __global__ void applySizeFieldFront(
                                          (cut ? LeafSurface : 0));
 }
 
+// The protected OverSet layout is already balanced and all interface
+// cells are at maxLevel. Only previously clear cells can be subdivided.
+__global__ void interiorFront(unsigned n, const Level* levels, Level maxLevel,
+                              std::uint8_t* flags, std::uint8_t* state) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=n) return;
+    state[i]=levels[i]<maxLevel;
+    if (state[i]) flags[i]=LeafPending;
+}
+
 // IBM applies edge balance to a CUT parent even when its children no
 // longer touch that edge. Keeping a deep branch would skip that transient
 // constraint and make the mesh depend on frame history. Replay current
@@ -784,7 +794,7 @@ RefineStats OcTreeData::refineToSizeField(const surface::SurfaceData& surface,
 }
 
 void AdaptiveLayout3D::fitField(OcTreeData& tree, const feature::SizeFieldView& field,
-                                Level level, unsigned layers) {
+                                Level level, unsigned layers, bool protectedInterfaces) {
     previous_ = nullptr;
     if (!tree.leafCount() || !field.bvh.triangleCount || !level || level > tree.grid_.unitLevel)
         throw std::invalid_argument("invalid motion field or level");
@@ -819,8 +829,12 @@ void AdaptiveLayout3D::fitField(OcTreeData& tree, const feature::SizeFieldView& 
     // OverSet starts from its protected wall/Top layout. Only add the
     // physical wall field outside the interface band. IBM rechecks layers
     // after field-driven refinement, just like the static path.
-    tree.state_.fillBytes(1);
-    tree.propagateBalance(field.bvh,&field,level,!tree.grid_.overset);
+    if (protectedInterfaces && tree.grid_.overset) {
+        interiorFront<<<blocksFor(tree.leafCount()),kBlockSize>>>(tree.leafCount(),tree.levels_.data(),
+            level,tree.flags_.data(),tree.state_.data());
+        checkLaunch("keep exact wall and Top flags");
+    } else tree.state_.fillBytes(1);
+    tree.propagateBalance(field.bvh,&field,level,!tree.grid_.overset || protectedInterfaces);
     if (!tree.grid_.overset && layers) {
         // Each field pass clears Pending as it checks a leaf. Layer repair
         // classifies its new children exactly, but only those children may
