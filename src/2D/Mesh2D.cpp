@@ -9,7 +9,9 @@ namespace mesh2d {
 namespace {
 void validate(const Mesh& mesh) {
     const auto n = mesh.quads.size();
-    if (mesh.levels.size() != n || mesh.zones.size() != n || mesh.boundaryMask.size() != n ||
+    if (mesh.oversetState.size() != mesh.blockId.size() ||
+        (!mesh.oversetState.empty() && mesh.oversetState.size() != n) ||
+        mesh.levels.size() != n || mesh.zones.size() != n || mesh.boundaryMask.size() != n ||
         (!mesh.pointDistance.empty() && mesh.pointDistance.size() != mesh.points.size())) {
         throw std::invalid_argument("Inconsistent 2D mesh arrays");
     }
@@ -34,8 +36,11 @@ void finish(std::ofstream& out, const std::string& path) {
 }
 Mesh makeMesh(const quadtree::QuadTreeData& tree) {
     if (!tree.hasZones()) throw std::invalid_argument("Classify 2D zones before export");
-    const auto leaves = tree.download();
-    const auto grid = tree.grid();
+    return makeMesh(tree.grid(), tree.download());
+}
+Mesh makeMesh(const quadtree::GridGeometry& grid, const quadtree::HostData& leaves) {
+    if (leaves.codes.size() != leaves.levels.size() || leaves.codes.size() != leaves.zones.size())
+        throw std::invalid_argument("Inconsistent classified leaves");
     Mesh mesh;
     mesh.levels = leaves.levels; mesh.zones = leaves.zones;
     std::unordered_map<std::uint64_t, std::uint32_t> ids;
@@ -86,6 +91,10 @@ void Mesh::writeVtu(const std::string& path) const {
         out << "</DataArray>\n";
     };
     field("level", levels); field("zone", zones); field("boundary_mask", boundaryMask);
+    if (!oversetState.empty()) {
+        field("overset_state", oversetState);
+        field("block_id", blockId);
+    }
     out << "</CellData>\n<PointData>\n";
     if (!pointDistance.empty()) {
         out << "<DataArray type=\"Float64\" Name=\"wall_distance\" format=\"ascii\">\n";
@@ -98,13 +107,14 @@ void Mesh::writeVtu(const std::string& path) const {
 void Mesh::writeTecplot(const std::string& path) const {
     validate(*this);
     auto out = openOutput(path);
-    out << "TITLE=\"2D IBM quadtree\"\nVARIABLES=\"X\",\"Y\",\"level\",\"zone\",\"boundary_mask\"";
+    out << "TITLE=\"2D " << (oversetState.empty() ? "IBM quadtree" : "OverSet") << "\"\nVARIABLES=\"X\",\"Y\",\"level\",\"zone\",\"boundary_mask\"";
+    if (!oversetState.empty()) out << ",\"overset_state\",\"block_id\"";
     if (!pointDistance.empty()) out << ",\"wall_distance\"";
     out << "\nZONE T=\"mesh\", N=" << points.size() << ", E=" << quads.size()
-        << ", DATAPACKING=BLOCK, ZONETYPE=FEQUADRILATERAL, VARLOCATION=([3-5]=CELLCENTERED)\n";
+        << ", DATAPACKING=BLOCK, ZONETYPE=FEQUADRILATERAL, VARLOCATION=([3-" << (oversetState.empty() ? 5 : 7) << "]=CELLCENTERED)\n";
     for (auto p : points) out << p.x << '\n';
     for (auto p : points) out << p.y << '\n';
-    for (const auto* values : {&levels, &zones, &boundaryMask}) for (auto v : *values) out << unsigned(v) << '\n';
+    for (const auto* values : {&levels, &zones, &boundaryMask, &oversetState, &blockId}) for (auto v : *values) out << unsigned(v) << '\n';
     for (auto value : pointDistance) out << value << '\n';
     for (auto q : quads) out << q[0] + 1 << ' ' << q[1] + 1 << ' ' << q[2] + 1 << ' ' << q[3] + 1 << '\n';
     finish(out, path);

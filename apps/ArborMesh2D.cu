@@ -1,4 +1,4 @@
-#include "Mesh2D.hpp"
+#include "Overset2D.hpp"
 #include "SurfaceQueries2D.cuh"
 #include "MedialPointsWriter.hpp"
 #include <algorithm>
@@ -18,6 +18,7 @@ __global__ void sampleSizes(mesh2d::SizeFieldView field, const mesh2d::Vec2* poi
 }
 struct Options {
     std::string geometry, output, medialOutput, sizeOutput, medialPoints;
+    std::vector<std::string> blocks;
     quadtree::Domain domain;
     mesh2d::Vec2 root, seed;
     quadtree::Level level = 1;
@@ -27,7 +28,7 @@ struct Options {
     bool feature = false, distance = false, tecplot = false;
 };
 void usage() {
-    std::cout << "arbormesh2d --geometry outline.xy --domain xmin ymin xmax ymax\n"
+    std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
                  "  --root dx dy --level L --seed x y --out prefix\n"
                  "  [--feature-size] [--gradation A] [--gap-layers N]\n"
                  "  [--circle-points N] [--sharp-angle degrees] [--wall-distance] [--tecplot]\n"
@@ -37,6 +38,8 @@ void usage() {
                  "  [--size-field-csv path]  export cell-center target sizes (requires --feature-size)\n"
                  "  [--region-box xmin ymin xmax ymax L surface|volume]\n"
                  "  [--region-circle x y radius L surface|volume]\n"
+                 "OverSet: each block file lists wall, optional layers and Top as matching rings.\n"
+                 "Writes prefix_links.csv for OverSet interpolation.\n"
                  "Geometry has x y pairs, one closed ring per blank-line-separated block.\n"
                  "Writes prefix.vtu and, with --tecplot, prefix.dat.\n";
 }
@@ -74,6 +77,7 @@ Options parse(int argc, char** argv) {
     while (index < argc) {
         const auto option = token();
         if (option == "--geometry") o.geometry = token();
+        else if (option == "--overset-block") o.blocks.push_back(token());
         else if (option == "--out") o.output = token();
         else if (option == "--medial-axis-csv") o.medialOutput = token();
         else if (option == "--medial-points") o.medialPoints = token();
@@ -109,8 +113,17 @@ Options parse(int argc, char** argv) {
             o.regions.push_back(quadtree::RefineRegion::circle(center, radius, l, mode()));
         } else throw std::invalid_argument("Unknown option: " + option);
     }
-    if (o.geometry.empty() || o.output.empty() || !domain || !root || !seed || !level) {
-        throw std::invalid_argument("Required options: --geometry --domain --root --level --seed --out");
+    if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || !seed || !level) {
+        throw std::invalid_argument("Required: exactly one of --geometry or --overset-block, plus --domain --root --level --seed --out");
+    }
+    if (!o.blocks.empty()) {
+        if (!o.sizeOutput.empty() || !o.medialOutput.empty() || !o.medialPoints.empty())
+            throw std::invalid_argument("2D OverSet does not export IBM diagnostic files");
+        for (const auto& input : o.blocks) for (const auto& suffix : {".vtu", ".dat", "_links.csv"}) {
+            if (std::filesystem::weakly_canonical(std::filesystem::absolute(input)) ==
+                std::filesystem::weakly_canonical(std::filesystem::absolute(o.output+suffix)))
+                throw std::invalid_argument("OverSet output must differ from input");
+        }
     }
     if (!o.sizeOutput.empty() && !o.feature) {
         throw std::invalid_argument("--size-field-csv requires --feature-size");
@@ -149,7 +162,9 @@ int main(int argc, char** argv) {
     try {
         const auto options = parse(argc, argv);
         const auto start = std::chrono::steady_clock::now();
-        const auto geometry = mesh2d::readGeometry(options.geometry);
+        std::unique_ptr<mesh2d::OversetInput> blocks;
+        if (!options.blocks.empty()) blocks = std::make_unique<mesh2d::OversetInput>(options.blocks);
+        const auto geometry = blocks ? blocks->wall : mesh2d::readGeometry(options.geometry);
         const auto readEnd = std::chrono::steady_clock::now();
         mesh2d::SurfaceData surface(geometry);
         quadtree::QuadTreeData tree(options.domain, options.root);
@@ -160,7 +175,26 @@ int main(int argc, char** argv) {
             field = std::make_unique<mesh2d::SizeField>(
                 surface, std::ldexp(hMax, 1 - options.level), hMax, options.field);
             tree.refineToSizeField(surface, *field, options.level);
-        } else tree.refineToSurface(surface, options.level);
+        }
+        if (blocks) {
+            mesh2d::SurfaceData top(blocks->top);
+            if (top.signedDistances({options.seed}).front() <= 0)
+                throw std::invalid_argument("OverSet seed must lie outside every Top");
+            tree.refineToSurface(top, options.level);
+            if (!options.regions.empty()) tree.refineRegions(top, options.regions);
+            tree.refineCutLayers(top, options.cutLayers);
+            tree.classifyZones(options.seed);
+            auto result = mesh2d::assembleOverset(*blocks, tree);
+            if (options.distance) mesh2d::computeWallDistance(surface, result.mesh);
+            result.mesh.writeVtu(options.output+".vtu");
+            result.writeLinks(options.output+"_links.csv");
+            if (options.tecplot) result.mesh.writeTecplot(options.output+".dat");
+            std::cout << "2D OverSet: " << blocks->blocks.size() << " blocks, "
+                      << result.mesh.quads.size() << " cells, " << result.links.size()
+                      << " interpolation spans\n";
+            return 0;
+        }
+        if (!options.feature) tree.refineToSurface(surface, options.level);
         if (!options.regions.empty()) tree.refineRegions(surface, options.regions);
         tree.refineCutLayers(surface, options.cutLayers);
         const auto stats = tree.classifyZones(options.seed);

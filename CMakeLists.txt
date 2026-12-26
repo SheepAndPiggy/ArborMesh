@@ -81,6 +81,12 @@ endif()
 option(BUILD_TESTING "Build the ArborMesh test suite" OFF)
 include(CTest)
 if(BUILD_TESTING)
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME overset2d_test COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/overset2d.py $<TARGET_FILE:arbormesh2d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/overset2d.xy)
+    endif()
     if(TARGET arbormesh_foundation)
         arbormesh_executable(export_dmh_test tests/ExportDmhTest.cu)
         target_link_libraries(export_dmh_test PRIVATE arbormesh_foundation)

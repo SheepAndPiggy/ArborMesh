@@ -1,10 +1,11 @@
 # ArborMesh
 
-ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性四叉树，三维使用线性八叉树。支持浸入边界法（IBM）、三维静态重叠网格（Full OverSet）、壁面距离和等值面提取。
+ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性四叉树，三维使用线性八叉树。支持浸入边界法（IBM）、二维和三维静态重叠网格（OverSet）、壁面距离和等值面提取。
 
 | 想完成的任务 | 命令 | 主要输出 |
 |---|---|---|
 | 从闭合轮廓生成二维四边形网格 | [`arbormesh2d`](#二维-ibm) | VTU、Tecplot DAT、中轴 VTP、诊断 CSV |
+| 组合二维近壁网格和四叉树背景 | [`arbormesh2d`](#二维-overset) | VTU、双向插值 CSV、Tecplot DAT |
 | 从 STL 或 VTU 物面生成三维六面体网格 | [`arbormesh3d`](#三维-ibm) | VTU、分区、切片、Tecplot DAT |
 | 将近壁体网格与自适应背景网格组合 | [`arbormesh3d --near-wall … --near-wall-top …`](#三维静态-overset) | 组合 VTU、分块 VTU、Tecplot DAT |
 | 从 Tecplot 体数据提取等值面 | [`arbormesh_iso`](#提取等值面) | STL 或 VTU 三角面 |
@@ -81,6 +82,23 @@ IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个�
 | `--size-field-csv 路径` | 需启用 `--feature-size`，导出各单元编号、中心坐标与目标尺寸。 |
 
 二维 VTU 的所有点都位于 `z=0`。单元字段 `boundary_mask` 的位 0、1、2、3 分别对应 xmin、xmax、ymin、ymax。二维和三维 IBM 分区的 `zone` 均为 0 流体、1 CUT、2 物体或其他未连通区域。
+
+## 二维 OverSet
+
+每个物体提供一个分层闭合折线文件，见 [overset2d.xy](examples/overset2d.xy)。每行写 `x y`，用空行分隔各圈。第一圈是物面，末圈必须显式给出 Top，中间各圈为近壁层。各圈点数相同，起点对应且绕向一致，相邻圈按下标连接成凸四边形。可以重复首点闭合。
+
+```bash
+./build/arbormesh2d --overset-block examples/overset2d.xy \
+  --domain -2 -2 2 2 --root 1 1 --level 5 --seed -1.8 1.8 \
+  --wall-distance --tecplot --out results/overset2d
+```
+
+多个物体重复指定 `--overset-block`，最多 255 块。各块 Top 须彼此分离且位于域内。种子位于公共外流场。与 IBM 的 `--geometry` 互斥。若物面与 Top 共用叶单元、不同 Top 共用叶单元或孔洞无法分辨，请增加 `--level` 或减小根尺寸。当前支持结构化环形近壁块，不支持近壁块互相穿插或二维 DMH。
+
+背景先按真实物面应用可选的 `--feature-size`，随后将 Top 加密至 `--level`。二维 OverSet 的 `--cut-layers` 和局部加密的 `surface` 模式以 Top 为界面，尾流加密可用 `--region-box` 的 `volume` 模式。GPU 负责四叉树加密、平衡、连通分区和可选壁距，CPU 负责组装和接收边裁剪。中轴与尺寸场诊断文件仅适用于二维 IBM。
+
+- `results/overset2d.vtu` 包含全部保留单元。按 `overset_state` 着色，1 为外部背景，2 为与 Top 相交的背景，3 为近壁层。公共背景的 `block_id` 为 0，其余从 1 开始按输入顺序编号。近壁单元的 `level` 为 0。可用 `--tecplot` 同时输出 DAT。
+- `results/overset2d_links.csv` 每行对应接收边上的一段。单元编号与 VTU 一致，从 0 开始。`receiver` 的 `edge=i` 从局部节点 i 指向 (i+1) mod 4。`t0,t1` 是该段在边上的归一化区间。用 `w0..w3` 加权 `donor` 的四个节点值，可得到区间中点的双线性插值。背景孔边和近壁 Top 双向查找供体。此文件不包含守恒通量修正。
 
 ## 三维 IBM
 
