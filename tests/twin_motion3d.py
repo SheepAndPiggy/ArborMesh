@@ -12,24 +12,30 @@ parser.add_argument('output', type=Path)
 parser.add_argument('--levels', type=int, nargs='+', default=[7])
 parser.add_argument('--repeats', type=int, default=3)
 parser.add_argument('--sized', action='store_true')
+parser.add_argument('--flex', action='store_true')
 parser.add_argument('--kind', choices=['ibm', 'overset'])
 parser.add_argument('--mode', choices=['fixed', 'adaptive'])
 parser.add_argument('--only', choices=['time', 'verify'])
 args = parser.parse_args()
+if args.repeats < 1:
+    parser.error('--repeats must be positive')
+extra = ['--flex'] if args.flex else []
 args.output.mkdir(exist_ok=True, parents=True)
 for level in args.levels:
     for kind in ([args.kind] if args.kind else ['ibm','overset']):
         for mode in ([args.mode] if args.mode else ['fixed','adaptive']):
             stem = f'{kind}-{mode}-L{level}' + ('-sized' if args.sized else '')
+            if args.flex:
+                stem += '-flex'
             command = [args.binary.resolve(),args.inputs,kind,mode,str(level),str(int(args.sized))]
             print(stem,flush=True)
             if args.only != 'verify':
                 with (args.output/(stem+'.csv')).open('w') as out:
-                    subprocess.run(command+[str(args.repeats)],stdout=out,check=True)
+                    subprocess.run(command+[str(args.repeats),*extra],stdout=out,check=True)
             if args.only == 'time':
                 continue
             with (args.output/(stem+'.sha256')).open('w') as out, \
-                    subprocess.Popen(command+['0'],stdout=subprocess.PIPE) as job:
+                    subprocess.Popen(command+['0',*extra],stdout=subprocess.PIPE) as job:
                 for i in range(65):
                     header=job.stdout.read(24)
                     cells,active,links=struct.unpack('=QQQ',header)

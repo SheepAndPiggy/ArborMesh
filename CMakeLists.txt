@@ -132,6 +132,7 @@ if(BUILD_TESTING)
         add_test(NAME export_dmh_test COMMAND export_dmh_test)
     endif()
     foreach(test_name
+        wall_extension_test:tests/WallExtensionTest.cu
         overset_test:tests/OversetTest.cu
         overset_coverage_test:tests/OversetCoverageTest.cu
         overset_donors_test:tests/OversetDonorsTest.cu

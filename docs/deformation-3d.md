@@ -50,3 +50,24 @@ void step(octree::IbmMotion3D& motion, const mesh::Vec3d* points, std::size_t co
 ```
 
 每帧在 GPU 上更新原有 LBVH，并按当前形状计算局部分区窗口。启用尺寸场后，逐物体检查形状是否变化，仅为发生变化的物面重新计算曲率与边邻接。变形可改变自身中轴，不能固定自身切点。上一帧候选需要在当前三角面上重新验证，再用其半径限制搜索范围。
+
+## OverSet 近壁网格
+
+```bash
+python3 -B examples/flexible_wings.py flex-ov --overset
+./build/arbormesh3d \
+  --overset-block flex-ov/wall.vtu flex-ov/volume.vtu flex-ov/top.vtu \
+  --overset-block flex-ov/wall.vtu flex-ov/volume.vtu flex-ov/top.vtu \
+  --deform flex-ov/deform.txt --body-motion flex-ov/rigid.txt \
+  --domain -1 -1 -1 2 1 1 --root .5 .5 .5 --seed -.9 -.9 -.9 \
+  --level 5 --cut-layers 2 --adaptive-motion --feature-size --gradation 1.5 \
+  --donors --export-every 4 --out flex-ov/frames
+```
+
+C++ 调用 `overset::Motion3D::updateVertices(frames,connect)`。输入与 IBM 相同，只指定物面顶点。每块仍须提供原始物面、线性 HEX8 或 TET4 体网格、显式 Top。参考物面被引用的顶点和体网格的壁面节点必须具有相同的坐标，编号可以不同。重复的节点在块内焊接，变形后仍须重合。不同块之间不会焊接。依赖不同采样位置的壁面与体网格仍可走原先的刚体路径。Top 在物体局部坐标系固定，可以叠加刚体运动。若要平移整个近壁块，请用刚体姿态，避免单独推动壁面越过 Top。
+
+程序只在首次变形时建立参考边图。壁面为给定位移，Top 位移为零，内部点 i 的三分量位移满足 `sum_j w_ij (u_i - u_j) = 0`，权重为参考边长平方的倒数。一条边只计一次。GPU 使用对角预条件共轭梯度，结束时从最终坐标增量重新计算残差。相对残差采用对角逆加权的二范数，允许上限为 1e-9。若迭代超过 8192 次、系统退化或无法确认单元有效，会报告错误。可读取 `MotionView::displacementIterations` 和 `displacementResidual`。该过程仅传播网格位移。
+
+每步重新生成近壁体的包围盒，验证单元并更新 LBVH。四面体验证有向体积。六面体先用三组有向边的行列式给出充分条件，无法确定时在参考立方体上计算三元二次张量积 Bernstein 系数界，即行列式在三个方向上的次数分别不超过 2。使用 27 点采样和张量换基，最多细分三层。位置不确定或接近奇异时保守拒绝。即便不请求供体或 DMH，这些检查也会执行。正雅可比只保证局部映射，不排除互相穿透和全局自交。
+
+方法参考 [Johnen、Weill 与 Remacle 的 HEX8 有效性检验](https://arxiv.org/abs/1706.01613)和 [OpenFOAM 的网格位移扩散说明](https://doc.openfoam.com/2312/tools/pre-processing/mesh/generation/snappyhexmesh/layers/)。本实现使用参考边图和直接的 27 点换基。

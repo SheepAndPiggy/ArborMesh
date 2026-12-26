@@ -37,6 +37,8 @@ struct MotionView {
     const std::uint64_t* linkOffsets = nullptr;
     unsigned backgroundReceivers = 0, receiverCount = 0;
     unsigned partitionLeaves = 0;
+    unsigned displacementIterations = 0;
+    double displacementResidual = 0;
 };
 
 // Explicit blocks. Select connectivity independently from output.
@@ -46,6 +48,7 @@ public:
     ~Motion3D();
     MotionView updateDevice(const octree::Pose3D& pose, bool connect = true);
     MotionView updateBodies(std::span<const octree::Pose3D> poses, bool connect = true);
+    MotionView updateVertices(std::span<const octree::VertexFrame3D> frames, bool connect = true);
     MotionView deviceView() const;
     mesh3d::DeviceMesh3D deviceMesh() const;
     const octree::OcTreeData& tree() const;

@@ -75,6 +75,28 @@ def run(folder):
             assert ref[key] == actual[key]
     assert ref[b'zone'] != frame(fixed/'frame_2.vtu')[b'zone']
 
+    ovs = folder/'overset'
+    block = [app, '--overset-config', examples+'/blocks.json', *common[1:], '--deform', manifest]
+    subprocess.run([*block,'--adaptive-motion','--donors','--out',ovs], check=True)
+    _, pts = coordinates(Path(examples)/'near-wall.vtu')
+    _, old = coordinates(wall)
+    for i, path in enumerate(shape):
+        _, new = coordinates(path)
+        targets = dict(zip(old,new))
+        data = frame(ovs/f'frame_{i}.vtu')
+        points = list(struct.iter_unpack('<ddd',data[b'Points']))[-len(pts):]
+        for p,q in zip(pts,points):
+            assert max(abs(a-b) for a,b in zip(targets.get(p,p),q)) < 1e-14
+    assert (ovs/'frame_0_donors.csv').read_bytes() == (ovs/'frame_4_donors.csv').read_bytes()
+    assert (ovs/'frame_0.vtu').read_bytes() == (ovs/'frame_4.vtu').read_bytes()
+    # Even when no connectivity or SDK files are requested, reject a
+    # wall displacement past the fixed Top. Do not publish an invalid frame.
+    (folder/'fold.xyz').write_text('\n'.join(' '.join(str(3*x) for x in p) for p in old))
+    manifest.write_text('0 fold.xyz\n')
+    result = subprocess.run([*block,'--out',folder/'invalid-volume'],capture_output=True)
+    assert result.returncode and b'Jacobian' in result.stderr
+    assert not (folder/'invalid-volume'/'frame_0.vtu').exists()
+
     rejected = 0
 
     def reject(text, *extra):

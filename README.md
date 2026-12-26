@@ -238,7 +238,9 @@ python3 examples/pitch3d.py pitch3d
 
 ## 三维逐顶点变形
 
-IBM 可用 `--deform frames.txt` 直接指定非刚性运动。清单每行是时间和每个物体的坐标文件，支持绝对坐标 `.xyz`、参考位移 `.disp`、同拓扑表面 `.vtu`，或用 `-` 保持初始形状。可同时使用 `--body-motion` 叠加独立姿态，时间列须一致。见[双翼弯曲、扭转与 GPU 顶点输入示例](docs/deformation-3d.md)。
+三维 IBM 和 OverSet 可用 `--deform frames.txt` 直接指定非刚性运动。清单每行是时间和每个物体的坐标文件，支持绝对坐标 `.xyz`、参考位移 `.disp`、同拓扑表面 `.vtu`，或用 `-` 保持初始形状。可同时使用 `--body-motion` 叠加独立姿态，时间列须一致。见[双翼弯曲、扭转与 GPU 顶点输入示例](docs/deformation-3d.md)。
+
+对于 OverSet，每块的物面顶点必须与输入近壁网格壁面节点在参考坐标下一一匹配。给定 Top 在物体坐标系保持固定，随刚体运动一起移动。内部节点在 GPU 上求解位移，逐帧检查单元雅可比。变形过大时程序会报告问题单元并拒绝该帧。见[近壁变形与限制](docs/deformation-3d.md#overset-近壁网格)。
 
 ## 三维多物体独立运动
 

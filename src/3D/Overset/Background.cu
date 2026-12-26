@@ -7,6 +7,8 @@
 #include "../LocalPartition.cuh"
 #include "Overset.hpp"
 #include "Coverage.cuh"
+#include "WallExtension.hpp"
+#include "VolumeValidity.cuh"
 #include "Probe.cuh"
 #include "OctreeNeighbors.cuh"
 #include "OcTreeVtuWriter.hpp"

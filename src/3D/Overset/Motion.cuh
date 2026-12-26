@@ -17,10 +17,23 @@ struct RefitStorage {
 
 __global__ void movePoints(const mesh::Vec3d* reference, unsigned count, octree::rigid::Rigid common,
                            mesh::Vec3d* points, octree::Domain domain, unsigned* invalid,
-                           const octree::rigid::Rigid* poses, const unsigned* owners) {
+                           const octree::rigid::Rigid* poses, const unsigned* owners,
+                           const extension::Pin* pins, const mesh::Vec3d* displacement,
+                           const mesh::Vec3d* wall) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
-    const auto p = (poses ? poses[owners[i]] : common)(reference[i]);
+    auto local=reference[i];
+    if (pins) {
+        const auto j=pins[i].master;
+        if (pins[j].wall!=UINT32_MAX) local=wall[pins[j].wall];
+        else {
+            const auto d=displacement[j];
+            local.x+=d.x;
+            local.y+=d.y;
+            local.z+=d.z;
+        }
+    }
+    const auto p = (poses ? poses[owners[i]] : common)(local);
     if (!(p.x > domain.min.x && p.y > domain.min.y && p.z > domain.min.z &&
           p.x < domain.max.x && p.y < domain.max.y && p.z < domain.max.z)) atomicOr(invalid,1u);
     points[i] = p;
@@ -28,10 +41,11 @@ __global__ void movePoints(const mesh::Vec3d* reference, unsigned count, octree:
 
 __global__ void volumeBoxes(const coverage::Cell* source, const mesh::Vec3d* points,
                             const uint2* blocks, unsigned count, coverage::Cell* cells,
-                            DeviceNearCell* near, BoxD* bounds) {
+                            DeviceNearCell* near, BoxD* bounds, bool deformed) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
     auto cell = source[i];
+    if (deformed) cell.kind=blocks[i].y==4 ? coverage::Tet : coverage::Hex;
     if (cell.kind == coverage::Cuboid) cell.kind = coverage::Hex;
     cells[i] = cell;
     const int nodes = blocks[i].y;
@@ -82,6 +96,11 @@ struct Motion3D::State {
     std::vector<octree::Pose3D> poses;
     DeviceArray<octree::rigid::Rigid> motions;
     DeviceArray<unsigned> triangleOwners, pointOwners;
+    std::unique_ptr<extension::Extension> solver;
+    octree::VertexMotion vertices;
+    std::vector<unsigned> wallStarts;
+    DeviceArray<unsigned> wallMap;
+    bool deformed = false;
 
     State(const octree::MotionGrid3D& cfg, std::vector<Block> input, bool localLayout)
         : grid(cfg), blocks(std::move(input)), adaptive(localLayout) {
@@ -103,6 +122,7 @@ struct Motion3D::State {
                     throw std::invalid_argument("moving OverSet requires linear HEX8 or TET4");
                 ids.push_back({b,type == 10 ? 4u : 8u});
             }
+            wallStarts.push_back(all.triangles.size());
             appendSurface(all,host,blocks[b].wall,b+1,false);
             appendSurface(all,host,blocks[b].top,b+1,true,tol);
             local.addBody(blocks[b].wall.geometry,&blocks[b].top.geometry);
@@ -149,29 +169,77 @@ struct Motion3D::State {
         invalid.resizeDiscard(1);
     }
 
-    MotionView update(std::span<const octree::Pose3D> next, bool connect) {
+    MotionView warp(std::span<const octree::VertexFrame3D> frames, bool connect) {
+        if (!solver) {
+            auto system=std::make_unique<extension::Extension>(blocks);
+            std::vector<unsigned> map(interfaces.triangleCount(),UINT32_MAX);
+            unsigned offset=0;
+            for (unsigned i=0;i<blocks.size();++i) {
+                const auto& wall=blocks[i].wall.geometry;
+                vertices.addBody(wall,&blocks[i].top.geometry);
+                for (unsigned t=0;t<wall.triangles.size();++t) map[wallStarts[i]+t]=offset++;
+            }
+            wallMap.upload(map);
+            solver=std::move(system);
+        }
+        try {
+            vertices.load(frames,true);
+            const auto result=update(vertices.poses,connect,true);
+            vertices.accept();
+            return result;
+        } catch (...) {
+            ready=false;
+            throw;
+        }
+    }
+
+    MotionView update(std::span<const octree::Pose3D> next, bool connect, bool warpFrame=false) {
         const auto move = octree::rigid::prepare(next,blocks.size(),motions);
         const auto transforms = next.size()>1 ? motions.data() : nullptr;
         const bool consecutive = ready && view.links;
         ready = false;
+        deformed=warpFrame;
+        if (!deformed) vertices.invalidate();
+        const auto shape=deformed ? vertices.view(wallMap.data()) : octree::VertexView{};
         invalid.fillBytes(0);
         auto bvh = interfaces.view();
         octree::rigid::moveWall<<<gridSize(posed.size()),threads>>>(
             bvh,move,grid.envelope,posed.data(),invalid.data(),transforms,triangleOwners.data(),
-            interfaces.sortedTriangleIds().data());
+            interfaces.sortedTriangleIds().data(),shape);
         gpu::check(cudaGetLastError(),"move OverSet interfaces");
+        extension::Solve solution{};
+        if (deformed) {
+            const unsigned error=invalid.download().front();
+            if (error&1) throw std::invalid_argument("deformed OverSet wall outside motion envelope");
+            if (error&2) throw std::invalid_argument("degenerate deformed OverSet triangle");
+            solution=solver->solve(reference->points.data(),shape.points);
+        }
         movePoints<<<gridSize(points.size()),threads>>>(reference->points.data(),points.size(),move,
-            points.data(),grid.domain,invalid.data(),transforms,pointOwners.data());
+            points.data(),grid.domain,invalid.data(),transforms,pointOwners.data(),
+            deformed ? solver->pins() : nullptr,deformed ? solver->displacement() : nullptr,shape.points);
         gpu::check(cudaGetLastError(),"move near-wall points");
         if (invalid.download().front()) throw std::invalid_argument("OverSet motion outside envelope or domain");
         bvh.triangles = posed.data();
         bvh.boxes = walls.boxes.data();
         surface::refitTriangles(bvh,walls.parents.data(),walls.arrivals.data(),walls.boxes.data());
         volumeBoxes<<<gridSize(cells.size()),threads>>>(reference->cells.data(),points.data(),blockIds.data(),
-            cells.size(),cells.data(),near.data(),bounds.data());
+            cells.size(),cells.data(),near.data(),bounds.data(),deformed);
         gpu::check(cudaGetLastError(),"update near-wall boxes");
         coverage::validate<<<gridSize(cells.size()),threads>>>(cells.data(),points.data(),cells.size());
         gpu::check(cudaGetLastError(),"check moving coverage");
+        if (deformed) {
+            invalid.fillBytes(0xff);
+            extension::checkCells<<<gridSize(cells.size()),threads>>>(near.data(),cells.data(),
+                                                                      cells.size(),invalid.data());
+            gpu::check(cudaGetLastError(),"check deformed volume Jacobians");
+            unsigned bad=invalid.download().front();
+            if (bad!=UINT32_MAX) {
+                unsigned b=0;
+                while (bad>=blocks[b].volume.types.size()) bad-=blocks[b++].volume.types.size();
+                throw std::invalid_argument("nonpositive or unresolved deformed Jacobian in block "+
+                    std::to_string(b+1)+" cell "+std::to_string(bad));
+            }
+        }
         surface::refitBoxes(*index,bounds.data(),volume.parents.data(),volume.arrivals.data(),volume.boxes.data());
         auto volumes = index->view();
         volumes.boxes = volume.boxes.data();
@@ -180,18 +248,20 @@ struct Motion3D::State {
             auto wall = physical.view();
             octree::rigid::moveWall<<<gridSize(physicalPosed.size()),threads>>>(
                 wall,move,grid.envelope,physicalPosed.data(),invalid.data(),transforms,physicalOwners.data(),
-                physical.sortedTriangleIds().data());
+                physical.sortedTriangleIds().data(),deformed ? vertices.view() : octree::VertexView{});
             gpu::check(cudaGetLastError(),"move sizing walls");
             wall.triangles = physicalPosed.data();
             wall.boxes = physicalIndex.boxes.data();
             surface::refitTriangles(wall,physicalIndex.parents.data(),physicalIndex.arrivals.data(),
                                     physicalIndex.boxes.data());
             currentField = sizing.update(grid,tree.grid(),physical,wall,physicalOwners.data(),next.size()==1,
-                                         physicalIndex.parents.data(),physicalIndex.arrivals.data());
+                                         physicalIndex.parents.data(),physicalIndex.arrivals.data(),
+                                         deformed ? std::span<const unsigned>(vertices.changed) : std::span<const unsigned>{});
             if (adaptive) layout.fitField(tree,currentField,grid.level,grid.layers);
         }
         Timings times;
-        const auto graph=local.build(tree,grid,next,!adaptive);
+        const auto graph=local.build(tree,grid,next,!adaptive,
+            deformed ? std::span<const BoxD>(vertices.bounds) : std::span<const BoxD>{});
         if (adaptive) neighborsValid=false;
         partition.compute(tree,{bvh,interfaces.sortedTriangleIds().data(),tags.data()},blocks.size(),
                           {grid.seed},{volumes,index->sortedIds(),bounds.data()},
@@ -202,6 +272,8 @@ struct Motion3D::State {
         view = {tree.deviceView(),partition.active.data(),partition.selected.data(),
                 unsigned(partition.active.size()),near.data(),unsigned(near.size())};
         view.partitionLeaves=graph.count ? graph.count-1 : view.tree.count;
+        view.displacementIterations=solution.iterations;
+        if (solution.initial>0) view.displacementResidual=std::sqrt(solution.rho/solution.initial);
         if (connect) {
             if (!cache) cache = makeDonorCache(blocks,view);
             // The full owner array is dead after gather. Reuse it as the
@@ -224,6 +296,9 @@ MotionView Motion3D::updateDevice(const octree::Pose3D& pose, bool connect) {
 }
 MotionView Motion3D::updateBodies(std::span<const octree::Pose3D> poses, bool connect) {
     return state_->update(poses,connect);
+}
+MotionView Motion3D::updateVertices(std::span<const octree::VertexFrame3D> frames, bool connect) {
+    return state_->warp(frames,connect);
 }
 MotionView Motion3D::deviceView() const {
     if (!state_->ready) throw std::logic_error("no completed OverSet frame");
@@ -277,15 +352,31 @@ Background Motion3D::downloadBackground() const {
 std::vector<Block> Motion3D::downloadBlocks() const {
     deviceView();
     auto result = state_->blocks;
+    std::vector<mesh::Vec3d> wallPoints,volumePoints;
+    std::size_t surfaceBase=0,volumeBase=0;
+    if (state_->deformed) {
+        wallPoints=state_->vertices.download();
+        volumePoints=state_->points.download();
+    }
     for (std::size_t i=0; i<result.size(); ++i) {
         auto& block = result[i];
+        if (state_->deformed) {
+            auto& points=block.wall.geometry.positions;
+            std::copy_n(wallPoints.begin()+surfaceBase,points.size(),points.begin());
+            surfaceBase+=points.size();
+        }
         const auto& pose = state_->poses[state_->poses.size()==1 ? 0 : i];
         const auto move = octree::rigid::rotation(pose);
         for (auto* surface : {&block.wall,&block.top}) {
             octree::transform(surface->geometry,pose);
             surface->attributes.corner_normals.clear();
         }
-        for (auto& p : block.volume.points) p = move(p);
+        if (state_->deformed) {
+            auto& points=block.volume.points;
+            std::copy_n(volumePoints.begin()+volumeBase,points.size(),points.begin());
+            volumeBase+=points.size();
+            block.volume.pointDistance.clear();
+        } else for (auto& p : block.volume.points) p = move(p);
     }
     return result;
 }

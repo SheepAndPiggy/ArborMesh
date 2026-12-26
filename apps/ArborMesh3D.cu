@@ -605,7 +605,6 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     std::optional<motion_io::VertexSequence> sequence;
     std::vector<const mesh::Geometry*> reference;
     if (!o.deform.empty()) {
-        if (!blocks.empty()) throw std::invalid_argument("OverSet deformation is not enabled");
         sequence.emplace(o.deform,bodies);
         if (o.motion.empty()) {
             times=sequence->times();
@@ -659,6 +658,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     double updates = 0, exports = 0, dmhTime = 0, reads = 0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
+    unsigned maxIterations=0;
+    double maxResidual=0;
     gpu::DeviceArray<double> targets;
     std::vector<std::vector<mesh::Vec3d>> coords(sequence ? bodies : 0);
     std::vector<octree::VertexFrame3D> shapes(coords.size());
@@ -674,7 +675,10 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         }
         if (ibm) cells = (sequence ? ibm->updateVertices(shapes) : ibm->updateBodies(frame)).count;
         else {
-            const auto view = overlap->updateBodies(frame,o.donors);
+            const auto view = sequence ? overlap->updateVertices(shapes,o.donors)
+                                       : overlap->updateBodies(frame,o.donors);
+            maxIterations=std::max(maxIterations,view.displacementIterations);
+            maxResidual=std::max(maxResidual,view.displacementResidual);
             cells = view.backgroundCount+view.nearCount;
             reused += view.reusedSamples;
             samples += view.totalSamples;
@@ -720,6 +724,9 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
     if (sequence) row("vertex file reads",reads);
+    if (sequence && overlap)
+        std::printf("  volume displacement: max iterations %u, max relative residual %.4e\n",
+                    maxIterations,maxResidual);
     row(o.adaptive ? "adaptive GPU updates" : "fixed GPU updates",updates,
         std::to_string(times.size())+" frames, "+std::to_string(cells)+" cells in last frame");
     if (samples) std::cout << "  reused donor samples: " << reused << " / " << samples << '\n';

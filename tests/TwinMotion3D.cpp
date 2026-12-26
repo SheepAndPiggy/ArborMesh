@@ -2,6 +2,9 @@
 // Run one case per process so the allocation high-water mark is unambiguous.
 #include "OversetMotion3D.hpp"
 #include "VtuReader.hpp"
+#ifndef TWIN_BASELINE
+#include "../apps/VertexSequence.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -49,11 +52,13 @@ void dump(const T* p, std::size_t count) {
     if (std::fwrite(host.data(),sizeof(T),count,stdout)!=count) throw std::runtime_error("frame output");
 }
 
-void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, bool sized, int repeats) {
+void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, bool sized, int repeats, bool flex) {
     std::ifstream input(dir/"poses.txt");
     double time;
     std::vector<Frame> poses;
+    std::vector<double> times;
     while (input>>time) {
+        times.push_back(time);
         Frame frame;
         for (auto& p:frame) {
             auto& a=p.axis; auto& b=p.pivot; auto& t=p.translation;
@@ -72,6 +77,17 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
         block.volume=overset::readVolume(dir/"overset/volume.vtu");
         block.top=mesh::readVtu((dir/"overset/top.vtu").string());
     }
+    using Pair=std::array<std::vector<mesh::Vec3d>,2>;
+    std::vector<Pair> points;
+#ifndef TWIN_BASELINE
+    if (flex) {
+        motion_io::VertexSequence path(dir/(ibm?"ibm":"overset")/"deform.txt",2);
+        if (path.times()!=times) throw std::invalid_argument("mismatched flexible wing times");
+        points.resize(poses.size());
+        for (unsigned i=0;i<poses.size();++i) for (unsigned b=0;b<2;++b)
+            points[i][b]=path.read(i,b,ibm?wall:block.wall.geometry);
+    }
+#endif
     octree::Domain envelope{{2,1,1},{-1,-1,-1}};
     for (int j=0;j<2;++j) {
         std::vector<Pose> track;
@@ -80,6 +96,13 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
         auto& l=envelope.min; auto& h=envelope.max;
         l={std::min(l.x,a.x),std::min(l.y,a.y),std::min(l.z,a.z)};
         h={std::max(h.x,b.x),std::max(h.y,b.y),std::max(h.z,b.z)};
+        for (unsigned i=0;i<points.size();++i) {
+            mesh::Geometry g;
+            g.positions=points[i][j];
+            const auto [low,high]=octree::motionEnvelope(g,{track[i]});
+            l={std::min(l.x,low.x),std::min(l.y,low.y),std::min(l.z,low.z)};
+            h={std::max(h.x,high.x),std::max(h.y,high.y),std::max(h.z,high.z)};
+        }
     }
     octree::MotionGrid3D grid{{{-1,-1,-1},{2,1,1}},{.5,.5,.5},{-.9,-.9,-.9},
                               octree::Level(level),envelope,2};
@@ -88,12 +111,20 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
     std::unique_ptr<overset::Motion3D> ov;
     if (ibm) im=std::make_unique<octree::IbmMotion3D>(grid,std::array{wall,wall},adaptive);
     else ov=std::make_unique<overset::Motion3D>(grid,std::vector{block,block},adaptive);
-    if (repeats>0) std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves\n";
+    if (repeats>0) std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves,iterations,residual\n";
     if (repeats<0) std::cout<<"frame,rays,reused_self,previous_bounds,searched,max_gap_delta,max_curvature_delta\n";
     for (int r=0; r<=std::max(0,repeats); ++r) {
         for (unsigned i=0;i<poses.size();++i) {
             const auto start=std::chrono::steady_clock::now();
             overset::MotionView v{};
+#ifndef TWIN_BASELINE
+            if (flex) {
+                const std::array<octree::VertexFrame3D,2> frames{{
+                    {points[i][0],poses[i][0]}, {points[i][1],poses[i][1]}}};
+                if (ibm) v.tree=im->updateVertices(frames);
+                else v=ov->updateVertices(frames);
+            } else
+#endif
             if (ibm) v.tree=im->updateBodies(poses[i]);
             else v=ov->updateBodies(poses[i]);
             gpu::check(cudaDeviceSynchronize(),"synchronize twin frame");
@@ -124,6 +155,15 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
                 std::cout<<i<<','<<stats.rays<<','<<stats.reusedSelf<<','<<stats.previousBounds<<','
                          <<stats.searched<<','<<std::setprecision(17)<<gap<<','<<curve<<'\n';
                 if (gap>1e-10 || curve>1e-10) throw std::runtime_error("twin field mismatch");
+                if (flex && !ibm) {
+                    const auto actual=ov->downloadConnections();
+                    const auto expected=overset::connectivity(ov->tree(),ov->downloadBackground(),ov->downloadBlocks());
+                    if (actual.size()!=expected.size()) throw std::runtime_error("flex link count");
+                    for (std::size_t k=0;k<actual.size();++k)
+                        if (actual[k].receiver.cell!=expected[k].receiver.cell ||
+                            actual[k].receiver.side!=expected[k].receiver.side || actual[k].donor!=expected[k].donor)
+                            throw std::runtime_error("flex donor mismatch");
+                }
 #endif
             } else if (!repeats) {
                 std::uint64_t info[]={t.count,v.backgroundCount,v.linkCount};
@@ -137,11 +177,15 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
                 dump(v.links,v.linkCount);
             } else if (r) {
                 std::size_t partition=t.count;
+                unsigned iterations=0;
+                double residual=0;
 #ifndef TWIN_BASELINE
                 partition=ibm ? im->partitionLeafCount() : v.partitionLeaves;
+                iterations=v.displacementIterations;
+                residual=v.displacementResidual;
 #endif
                 std::cout<<r<<','<<i<<','<<ms<<','<<t.count<<','<<(ibm?t.count:v.backgroundCount+v.nearCount)
-                         <<','<<v.linkCount<<','<<live<<','<<peak<<','<<partition<<'\n';
+                         <<','<<v.linkCount<<','<<live<<','<<peak<<','<<partition<<','<<iterations<<','<<residual<<'\n';
             }
         }
     }
@@ -149,17 +193,18 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
 }
 int main(int argc,char** argv) {
     try {
-        if (argc!=7) throw std::invalid_argument("twin DIR ibm|overset fixed|adaptive LEVEL SIZED REPEATS");
+        const bool flex=argc==8 && std::string(argv[7])=="--flex";
+        if (argc!=7 && !flex) throw std::invalid_argument("twin DIR ibm|overset fixed|adaptive LEVEL SIZED REPEATS|--audit [--flex]");
         const bool audit=std::string(argv[6])=="--audit";
         const auto level=std::stoi(argv[4]), repeats=audit ? -1 : std::stoi(argv[6]);
 #ifdef TWIN_BASELINE
-        if (audit) throw std::invalid_argument("audit requires the incremental build");
+        if (audit || flex) throw std::invalid_argument("audit and flex require the incremental build");
 #endif
         const std::string kind=argv[2], mode=argv[3];
         if ((kind!="ibm" && kind!="overset") || (mode!="fixed" && mode!="adaptive") ||
             level<1 || level>22 || (audit ? !std::stoi(argv[5]) : repeats<0))
             throw std::invalid_argument("invalid benchmark parameters");
-        run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5])!=0,repeats);
+        run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5])!=0,repeats,flex);
         if (!allocations.empty() || !peak) throw std::runtime_error("unexpected device allocation accounting");
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';
