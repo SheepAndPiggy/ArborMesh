@@ -10,6 +10,7 @@ struct LocalGraph {
     const unsigned* leaves = nullptr;
     const unsigned* edges = nullptr;
     const unsigned* strides = nullptr;
+    bool separated = false;
 
     __device__ unsigned neighbor(unsigned i, unsigned f) const {
         if (!i) return 0;
@@ -28,6 +29,7 @@ public:
     LocalGraph build(OcTreeData& tree, const MotionGrid3D& config,
                      std::span<const Pose3D> poses, bool fixed);
     const unsigned* label(OcTreeData& tree, const std::uint8_t* barriers) const;
+    static void indexFaces(OcTreeDeviceView tree, gpu::DeviceArray<unsigned>& neighbors);
     static void finishSetup(OcTreeData& tree);
     LocalGraph graph{};
 private:

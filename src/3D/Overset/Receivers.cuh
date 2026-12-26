@@ -2,6 +2,7 @@
 #include "Overset.hpp"
 #include "OctreeNeighbors.cuh"
 #include "Interface.hpp"
+#include "../LocalPartition.cuh"
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
 
@@ -47,17 +48,23 @@ __device__ inline bool incomplete(OcTreeDeviceView t, const unsigned* compact, u
 
 __global__ static void classify(OcTreeDeviceView t, const unsigned* leaves, unsigned n,
                          const unsigned* compact, const unsigned* neighbors,
-                         unsigned char* masks, unsigned* offsets) {
-    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i >= n) return;
-    const unsigned leaf = leaves[i];
+                         unsigned char* masks, unsigned* offsets, octree::LocalGraph graph) {
+    const unsigned k = blockIdx.x*blockDim.x+threadIdx.x;
+    if (k >= (graph.count ? graph.count : n) || (graph.count && !k)) return;
+    const unsigned leaf = graph.count ? graph.leaves[k] : leaves[k];
+    const unsigned i = graph.count ? compact[leaf] : k;
+    if (i==UINT32_MAX) return;
     unsigned u[3], mask = 0;
     morton::decode(t.codes[leaf],u[0],u[1],u[2]);
     const auto h = octree::cellUnits(t.grid,t.levels[leaf]);
     constexpr unsigned sides[] = {4,2,1,3,0,5};
     for (unsigned f = 0; f < 6; ++f) {
         unsigned j;
-        if (neighbors) j = neighbors[std::size_t(f)*t.count+leaf];
+        if (graph.count) {
+            const unsigned local=graph.neighbor(k,f);
+            if (!local) continue;
+            j=graph.leaves[local];
+        } else if (neighbors) j = neighbors[std::size_t(f)*t.count+leaf];
         else if (!octree::faceNeighbor(t.grid,t.codes,t.count,u,h,f/2,f%2,j)) continue;
         if (compact[j] == UINT32_MAX ||
             (t.levels[leaf] < t.levels[j] && incomplete(t,compact,leaf,f)) ||
@@ -81,12 +88,13 @@ __global__ static void emitFaces(const unsigned char* masks, unsigned n, const u
 }
 
 struct Receivers {
-    DeviceArray<unsigned> compact, offsets;
+    DeviceArray<unsigned> offsets;
     DeviceArray<unsigned char> masks;
     DeviceArray<Face> top, faces;
     unsigned background = 0;
 
-    void build(OcTreeDeviceView t, const unsigned* leaves, unsigned n, const unsigned* neighbors) {
+    void build(OcTreeDeviceView t, const unsigned* leaves, unsigned n, const unsigned* neighbors,
+               DeviceArray<unsigned>& compact, octree::LocalGraph graph = {}) {
         if (!n || n > UINT32_MAX/6 || top.size() > UINT32_MAX-6*n)
             throw std::length_error("invalid receiver count");
         compact.resizeDiscard(t.count);
@@ -95,7 +103,12 @@ struct Receivers {
         masks.resizeDiscard(n);
         invert<<<(n+127)/128,128>>>(leaves,n,compact.data());
         gpu::check(cudaGetLastError(),"index active OverSet leaves");
-        classify<<<(n+127)/128,128>>>(t,leaves,n,compact.data(),neighbors,masks.data(),offsets.data());
+        if (graph.count) {
+            masks.fillBytes(0);
+            offsets.fillBytes(0);
+        }
+        const unsigned work=graph.count ? graph.count : n;
+        classify<<<(work+127)/128,128>>>(t,leaves,n,compact.data(),neighbors,masks.data(),offsets.data(),graph);
         gpu::check(cudaGetLastError(),"classify active receiver faces");
         thrust::exclusive_scan(thrust::device,offsets.data(),offsets.data()+n+1,offsets.data());
         gpu::check(cudaMemcpy(&background,offsets.data()+n,sizeof(unsigned),cudaMemcpyDeviceToHost),

@@ -76,16 +76,19 @@ struct Motion3D::State {
     DeviceArray<mesh3d::NearFace> nearFaces;
     DeviceArray<BoxD> bounds;
     Partition partition;
+    octree::LocalPartition local;
+    bool neighborsValid = false;
     std::shared_ptr<DonorCache> cache;
     MotionView view;
     std::vector<octree::Pose3D> poses;
     DeviceArray<octree::rigid::Rigid> motions;
     DeviceArray<unsigned> triangleOwners, pointOwners;
 
-    State(const octree::MotionGrid3D& cfg, std::vector<Block> input, bool local)
-        : grid(cfg), blocks(std::move(input)), adaptive(local) {
+    State(const octree::MotionGrid3D& cfg, std::vector<Block> input, bool localLayout)
+        : grid(cfg), blocks(std::move(input)), adaptive(localLayout) {
         if (blocks.empty()) throw std::invalid_argument("missing moving blocks");
         tree.buildOversetGrid(cfg.domain,cfg.root);
+        tree.locateSeed(cfg.seed);
         const auto region = octree::motionRegion(cfg,tree.grid());
         const auto& root = tree.grid().rootSize;
         const double tol = std::ldexp(std::min({root[0],root[1],root[2]}),1-int(cfg.level))*.01;
@@ -103,6 +106,7 @@ struct Motion3D::State {
             }
             appendSurface(all,host,blocks[b].wall,b+1,false);
             appendSurface(all,host,blocks[b].top,b+1,true,tol);
+            local.addBody(blocks[b].wall.geometry,&blocks[b].top.geometry);
             if (blocks.size()>1) {
                 triangles.resize(host.size(),b);
                 vertices.insert(vertices.end(),v.points.size(),b);
@@ -111,7 +115,10 @@ struct Motion3D::State {
             appendVolume(boxes,v);
         }
         interfaces.build(all,{},false,triangles);
-        if (!adaptive) refine::applyRefineRegions(tree,interfaces,octree::fixedRegions(cfg,tree.grid(),region));
+        if (!adaptive) {
+            refine::applyRefineRegions(tree,interfaces,octree::fixedRegions(cfg,tree.grid(),region));
+            octree::LocalPartition::finishSetup(tree);
+        }
         if (cfg.sizing) {
             // Top is not a physical wall and must not create artificial gaps.
             mesh::Geometry real;
@@ -183,17 +190,24 @@ struct Motion3D::State {
             if (adaptive) layout.fitField(tree,currentField,grid.level,grid.layers);
         }
         Timings times;
+        const auto graph=local.build(tree,grid,next,!adaptive);
+        if (adaptive) neighborsValid=false;
         partition.compute(tree,{bvh,interfaces.sortedTriangleIds().data(),tags.data()},blocks.size(),
                           {grid.seed},{volumes,index->sortedIds(),bounds.data()},
-                          {cells.data(),points.data()},times,!adaptive,grid.sizing.has_value());
+                          {cells.data(),points.data()},times,!adaptive,grid.sizing.has_value(),&local);
+        if (!graph.count) neighborsValid=true;
         if (partition.active.size()+cells.size() >= UINT32_MAX)
             throw std::length_error("moving OverSet exceeds cell index limit");
         view = {tree.deviceView(),partition.active.data(),partition.selected.data(),
                 unsigned(partition.active.size()),near.data(),unsigned(near.size())};
+        view.partitionLeaves=graph.count ? graph.count-1 : view.tree.count;
         if (connect) {
             if (!cache) cache = makeDonorCache(blocks,view);
-            connectFrame(*cache,view,partition.neighbors.data(),volumes,index->sortedIds(),
-                         consecutive ? layout.previousStarts() : nullptr);
+            // The full owner array is dead after gather. Reuse it as the
+            // inverse active map, valid up to the next frame.
+            connectFrame(*cache,view,neighborsValid ? partition.neighbors.data() : nullptr,
+                         volumes,index->sortedIds(),consecutive ? layout.previousStarts() : nullptr,
+                         partition.fullFaces ? LocalGraph{} : graph,partition.owners);
         }
         poses.assign(next.begin(),next.end());
         ready = true;
@@ -216,6 +230,10 @@ MotionView Motion3D::deviceView() const {
 }
 mesh3d::DeviceMesh3D Motion3D::deviceMesh() const {
     const auto frame = deviceView();
+    if (!state_->neighborsValid) {
+        octree::LocalPartition::indexFaces(frame.tree,state_->partition.neighbors);
+        state_->neighborsValid=true;
+    }
     // Connectivity within a rigid block is invariant. Index it only once,
     // on demand, so the standalone VTU path never pays the matching cost.
     if (!state_->nearFaces.size()) {

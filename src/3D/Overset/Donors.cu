@@ -325,7 +325,7 @@ struct Candidates {
     static constexpr unsigned capacity = 16;
     unsigned nodes[capacity], count;
     float clearance;
-    unsigned reused;
+    std::uint16_t reused, wholeHole;
 };
 
 __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
@@ -385,7 +385,8 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i, unsigned* hint = n
         const unsigned quadrant = (sample.x >= 0) | ((sample.y >= 0) << 1);
         if (quadrant & 1) u[axis == 0 ? 1 : 0] += size/2;
         if (quadrant & 2) u[axis == 2 ? 1 : 2] += size/2;
-        if (octree::faceNeighbor(grid, s.tree.codes, s.tree.count, u, size, axis,
+        if ((!list || !list->wholeHole) &&
+            octree::faceNeighbor(grid, s.tree.codes, s.tree.count, u, size, axis,
                                  direction % 2, neighbor) && s.compact[neighbor] != kMissing) {
             return {s.compact[neighbor], true};
         }

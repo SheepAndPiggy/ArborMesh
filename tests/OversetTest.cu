@@ -343,6 +343,40 @@ void movingBlocks() {
     }
 }
 
+void changingWindows() {
+    // Disjoint, overlapping, near the domain boundary, then disjoint again.
+    // Use the static partitioner on an identical layout as the oracle.
+    const octree::MotionGrid3D cfg{{{-4,-3,-3},{4,3,3}},{1,1,1},{-3.5,2.5,2.5},
+                                  4,{{-2.3,-1,-1},{3.99,1,1}},1};
+    for (bool adaptive : {false,true}) {
+        overset::Motion3D motion(cfg,{shell(0),shell(0)},adaptive);
+        for (const double x : {1.3,.8,3.12,1.3}) {
+            std::array<octree::Pose3D,2> poses{};
+            poses[0].translation.x = x>3 ? -1.3 : -x;
+            poses[1].translation.x = x;
+            const auto view=motion.updateBodies(poses);
+            check((view.partitionLeaves==view.tree.count)==(x>3),"unexpected partition fallback");
+            const auto blocks=motion.downloadBlocks();
+            octree::OcTreeData reference;
+            reference.buildOversetGrid(cfg.domain,cfg.root);
+            const auto region=adaptive ? refine::RefineRegion::box({cfg.domain.min,cfg.domain.max},
+                cfg.level,refine::RefineMode::Surface) : octree::motionRegion(cfg,reference.grid());
+            const auto expected=overset::generate(reference,blocks,{cfg.seed},{cfg.level,0,cfg.layers},
+                                                   nullptr,{region});
+            const auto bg=motion.downloadBackground();
+            check(bg.leaves==expected.leaves && bg.topBlock==expected.topBlock &&
+                  bg.solid==expected.solid && bg.cut==expected.cut && bg.embedded==expected.embedded,
+                  "moving OverSet partition differs from full domain");
+            const auto links=motion.downloadConnections();
+            const auto cold=overset::connectivity(reference,expected,blocks);
+            check(links.size()==cold.size(),"changing window link count");
+            for (std::size_t i=0;i<links.size();++i)
+                check(links[i].receiver.cell==cold[i].receiver.cell && links[i].receiver.side==cold[i].receiver.side &&
+                      links[i].donor==cold[i].donor,"changing window donor mismatch");
+        }
+    }
+}
+
 void verifyWarpedTop() {
     // The diagonal is at z=0.95 but the bilinear face crosses the
     // z=[0.8125,0.875] cell at its center, independently of diagonal.
@@ -542,6 +576,7 @@ int main() {
         verifyDonorClearance();
         verifyWarpedTop();
         movingBlocks();
+        changingWindows();
         verifyPartialFaces();
         verifyNarrowOverlap();
         verify({shell(-1.25), shell(1.25)});

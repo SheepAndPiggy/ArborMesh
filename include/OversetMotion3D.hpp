@@ -36,6 +36,7 @@ struct MotionView {
     const Face* receivers = nullptr;
     const std::uint64_t* linkOffsets = nullptr;
     unsigned backgroundReceivers = 0, receiverCount = 0;
+    unsigned partitionLeaves = 0;
 };
 
 // Explicit blocks. Select connectivity independently from output.

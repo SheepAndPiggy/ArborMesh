@@ -80,6 +80,19 @@ bool windows(const std::vector<BoxD>& bounds, const MotionGrid3D& cfg, const Gri
 constexpr unsigned threads=256;
 unsigned groups(std::size_t n) { return (n+threads-1)/threads; }
 
+__global__ void fullFaces(OcTreeDeviceView tree, unsigned* cache) {
+    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= tree.count) return;
+    unsigned u[3];
+    morton::decode(tree.codes[i], u[0], u[1], u[2]);
+    const auto h = cellUnits(tree.grid, tree.levels[i]);
+    for (int f = 0; f < 6; ++f) {
+        unsigned j = i;
+        faceNeighbor(tree.grid, tree.codes, tree.count, u, h, f/2, f%2, j);
+        cache[std::size_t(f)*tree.count+i] = j;
+    }
+}
+
 __global__ void densePatch(OcTreeDeviceView tree, Brick box, unsigned step, unsigned brick,
                            unsigned first, unsigned count, unsigned* leaves, unsigned* edges,
                            unsigned* strides, unsigned* invalid) {
@@ -210,12 +223,19 @@ LocalGraph LocalPartition::build(OcTreeData& tree, const MotionGrid3D& cfg,
         gpu::check(cudaGetLastError(),"index adaptive motion patch");
     }
     if (!invalid_.download()[0])
-        graph={n,fixed ? leaves_.data() : tree.front_.data(),edges_.data(),fixed?strides_.data():nullptr};
+        graph={n,fixed ? leaves_.data() : tree.front_.data(),edges_.data(),fixed?strides_.data():nullptr,
+               boxes.count==bounds_.size()};
     return graph;
 }
 
 const unsigned* LocalPartition::label(OcTreeData& tree, const std::uint8_t* barriers) const {
     return tree.labelGraph(barriers,nullptr,&graph);
+}
+
+void LocalPartition::indexFaces(OcTreeDeviceView tree, gpu::DeviceArray<unsigned>& neighbors) {
+    neighbors.resizeDiscard(6ull*tree.count);
+    fullFaces<<<groups(tree.count),threads>>>(tree,neighbors.data());
+    gpu::check(cudaGetLastError(),"index requested motion faces");
 }
 
 void LocalPartition::finishSetup(OcTreeData& tree) {

@@ -4,6 +4,7 @@
 #include "../Rigid.cuh"
 #include "../Refit.cuh"
 #include "../MotionSizing.cuh"
+#include "../LocalPartition.cuh"
 #include "Overset.hpp"
 #include "Coverage.cuh"
 #include "Probe.cuh"
@@ -285,22 +286,38 @@ void appendVolume(std::vector<BoxD>& bounds, const Volume& v) {
 
 enum State : Byte { Solid, Cut, Residual, Outer, Top, Embedded };
 
-__global__ void indexLeaves(OcTreeDeviceView tree, Surfaces surfaces, Hit* hits,
-                            unsigned* neighbors, Byte* blocked, unsigned* conflict, Byte* fixedFlags) {
+using octree::LocalGraph;
+// Only ownership survives contact detection. The combined LBVH limits
+// the total number of input faces (and thus block IDs) to INT_MAX/2.
+struct Owner {
+    unsigned wall;
+    unsigned top:31;
+    unsigned multiple:1;
+};
+
+__global__ void indexLeaves(OcTreeDeviceView tree, Surfaces surfaces, Owner* hits,
+                            unsigned* neighbors, Byte* blocked, unsigned* conflict, Byte* fixedFlags,
+                            LocalGraph graph) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= tree.count) return;
-    Hit hit;
-    if (fixedFlags || (tree.flags[i] & octree::LeafSurface)) {
-        hit = contacts(surfaces, octree::cellBox(tree.grid, tree.codes[i], tree.levels[i]));
-        if (hit.coincident || hit.multipleWalls) atomicMin(conflict, i);
+    if (i >= (graph.count ? graph.count : tree.count)) return;
+    if (graph.count && !i) {
+        hits[0]={};
+        blocked[0]=0;
+        return;
     }
-    if (fixedFlags) fixedFlags[i] = hit.wall || hit.top ? octree::LeafSurface : octree::LeafNone;
-    hits[i] = hit;
+    const auto leaf=graph.count ? graph.leaves[i] : i;
+    Hit hit;
+    if (fixedFlags || (tree.flags[leaf] & octree::LeafSurface)) {
+        hit = contacts(surfaces, octree::cellBox(tree.grid, tree.codes[leaf], tree.levels[leaf]));
+        if (hit.coincident || hit.multipleWalls) atomicMin(conflict, leaf);
+    }
+    if (fixedFlags) fixedFlags[leaf] = hit.wall || hit.top ? octree::LeafSurface : octree::LeafNone;
+    hits[i] = {hit.wall,hit.top,hit.multiple};
     blocked[i] = hit.wall != 0;
+    if (!neighbors) return;
     unsigned u[3];
     morton::decode(tree.codes[i], u[0], u[1], u[2]);
     const auto size = octree::cellUnits(tree.grid, tree.levels[i]);
-    if (!neighbors) return;
     for (int face = 0; face < 6; ++face) {
         unsigned j = i;
         octree::faceNeighbor(tree.grid, tree.codes, tree.count, u, size, face/2, face%2, j);
@@ -309,7 +326,7 @@ __global__ void indexLeaves(OcTreeDeviceView tree, Surfaces surfaces, Hit* hits,
 }
 
 __global__ void markSeeds(unsigned n, const unsigned* indices, const unsigned* labels,
-                          const Hit* hits, unsigned* selected, unsigned* invalid) {
+                          const Owner* hits, unsigned* selected, unsigned* invalid) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const unsigned leaf = indices[i];
@@ -317,7 +334,7 @@ __global__ void markSeeds(unsigned n, const unsigned* indices, const unsigned* l
     atomicExch(selected + labels[leaf], 1u);
 }
 
-__global__ void classify(unsigned n, const Hit* hits, const unsigned* labels,
+__global__ void classify(unsigned n, const Owner* hits, const unsigned* labels,
                          const unsigned* selected, Byte* blocked, Byte* state, bool exterior) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -331,7 +348,7 @@ __global__ void classify(unsigned n, const Hit* hits, const unsigned* labels,
     }
 }
 
-__global__ void embeddedBarriers(unsigned n, const Hit* hits, const Byte* state,
+__global__ void embeddedBarriers(unsigned n, const Owner* hits, const Byte* state,
                                  unsigned block, Byte* blocked) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -341,16 +358,18 @@ __global__ void embeddedBarriers(unsigned n, const Hit* hits, const Byte* state,
     blocked[i] = state[i] != Residual && !transparent;
 }
 
-__global__ void markWallNeighbors(unsigned n, const Hit* hits, const Byte* state,
+__global__ void markWallNeighbors(unsigned n, const Owner* hits, const Byte* state,
                                   unsigned block, const unsigned* neighbors,
-                                  const unsigned* labels, unsigned* selected) {
+                                  const unsigned* labels, unsigned* selected, LocalGraph graph) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n || (state[i] != Cut && state[i] != Residual)) return;
     // Visit from both directions: a coarse probe sees only one fine neighbor.
     for (int f=0; f<6; ++f) {
-        const unsigned j = neighbors[std::size_t(f)*n+i];
-        if (hits[i].wall == block && state[j] == Residual) atomicExch(selected + labels[j], 1u);
-        if (hits[j].wall == block && state[i] == Residual) atomicExch(selected + labels[i], 1u);
+        const unsigned j = graph.count ? graph.neighbor(i,f) : neighbors[std::size_t(f)*n+i];
+        if (hits[i].wall && (!block || hits[i].wall == block) && state[j] == Residual)
+            atomicExch(selected + labels[j], 1u);
+        if (hits[j].wall && (!block || hits[j].wall == block) && state[i] == Residual)
+            atomicExch(selected + labels[i], 1u);
     }
 }
 
@@ -364,30 +383,42 @@ __global__ void recordEmbedded(unsigned n, const unsigned* labels, const unsigne
 // two sheets in the same block. Only remove it when the volume union covers
 // the entire box. Keep the overlap layer where a Top is exactly grid-aligned.
 __global__ void checkCoverage(OcTreeDeviceView tree, Volumes volumes, coverage::View elements,
-                              const Byte* state, Byte* embedded, unsigned* removed) {
+                              const Byte* state, Byte* embedded, unsigned* removed, LocalGraph graph,
+                              const coverage::Planes* planes) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= tree.count || embedded[i] || (state[i] != Residual && state[i] != Top)) return;
-    auto box = octree::cellBox(tree.grid, tree.codes[i], tree.levels[i]);
+    if (i >= (graph.count ? graph.count : tree.count) || embedded[i] ||
+        (state[i] != Residual && state[i] != Top)) return;
+    const auto leaf=graph.count ? graph.leaves[i] : i;
+    auto box = octree::cellBox(tree.grid, tree.codes[leaf], tree.levels[leaf]);
     if (state[i] == Top) {
         for (int a = 0; a < 3; ++a) {
             box.lo[a] = nextafter(box.lo[a], -CUDART_INF);
             box.hi[a] = nextafter(box.hi[a], CUDART_INF);
         }
     }
+    if (planes && !coverage::possible(elements,volumes.tree,volumes.ids,volumes.bounds,box,planes)) return;
     if (coverage::covered(elements, volumes.tree, volumes.ids, volumes.bounds, box)) {
         embedded[i] = 1;
         atomicAdd(removed, 1u);
     }
 }
 
-__global__ void finish(unsigned n, const Hit* hits, Byte* state, const Byte* embedded,
-                       unsigned* owners, unsigned* hasTop) {
+__global__ void finish(unsigned n, const Owner* hits, const Byte* local, const Byte* embedded,
+                       unsigned* owners, unsigned* hasTop, LocalGraph graph, Byte* state) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    if (embedded[i]) state[i] = Embedded;
-    else if (state[i] == Residual) state[i] = Outer;
-    owners[i] = state[i] == Top ? hits[i].top : 0;
-    if (owners[i]) atomicExch(hasTop, 1u);
+    if (i >= n || (graph.count && !i)) return;
+    const auto leaf=graph.count ? graph.leaves[i] : i;
+    const auto s=embedded[i] ? Embedded : (local[i]==Residual ? Outer : local[i]);
+    state[leaf]=s;
+    owners[leaf]=s==Top ? hits[i].top : 0;
+    if (s==Top) atomicExch(hasTop,1u);
+    // If a removed cell reaches the edge of a window, the exterior may
+    // contain a receiver. Use full face discovery in that case.
+    if (graph.count && s!=Top && s!=Outer)
+        for (unsigned f=0;f<6;++f) if (!graph.neighbor(i,f)) {
+            atomicExch(hasTop+1,1u);
+            break;
+        }
 }
 
 struct Retained {
@@ -402,34 +433,48 @@ __global__ void packNeighbors(unsigned n, const unsigned* neighbors, unsigned co
 }
 
 struct Partition {
-    DeviceArray<Hit> hits;
+    DeviceArray<coverage::Planes> planes;
+    DeviceArray<Owner> hits;
     DeviceArray<unsigned> neighbors, selected, invalid, indices, owners, active;
-    DeviceArray<Byte> barriers, state, embedded;
+    DeviceArray<Byte> barriers, state, embedded, localState;
+    bool fullFaces = false;
 
     void compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
                  const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
-                 coverage::View elements, Timings& times, bool fixed = false, bool refresh = false);
+                 coverage::View elements, Timings& times, bool fixed = false, bool refresh = false,
+                 const octree::LocalPartition* window = nullptr);
     Background download(const octree::OcTreeData& tree, bool cacheDmhNeighbors) const;
 };
 
 void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
                         const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
-                        coverage::View elements, Timings& times, bool fixed, bool refresh) {
+                        coverage::View elements, Timings& times, bool fixed, bool refresh,
+                        const octree::LocalPartition* window) {
     StageClock clock;
     ++times.partitions;
-    const auto n = tree.leafCount();
+    const auto graph=window ? window->graph : LocalGraph{};
+    const auto total=tree.leafCount();
+    const auto n=graph.count ? graph.count : total;
     const auto grid = gridSize(n);
     const bool cached = fixed && neighbors.size() == 6*n;
     hits.resizeDiscard(n);
-    neighbors.resizeDiscard(6*n);
+    if (!graph.count) neighbors.resizeDiscard(6*n);
     selected.resizeDiscard(n);
-    invalid.resizeDiscard(1);
+    invalid.resizeDiscard(2);
     barriers.resizeDiscard(n);
-    state.resizeDiscard(n);
+    state.resizeDiscard(total);
+    if (graph.count) {
+        localState.resizeDiscard(n);
+        state.fillBytes(Outer);
+        if (fixed || refresh)
+            gpu::check(cudaMemset(tree.deviceFlags(),0,total*sizeof(Byte)),"clear exterior surface flags");
+    }
+    auto* work=graph.count ? localState.data() : state.data();
     embedded.resizeDiscard(n);
     invalid.fillBytes(0xff);
-    indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits.data(), cached ? nullptr : neighbors.data(),
-                                   barriers.data(), invalid.data(), fixed || refresh ? tree.deviceFlags() : nullptr);
+    indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits.data(),
+        cached || graph.count ? nullptr : neighbors.data(),barriers.data(), invalid.data(),
+        fixed || refresh ? tree.deviceFlags() : nullptr,graph);
     gpu::check(cudaGetLastError(), "index OverSet leaves");
     const auto conflict = invalid.download()[0];
     if (conflict != UINT32_MAX) {
@@ -437,12 +482,15 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
                                  "; check geometry, --level and extra refinement levels");
     }
     std::vector<unsigned> seedIds;
-    for (const auto& p : seeds) seedIds.push_back(tree.locateSeed(p));
+    for (const auto& p : seeds) seedIds.push_back(graph.count ? 0u : tree.locateSeed(p));
     indices.upload(seedIds);
     clock.record(times.adjacency);
+    const auto components = [&] {
+        return graph.count ? window->label(tree,barriers.data()) : tree.labelComponents(barriers.data(),neighbors.data());
+    };
     const unsigned* labels = nullptr;
     for (bool exterior : {false, true}) {
-        labels = tree.labelComponents(barriers.data(), neighbors.data());
+        labels = components();
         selected.fillBytes(0);
         markSeeds<<<gridSize(seeds.size()), threads>>>(seeds.size(), indices.data(), labels,
                                                        hits.data(), selected.data(), invalid.data());
@@ -450,38 +498,52 @@ void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned bl
             throw std::invalid_argument("OverSet seed intersects a wall or Top");
         }
         classify<<<grid, threads>>>(n, hits.data(), labels, selected.data(), barriers.data(),
-                                    state.data(), exterior);
+                                    work, exterior);
         gpu::check(cudaGetLastError(), "classify OverSet background");
     }
     embedded.fillBytes(0);
-    for (unsigned b=1; b<=blockCount; ++b) {
-        // Single-block residuals already have the correct component labels.
-        if (blockCount > 1) {
-            embeddedBarriers<<<grid, threads>>>(n, hits.data(), state.data(), b, barriers.data());
-            labels = tree.labelComponents(barriers.data(), neighbors.data());
+    // Disjoint windows cannot share a residual component: every path to
+    // another window crosses Outer. One pass handles all wall owners.
+    const bool shared=blockCount==1 || graph.separated;
+    for (unsigned b=1; b<=(shared ? 1 : blockCount); ++b) {
+        if (!shared) {
+            embeddedBarriers<<<grid, threads>>>(n, hits.data(), work, b, barriers.data());
+            labels = components();
         }
         selected.fillBytes(0);
-        markWallNeighbors<<<grid, threads>>>(n, hits.data(), state.data(), b, neighbors.data(),
-                                             labels, selected.data());
+        markWallNeighbors<<<grid, threads>>>(n, hits.data(), work, shared ? 0 : b, neighbors.data(),
+                                             labels, selected.data(),graph);
         recordEmbedded<<<grid, threads>>>(n, labels, selected.data(), barriers.data(), embedded.data());
         gpu::check(cudaGetLastError(), "identify covered background");
     }
     gpu::check(cudaDeviceSynchronize(), "OverSet connected regions");
     clock.record(times.zones);
     invalid.fillBytes(0);
-    checkCoverage<<<grid, threads>>>(tree.deviceView(), volumes, elements, state.data(),
-                                      embedded.data(), invalid.data());
+    // Bound extra storage to six bytes per local node. Large near-wall
+    // blocks continue using the original direct coverage checks.
+    const unsigned cells=volumes.tree.triangleCount;
+    const bool filter=window && cells<=n/32;
+    if (filter) {
+        planes.resizeDiscard(cells);
+        coverage::preparePlanes<<<gridSize(cells),threads>>>(elements,cells,planes.data());
+        gpu::check(cudaGetLastError(),"bound moving coverage cells");
+    }
+    checkCoverage<<<grid, threads>>>(tree.deviceView(), volumes, elements, work,
+                                      embedded.data(), invalid.data(),graph,filter ? planes.data() : nullptr);
     gpu::check(cudaGetLastError(), "verify near-wall volume coverage");
     times.covered = invalid.download()[0];
     clock.record(times.coverage);
-    owners.resizeDiscard(n);
-    active.resizeDiscard(n);
+    owners.resizeDiscard(total);
+    if (graph.count) owners.fillBytes(0);
+    active.resizeDiscard(total);
     invalid.fillBytes(0);
-    finish<<<grid, threads>>>(n, hits.data(), state.data(), embedded.data(), owners.data(), invalid.data());
+    finish<<<grid, threads>>>(n, hits.data(), work, embedded.data(), owners.data(), invalid.data(),graph,state.data());
     gpu::check(cudaGetLastError(), "finalize OverSet cells");
-    if (!invalid.download()[0]) throw std::runtime_error("no Top reachable from fluid seeds");
+    const auto status=invalid.download();
+    if (!status[0]) throw std::runtime_error("no Top reachable from fluid seeds");
+    fullFaces = status[1]!=0;
     const auto first = thrust::counting_iterator<unsigned>(0);
-    const auto end = thrust::copy_if(thrust::device, first, first+n, state.data(), active.data(), Retained{});
+    const auto end = thrust::copy_if(thrust::device, first, first+total, state.data(), active.data(), Retained{});
     active.resizeDiscard(end-active.data());
     selected.resizeDiscard(active.size());
     thrust::gather(thrust::device, active.data(), end, owners.data(), selected.data());

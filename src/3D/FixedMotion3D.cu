@@ -18,19 +18,6 @@ unsigned blocks(std::size_t n) { return (n+threads-1)/threads; }
 
 using namespace rigid;
 
-__global__ void indexFaces(OcTreeDeviceView tree, unsigned* cache) {
-    const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= tree.count) return;
-    unsigned u[3];
-    morton::decode(tree.codes[i], u[0], u[1], u[2]);
-    const auto h = cellUnits(tree.grid, tree.levels[i]);
-    for (int f = 0; f < 6; ++f) {
-        unsigned j = i;
-        faceNeighbor(tree.grid, tree.codes, tree.count, u, h, f/2, f%2, j);
-        cache[std::size_t(f)*tree.count+i] = j;
-    }
-}
-
 __global__ void updateCuts(OcTreeDeviceView tree, surface::LbvhView bvh, unsigned seed,
                            std::uint8_t* flags, unsigned* invalid) {
     const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -198,9 +185,7 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
             tree_.flags_.swap(nextFlags_);
         }
         if (!neighborsValid_) {
-            neighbors_.resizeDiscard(6*n);
-            indexFaces<<<blocks(n),threads>>>(tree_.deviceView(),neighbors_.data());
-            gpu::check(cudaGetLastError(),"index IBM faces");
+            LocalPartition::indexFaces(tree_.deviceView(),neighbors_);
             neighborsValid_=true;
         }
         const auto labels=tree_.labelComponents(tree_.deviceFlags(),neighbors_.data());
@@ -221,9 +206,7 @@ mesh3d::DeviceMesh3D IbmMotion3D::deviceMesh() const {
     mesh3d::DeviceMesh3D mesh;
     mesh.view.tree = deviceView();
     if (!neighborsValid_) {
-        neighbors_.resizeDiscard(6ull*mesh.view.tree.count);
-        indexFaces<<<blocks(mesh.view.tree.count),threads>>>(mesh.view.tree,neighbors_.data());
-        gpu::check(cudaGetLastError(),"index requested IBM faces");
+        LocalPartition::indexFaces(tree_.deviceView(),neighbors_);
         neighborsValid_=true;
     }
     mesh.view.backgroundCount = mesh.view.tree.count;

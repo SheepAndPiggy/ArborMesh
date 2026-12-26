@@ -33,6 +33,15 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
     const unsigned leaf = s.leaves[f.cell];
     const ReceiverKey key{s.tree.codes[leaf],s.tree.levels[leaf],unsigned(f.side)};
     keys[i] = key;
+    // A missing equal/coarser neighbor covers all 37 samples. Recheck on
+    // each frame, including frames that reuse the volume candidate list.
+    constexpr int normal[] = {4,2,1,3,0,5};
+    const int direction = normal[f.side], a = direction/2;
+    unsigned u[3], neighbor;
+    morton::decode(key.code,u[0],u[1],u[2]);
+    const bool wholeHole=octree::faceNeighbor(s.tree.grid,s.tree.codes,s.tree.count,u,
+        octree::cellUnits(s.tree.grid,key.level),a,direction%2,neighbor) &&
+        s.tree.levels[neighbor]<=key.level && s.compact[neighbor]==kMissing;
     unsigned lo = 0, hi = prior;
     while (lo < hi) {
         const auto mid = lo+(hi-lo)/2;
@@ -46,14 +55,13 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
         current[i] = previous[lo];
         current[i].clearance = __fsub_rd(previous[lo].clearance,movement);
         current[i].reused = 1;
+        current[i].wholeHole = wholeHole;
         return;
     }
 
     // The 37 samples share a thin face slab. Keep a margin around it so
     // a small motion can reuse this candidate set, even across cell edges.
     auto slab = octree::cellBox(s.tree.grid,key.code,key.level);
-    constexpr int normal[] = {4,2,1,3,0,5};
-    const int direction = normal[f.side], a = direction/2;
     const double h = slab.hi[a]-slab.lo[a];
     const double plane = direction%2 ? slab.hi[a] : slab.lo[a];
     slab.lo[a] = nextafter(plane-h*.001,-CUDART_INF);
@@ -62,6 +70,7 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
     int stack[surface::kLbvhStackSize], depth = 0;
     stack[depth++] = 0;
     Candidates list{};
+    list.wholeHole=wholeHole;
     list.clearance = CUDART_INF_F;
     while (depth) {
         const int node = stack[--depth];
@@ -88,17 +97,17 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
     current[i] = list;
 }
 
-__global__ void updateSamples(Search s, const Face* faces, unsigned count, unsigned background,
+__global__ void updateSamples(Search s, const Face* faces, unsigned first, unsigned count, unsigned background,
                               const Candidates* lists, const unsigned* old, unsigned prior,
                               unsigned* next, Hit* hits, unsigned* counters, const std::uint64_t* previous) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    const auto f = i/kSamples, k = i%kSamples;
-    if (f >= count) return;
+    const auto f = first+i/kSamples, k = i%kSamples;
+    if (f >= first+count) return;
     if (f < background) {
         hits[i] = sampleDonor(s,faces[f],k,nullptr,lists+f,counters+1);
         return;
     }
-    const auto j = i-background*kSamples;
+    const auto j = (f-background)*kSamples+k;
     unsigned hint = prior ? old[j] : kMissing;
     if (previous && hint != kMissing) hint = previous[hint];
     hits[i] = sampleDonor(s,faces[f],k,&hint,nullptr,counters+1);
@@ -107,7 +116,8 @@ __global__ void updateSamples(Search s, const Face* faces, unsigned count, unsig
 
 // One thread per receiver. Mirror the strict/relaxed and mixed quadrant
 // checks of the static path, then sort a unique row directly in hit storage.
-__global__ void reduceFaces(unsigned count, Hit* hits, std::uint64_t* offsets, unsigned* invalid) {
+__global__ void reduceFaces(unsigned first, unsigned count, Hit* hits, std::uint64_t* offsets,
+                            unsigned* counters, unsigned* starts, unsigned* ids, unsigned capacity) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
     auto* row = hits+std::size_t(i)*kSamples;
@@ -132,17 +142,24 @@ __global__ void reduceFaces(unsigned count, Hit* hits, std::uint64_t* offsets, u
         row[k].id = h.id;
         ++n;
     }
-    if (!n || (mixed && occupied != holes)) atomicMin(invalid,i);
-    offsets[i] = n;
-    if (!i) offsets[count] = 0;
+    if (!n || (mixed && occupied != holes)) atomicMin(counters+2,first+i);
+    offsets[first+i] = n;
+    if (!i) offsets[first+count] = 0;
+    // The temporary pool is unordered. Offsets below restore the exact
+    // receiver order without keeping all raw samples for the whole grid.
+    const unsigned start=atomicAdd(counters+3,unsigned(n));
+    starts[first+i]=start;
+    if (start+n<=capacity) {
+        for (int j=0; j<n; ++j) ids[start+j]=row[j].id;
+    }
 }
 
 __global__ void emitLinks(const Face* faces, unsigned count, const std::uint64_t* offsets,
-                          const Hit* hits, Connection* links) {
+                          const unsigned* starts, const unsigned* ids, Connection* links) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
     for (auto j = offsets[i]; j < offsets[i+1]; ++j) {
-        links[j] = {faces[i],hits[std::size_t(i)*kSamples+(j-offsets[i])].id};
+        links[j] = {faces[i],ids[starts[i]+(j-offsets[i])]};
     }
 }
 } // namespace
@@ -154,7 +171,7 @@ struct DonorCache {
     gpu::DeviceArray<Candidates> lists, nextLists;
     gpu::DeviceArray<Hit> hits;
     gpu::DeviceArray<surface::BoxF> boxes;
-    gpu::DeviceArray<unsigned> counters;
+    gpu::DeviceArray<unsigned> counters, starts, ids;
     gpu::DeviceArray<std::uint64_t> offsets;
     gpu::DeviceArray<Connection> links;
     unsigned prior = 0;
@@ -173,7 +190,7 @@ std::shared_ptr<DonorCache> makeDonorCache(const std::vector<Block>& blocks, con
         if (blocks[i].volume.types[f.cell-(i ? ends[i-1] : 0)] == 10) cache->padding += kSamples-kTetSamples;
     }
     cache->boxes.resizeDiscard(view.nearCount);
-    cache->counters.resizeDiscard(3);
+    cache->counters.resizeDiscard(4);
     cache->counters.fillBytes(0xff);
     checkJacobians<<<(view.nearCount+127)/128,128>>>(view.nearCells,view.nearCount,cache->counters.data());
     gpu::check(cudaGetLastError(),"check moving near-wall cells");
@@ -182,16 +199,20 @@ std::shared_ptr<DonorCache> makeDonorCache(const std::vector<Block>& blocks, con
 }
 
 void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
-                  surface::LbvhView volume, const unsigned* ids, const std::uint64_t* previous) {
+                  surface::LbvhView volume, const unsigned* ids, const std::uint64_t* previous,
+                  octree::LocalGraph graph, gpu::DeviceArray<unsigned>& compact) {
     auto& r = c.receivers;
-    r.build(view.tree,view.active,view.backgroundCount,neighbors);
+    r.build(view.tree,view.active,view.backgroundCount,neighbors,compact,graph);
     if (r.faces.size() > (UINT32_MAX-128)/kSamples) throw std::length_error("too many motion donor samples");
     const unsigned count = r.faces.size(), samples = count*kSamples;
-    const Search search{view.tree,view.active,r.compact.data(),view.backgroundCount,volume,ids,view.nearCells};
+    const Search search{view.tree,view.active,compact.data(),view.backgroundCount,volume,ids,view.nearCells};
     c.nextLists.resizeDiscard(r.background);
     c.nextKeys.resizeDiscard(r.background);
     c.nextHints.resizeDiscard(r.top.size()*kSamples);
-    c.hits.resizeDiscard(samples);
+    constexpr unsigned batch = 16384;
+    c.hits.resizeDiscard(std::min(count,batch)*kSamples);
+    c.starts.resizeDiscard(count);
+    c.ids.resizeDiscard(std::max<std::size_t>(4ull*count,c.ids.size()));
     c.offsets.resizeDiscard(count+1);
     c.counters.fillBytes(0);
     gpu::check(cudaMemset(c.counters.data()+2,0xff,sizeof(unsigned)),"reset missing receivers");
@@ -202,12 +223,25 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     previousFaces<<<(r.background+127)/128,128>>>(search,r.faces.data(),r.background,c.nextKeys.data(),
         c.keys.data(),prior,c.lists.data(),c.nextLists.data(),c.counters.data());
     gpu::check(cudaGetLastError(),"match previous receiver faces");
-    updateSamples<<<(samples+127)/128,128>>>(search,r.faces.data(),count,r.background,c.nextLists.data(),
-        c.hints.data(),prior,c.nextHints.data(),c.hits.data(),c.counters.data(),previous);
-    gpu::check(cudaGetLastError(),"incremental donor search");
-    reduceFaces<<<(count+127)/128,128>>>(count,c.hits.data(),c.offsets.data(),c.counters.data()+2);
-    gpu::check(cudaGetLastError(),"check moving receivers");
-    const auto counters = c.counters.download();
+    std::vector<unsigned> counters;
+    for (;;) {
+        for (unsigned first=0; first<count; first+=batch) {
+            const auto n=std::min(batch,count-first);
+            updateSamples<<<(n*kSamples+127)/128,128>>>(search,r.faces.data(),first,n,r.background,
+                c.nextLists.data(),c.hints.data(),prior,c.nextHints.data(),c.hits.data(),c.counters.data(),previous);
+            gpu::check(cudaGetLastError(),"incremental donor search");
+            reduceFaces<<<(n+127)/128,128>>>(first,n,c.hits.data(),c.offsets.data(),c.counters.data(),
+                c.starts.data(),c.ids.data(),c.ids.size());
+            gpu::check(cudaGetLastError(),"check moving receivers");
+        }
+        counters=c.counters.download();
+        if (counters[2]!=kMissing || counters[3]<=c.ids.size()) break;
+        // Dense donor fans can exceed the initial estimate. Grow to the
+        // measured total and replay with the same unmodified input hints.
+        c.ids.resizeDiscard(std::min<std::size_t>(samples,counters[3]+counters[3]/8ull));
+        c.counters.fillBytes(0);
+        gpu::check(cudaMemset(c.counters.data()+2,0xff,sizeof(unsigned)),"reset donor retry");
+    }
     if (counters[2] != kMissing) {
         Face f;
         gpu::check(cudaMemcpy(&f,r.faces.data()+counters[2],sizeof(f),cudaMemcpyDeviceToHost),"failed face");
@@ -216,10 +250,9 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     }
     auto* offsets = c.offsets.data();
     thrust::exclusive_scan(thrust::device,offsets,offsets+count+1,offsets);
-    std::uint64_t total;
-    gpu::check(cudaMemcpy(&total,offsets+count,sizeof(total),cudaMemcpyDeviceToHost),"moving link count");
+    const auto total=counters[3];
     c.links.resizeDiscard(total);
-    emitLinks<<<(count+127)/128,128>>>(r.faces.data(),count,offsets,c.hits.data(),c.links.data());
+    emitLinks<<<(count+127)/128,128>>>(r.faces.data(),count,offsets,c.starts.data(),c.ids.data(),c.links.data());
     gpu::check(cudaGetLastError(),"pack moving donor links");
     c.keys.swap(c.nextKeys);
     c.lists.swap(c.nextLists);
@@ -229,7 +262,7 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     view.linkCount = total;
     view.reusedSamples = counters[1];
     view.totalSamples = samples-c.padding;
-    view.compact = r.compact.data();
+    view.compact = compact.data();
     view.receiverOffsets = r.offsets.data();
     view.receiverMasks = r.masks.data();
     view.receivers = r.faces.data();

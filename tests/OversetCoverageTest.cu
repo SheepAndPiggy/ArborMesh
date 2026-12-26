@@ -10,8 +10,9 @@ using overset::Block;
 using surface::BoxD;
 
 __global__ void test(overset::coverage::View view, surface::LbvhView tree, const unsigned* ids,
-                     const BoxD* bounds, BoxD box, unsigned* result) {
+                     const BoxD* bounds, BoxD box, const overset::coverage::Planes* planes, unsigned* result) {
     *result = overset::coverage::covered(view,tree,ids,bounds,box);
+    if (*result && !overset::coverage::possible(view,tree,ids,bounds,box,planes)) *result=2;
 }
 
 void check(const std::vector<Block>& blocks, BoxD box, bool expected, const char* message) {
@@ -36,7 +37,9 @@ void check(const std::vector<Block>& blocks, BoxD box, bool expected, const char
     bounds.upload(boxes);
     overset::coverage::Data data(blocks);
     gpu::DeviceArray<unsigned> result(1);
-    test<<<1,1>>>(data.view(),tree.view(),tree.sortedIds(),bounds.data(),box,result.data());
+    gpu::DeviceArray<overset::coverage::Planes> planes(boxes.size());
+    overset::coverage::preparePlanes<<<(boxes.size()+127)/128,128>>>(data.view(),boxes.size(),planes.data());
+    test<<<1,1>>>(data.view(),tree.view(),tree.sortedIds(),bounds.data(),box,planes.data(),result.data());
     gpu::check(cudaGetLastError(), "test volume coverage");
     if (result.download()[0] != expected) throw std::runtime_error(message);
 }

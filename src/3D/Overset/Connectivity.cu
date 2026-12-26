@@ -13,9 +13,9 @@ std::vector<Connection> connectivity(const octree::OcTreeData& tree, const Backg
     }
     interface::Receivers receivers;
     receivers.top.upload(interface::topFaces(blocks));
-    gpu::DeviceArray<unsigned> leaves;
+    gpu::DeviceArray<unsigned> leaves, compact;
     leaves.upload(bg.leaves);
-    receivers.build(tree.deviceView(),leaves.data(),leaves.size(),nullptr);
+    receivers.build(tree.deviceView(),leaves.data(),leaves.size(),nullptr,compact);
     return findDonors(tree,bg,blocks,receivers.faces.download());
 }
 

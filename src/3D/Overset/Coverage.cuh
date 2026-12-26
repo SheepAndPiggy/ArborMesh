@@ -126,6 +126,74 @@ __device__ inline double project(Vec3d n, Vec3d p, Vec3d q) {
     return __fma_rd(n.x,x,__fma_rd(n.y,y,__dmul_rd(n.z,z)));
 }
 
+// For moving grids with many small background cells per volume element,
+// reuse six outward supporting planes. Directed rounding makes this a
+// rejection test only. Surviving boxes still require the full proof.
+struct Plane { double x,y,z,w; };
+struct Planes { Plane face[6]; };
+
+__global__ static void preparePlanes(View view, unsigned count, Planes* planes) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=count || view.cells[i].kind!=Hex) return;
+    constexpr int quad[][4] = {{0,4,6,2},{1,3,7,5},{0,1,5,4},
+                                {2,6,7,3},{0,2,3,1},{4,5,7,6}};
+    Vec3d p[8];
+    for (int k=0;k<8;++k) p[k]=view.points[view.cells[i].index[k]];
+    for (int f=0;f<6;++f) {
+        const auto* q=quad[f];
+        const auto n=cross(diff(p[q[2]],p[q[0]]),diff(p[q[3]],p[q[1]]));
+        double bound=-DBL_MAX;
+        for (const auto& v:p) {
+            bound=fmax(bound,__fma_ru(n.x,v.x,__fma_ru(n.y,v.y,__dmul_ru(n.z,v.z))));
+        }
+        planes[i].face[f]={n.x,n.y,n.z,bound};
+    }
+}
+
+__device__ inline bool possible(View view, surface::LbvhView tree, const unsigned* ids,
+                                const BoxD* bounds, const BoxD& box, const Planes* planes) {
+    const auto query=surface::toBoxF(box);
+    const int base=tree.triangleCount-1;
+    int stack[surface::kLbvhStackSize], size=0;
+    stack[size++]=0;
+    unsigned missing=255;
+    while (size) {
+        const int node=stack[--size];
+        if (!surface::overlaps(tree.boxes[node],query)) continue;
+        if (node<base) {
+            stack[size++]=tree.left[node];
+            stack[size++]=tree.right[node];
+            continue;
+        }
+        const unsigned id=ids[node-base];
+        const auto kind=view.cells[id].kind;
+        if (kind==Skip) continue;
+        unsigned test=missing;
+        const auto& b=bounds[id];
+        for (int a=0;a<3;++a) {
+            constexpr unsigned high[]={0xaa,0xcc,0xf0};
+            if (b.lo[a]>box.lo[a]) test &= high[a];
+            if (b.hi[a]<box.hi[a]) test &= ~high[a];
+            if (b.lo[a]>box.hi[a] || b.hi[a]<box.lo[a]) test=0;
+        }
+        if (test && kind==Hex) {
+            for (int f=0;f<6 && test;++f) {
+                const auto n=planes[id].face[f];
+                const double z0=__dmul_rd(n.z,box.lo[2]), z1=__dmul_rd(n.z,box.hi[2]);
+                #pragma unroll
+                for (int k=0;k<8;++k) {
+                    const auto x=k&1 ? box.hi[0] : box.lo[0];
+                    const auto y=k&2 ? box.hi[1] : box.lo[1];
+                    if (__fma_rd(n.x,x,__fma_rd(n.y,y,k&4?z1:z0))>n.w) test &= ~(1u<<k);
+                }
+            }
+        }
+        missing &= ~test;
+        if (!missing) return true;
+    }
+    return false;
+}
+
 // A positive Jacobian makes the mapped center interior. Any segment from
 // there leaving the image must cross a mapped face. Separate the box AND
 // center from each face's convex hull (also encloses a bilinear patch).
