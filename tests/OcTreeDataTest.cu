@@ -269,12 +269,50 @@ void testCutNeighborBalance() {
     check(tree.balance().splitCount == 0, "OverSet balance is not idempotent");
 }
 
-void testCutLayers(unsigned layers) {
+void testSplitFamilies() {
+    // Include a partial last block, an empty block, pairs across block
+    // boundaries, arbitrary nonzero marks, and a dense second generation.
+    octree::OcTreeData tree({{0,0,0},{513,1,1}},{1,1,1});
+    std::vector<std::uint8_t> flags(tree.leafCount());
+    for (unsigned i=0;i<flags.size();++i) flags[i]=i%2 ? octree::LeafSurface : octree::LeafNone;
+    gpu::check(cudaMemcpy(tree.deviceFlags(),flags.data(),flags.size(),cudaMemcpyHostToDevice),
+               "initialize parent flags");
+    for (int round=0;round<4;++round) {
+        const auto before=tree.download();
+        std::vector<std::uint8_t> marks(before.codes.size());
+        for (unsigned i=0;i<marks.size();++i) {
+            if (round==0 && (i==256 || i==511 || i==512)) marks[i]=255;
+            if (round==1 && (i%9==0 || i==255 || i==256)) marks[i]=2;
+            if (round==2) marks[i]=1;
+        }
+        gpu::DeviceArray<std::uint8_t> device;
+        device.upload(marks);
+        const auto splits=tree.splitLeaves(device.data());
+        const auto after=tree.download();
+        checkPartition(tree.grid(),after);
+        std::size_t out=0;
+        for (unsigned i=0;i<marks.size();++i) {
+            const auto code=before.codes[i];
+            const auto k=before.levels[i];
+            for (unsigned c=0;c<(marks[i] ? 8u : 1u);++c,++out) {
+                const auto expected=marks[i] ? octree::childCode(tree.grid(),code,k,c) : code;
+                const auto f=marks[i] ? octree::LeafFresh|octree::LeafPending|
+                    (before.flags[i]&octree::LeafSurface) : before.flags[i];
+                check(after.codes.at(out)==expected && after.levels[out]==k+(marks[i]!=0) &&
+                      after.flags[out]==f,"wrong child ordering, depth, or inherited flags");
+            }
+        }
+        check(out==after.codes.size() && out==marks.size()+7*splits,"wrong family count");
+    }
+}
+
+void testCutLayers(unsigned layers, bool overset=false) {
     const double lo[3] = {0.31, 0.32, 0.33};
     const double hi[3] = {0.69, 0.68, 0.67};
     const auto geometry = boxSurface(lo, hi);
     const surface::SurfaceData surface(geometry);
     octree::OcTreeData tree({{0, 0, 0}, {1, 1, 1}}, {0.5, 0.5, 0.5});
+    if (overset) tree.buildOversetGrid({{0,0,0},{1.08,1.01,1.04}},{.5,.5,.5});
     tree.refineToSurface(surface, 3);
     tree.balance();
     refine::applyRefineRegions(tree, surface, {refine::RefineRegion::box(
@@ -311,7 +349,7 @@ void testCutLayers(unsigned layers) {
         if (touching == 1 && overlapping == 2) {
             neighbors[i].push_back(j); neighbors[j].push_back(i);
         }
-        if (touching >= 1 && touching <= 2 && touching + overlapping == 3) {
+        if (touching >= 1 && touching <= (overset ? 1 : 2) && touching + overlapping == 3) {
             if (after.flags[i] & octree::LeafSurface) check(after.levels[j] >= after.levels[i], "CUT neighbor too coarse");
             if (after.flags[j] & octree::LeafSurface) check(after.levels[i] >= after.levels[j], "CUT neighbor too coarse");
         }
@@ -405,7 +443,11 @@ int main() {
         testBaseGrid();
         testOversetGrid();
         testCutNeighborBalance();
-        for (unsigned layers : {0u, 1u, 2u, 3u}) testCutLayers(layers);
+        testSplitFamilies();
+        for (unsigned layers : {0u, 1u, 2u, 3u, 5u}) {
+            testCutLayers(layers);
+            testCutLayers(layers,true);
+        }
         for (const Level target : {Level{1}, Level{2}, Level{4}, Level{7}}) {
             testRefineAndBalance(target);
         }

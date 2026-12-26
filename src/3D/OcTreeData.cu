@@ -55,9 +55,9 @@ struct AboveLevel {
     }
 };
 
-struct ChildCount {
-    __host__ __device__ std::uint64_t operator()(std::uint8_t split) const {
-        return split != 0 ? 8u : 1u;
+struct IsSplit {
+    __host__ __device__ unsigned operator()(std::uint8_t value) const {
+        return value!=0;
     }
 };
 
@@ -76,9 +76,12 @@ __global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCod
 }
 
 __global__ void initializeCutLevels(OcTreeDeviceView tree, surface::LbvhView bvh,
-                                     std::uint8_t* flags, unsigned* targets) {
+                                     std::uint8_t* flags, unsigned* targets,
+                                     std::uint8_t* split, std::uint8_t* fieldFront) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
+    split[i]=0;
+    if (fieldFront) fieldFront[i]=tree.flags[i]&LeafPending;
     if (flags) {
         const bool cut = surface::boxIntersectsSurface(bvh, cellBox(tree.grid, tree.codes[i], tree.levels[i]));
         flags[i] = static_cast<std::uint8_t>((flags[i] & ~LeafSurface) | (cut ? LeafSurface : 0));
@@ -94,22 +97,21 @@ __global__ void propagateCutLevels(OcTreeDeviceView tree, const unsigned* target
     std::uint32_t u[3];
     morton::decode(tree.codes[i], u[0], u[1], u[2]);
     const auto size = cellUnits(tree.grid, tree.levels[i]);
-    for (int axis = 0; axis < 3; ++axis) for (int side = 0; side < 2; ++side) {
+    const unsigned own=targets[i];
+    unsigned largest=own;
+    for (int axis=0;axis<3;++axis) {
         unsigned j;
-        if (!faceNeighbor(tree.grid, tree.codes, tree.count, u, size, axis, side, j)) continue;
-        // Fine leaves visit each portion of a coarse face. Both directions
-        // are needed to propagate from coarse cells to all fine neighbors.
-        atomicMax(next + i, targets[j]);
-        atomicMax(next + j, targets[i]);
+        const int outer=(u[axis]&size)!=0;
+        if (faceNeighbor(tree.grid,tree.codes,tree.count,u,size,axis,outer,j)) {
+            largest=max(largest,targets[j]);
+            if (own>targets[j] && tree.levels[j]<tree.levels[i]) atomicMax(next+j,own);
+        }
+        // An inner face is either a sibling pair or a coarse/fine pair
+        // already processed by the finer side. Siblings push nonzero values.
+        if (own && faceNeighbor(tree.grid,tree.codes,tree.count,u,size,axis,outer^1,j)
+            && own>targets[j] && tree.levels[j]==tree.levels[i]) atomicMax(next+j,own);
     }
-}
-
-__global__ void markCutLevels(OcTreeDeviceView tree, const unsigned* targets, std::uint8_t* split,
-                              std::uint8_t* fieldFront) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= tree.count) return;
-    split[i] = tree.levels[i] < targets[i];
-    if (fieldFront) fieldFront[i] = tree.flags[i] & LeafPending;
+    if (largest>own) atomicMax(next+i,largest);
 }
 
 // Tests the front leaves against the surface; marks surface leaves and
@@ -322,7 +324,8 @@ __global__ void balanceFront(
     const std::uint8_t* flags,
     std::uint32_t count,
     std::uint8_t* split,
-    std::uint8_t* keep
+    std::uint8_t* keep,
+    const unsigned* targets=nullptr
 ) {
     const std::uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t >= frontCount) {
@@ -335,89 +338,86 @@ __global__ void balanceFront(
     const std::uint32_t size = cellUnits(grid, level);
     const bool cut = (flags[i] & LeafSurface) != 0;
 
-    // Revisit a fine CUT beside a coarser CUT even if it is balanced now:
-    // a later split of that neighbor can expose a coarser non-CUT child.
-    bool revisit = false;
-    for (int axis = 0; axis < 3; ++axis) {
-        for (int side = 0; side < 2; ++side) {
-            std::uint32_t j = 0;
-            if (!faceNeighbor(grid, codes, count, u, size, axis, side, j)) {
-                continue;
+    // A coarser neighbor can only begin on the outer side of our
+    // dyadic parent. A higher layer target may also force a same-level
+    // sibling to split. Finer leaves always visit us in the reverse pass.
+    const unsigned required=targets ? targets[i] : 0;
+    if (required>level) split[i]=1;
+    bool revisit=false;
+    for (int axis=0;axis<3;++axis) {
+        const int outer=(u[axis]&size)!=0;
+        for (int pass=0;pass<1+int(required>level);++pass) {
+            unsigned j;
+            if (!faceNeighbor(grid,codes,count,u,size,axis,outer^pass,j)) continue;
+            if (targets && targets[j]>level) split[i]=1;
+            if (required>levels[j] || levels[j]+1<level ||
+                (cut && levels[j]<level && !(flags[j]&LeafSurface))) {
+                split[j]=1;
+                revisit=true;
             }
-            if (levels[j] + 1 < level ||
-                (cut && levels[j] < level && (flags[j] & LeafSurface) == 0)) {
-                split[j] = 1;  // idempotent concurrent store
-                revisit = true;
-            }
-            if (cut && levels[j] < level) revisit = true;
+            // A coarser CUT can later expose a non-CUT child.
+            if (cut && levels[j]<level) revisit=true;
         }
     }
-    if (cut && !grid.overset) {
-        for (int a = 0; a < 3; ++a) {
-            const int b = (a + 1) % 3;
-            for (int sa = 0; sa < 2; ++sa) {
-                if (sa == 0 ? u[a] == 0 : u[a] + size >= grid.unitCount[a]) {
-                    continue;
-                }
-                for (int sb = 0; sb < 2; ++sb) {
-                    if (sb == 0 ? u[b] == 0 : u[b] + size >= grid.unitCount[b]) {
-                        continue;
-                    }
-                    std::uint32_t p[3] = {u[0], u[1], u[2]};
-                    p[a] = sa == 0 ? u[a] - 1 : u[a] + size;
-                    p[b] = sb == 0 ? u[b] - 1 : u[b] + size;
-                    const auto j = findLeaf(codes, count, morton::encode(p[0], p[1], p[2]));
-                    if (levels[j] < level) {
-                        if ((flags[j] & LeafSurface) == 0) split[j] = 1;
-                        revisit = true;
-                    }
-                }
+    // An edge probe crossing just one parent boundary would find the
+    // same coarser cell as the corresponding face probe. Crossing no
+    // boundary cannot reach one. Only one corner per axis pair remains.
+    if (cut && !grid.overset && level>kBaseLevel) {
+        for (int a=0;a<3;++a) {
+            const int b=(a+1)%3;
+            unsigned p[3]={u[0],u[1],u[2]};
+            p[a]=u[a]&size ? u[a]+size : u[a]-1;
+            p[b]=u[b]&size ? u[b]+size : u[b]-1;
+            if (p[a]>=grid.unitCount[a] || p[b]>=grid.unitCount[b]) continue;
+            const auto j=findLeaf(codes,count,morton::encode(p[0],p[1],p[2]));
+            if (levels[j]<level) {
+                if (!(flags[j]&LeafSurface)) split[j]=1;
+                revisit=true;
             }
         }
     }
     if (keep) keep[i] = revisit ? 1 : 0;
 }
 
-__global__ void scatterSplit(
-    GridGeometry grid,
-    surface::LbvhView bvh,
-    std::uint32_t count,
-    const MortonCode* codes,
-    const Level* levels,
-    const std::uint8_t* flags,
-    const std::uint8_t* split,
-    const std::uint8_t* keep,
-    const std::uint64_t* offsets,
-    MortonCode* outCodes,
-    Level* outLevels,
-    std::uint8_t* outFlags,
-    std::uint8_t* outState
-) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) {
-        return;
-    }
-    const std::uint64_t o = offsets[i];
-    const Level level = levels[i];
-    if (split[i] != 0) {
-        for (unsigned c = 0; c < 8; ++c) {
-            outCodes[o + c] = childCode(grid, codes[i], level, c);
-            outLevels[o + c] = static_cast<Level>(level + 1);
-            // Outside balance, preserve the inherited "maybe cut" bit for
-            // the caller. Local balance needs exact child flags immediately.
-            const bool cut = (flags[i] & LeafSurface) != 0 &&
-                (bvh.triangleCount == 0 || surface::boxIntersectsSurface(
-                    bvh, cellBox(grid, outCodes[o + c], outLevels[o + c])));
-            outFlags[o + c] = static_cast<std::uint8_t>(
-                LeafFresh | LeafPending | (cut ? LeafSurface : LeafNone)
-            );
-            outState[o + c] = 1;
+struct SplitOutput {
+    MortonCode* codes;
+    Level* levels;
+    std::uint8_t* flags;
+    std::uint8_t* state;
+};
+
+// The inclusive split rank is one-based for a split parent. Unsplit
+// leaves move right by seven slots for each preceding split.
+__global__ void scatterFamilies(OcTreeDeviceView tree, const std::uint8_t* split,
+                                const std::uint8_t* keep, const unsigned* ranks,
+                                surface::LbvhView bvh, SplitOutput out) {
+    __shared__ unsigned parents[kBlockSize];
+    const unsigned start=blockIdx.x*blockDim.x, i=start+threadIdx.x;
+    const unsigned initial=start ? ranks[start-1] : 0;
+    const unsigned count=ranks[start+min(tree.count-start,blockDim.x)-1]-initial;
+    if (i<tree.count) {
+        const unsigned rank=ranks[i];
+        if (split[i]) {
+            parents[rank-1-initial]=i;
+        } else {
+            const unsigned j=i+7u*rank;
+            out.codes[j]=tree.codes[i];
+            out.levels[j]=tree.levels[i];
+            out.flags[j]=tree.flags[i];
+            out.state[j]=keep && keep[i];
         }
-    } else {
-        outCodes[o] = codes[i];
-        outLevels[o] = level;
-        outFlags[o] = flags[i];
-        outState[o] = keep != nullptr && keep[i] != 0;
+    }
+    __syncthreads();
+    for (unsigned t=threadIdx.x;t<8u*count;t+=blockDim.x) {
+        const unsigned f=t/8, p=parents[f], j=p+7u*(initial+f)+(t&7);
+        const auto code=childCode(tree.grid,tree.codes[p],tree.levels[p],t&7);
+        const auto level=static_cast<Level>(tree.levels[p]+1);
+        const bool cut=(tree.flags[p]&LeafSurface) && (!bvh.triangleCount ||
+            surface::boxIntersectsSurface(bvh,cellBox(tree.grid,code,level)));
+        out.codes[j]=code;
+        out.levels[j]=level;
+        out.flags[j]=LeafFresh|LeafPending|(cut ? LeafSurface : LeafNone);
+        out.state[j]=1;
     }
 }
 
@@ -669,28 +669,15 @@ std::size_t OcTreeData::splitMarked(
     if (n == 0) {
         return 0;
     }
-    offsets_.resizeDiscard(n);
-    thrust::transform_exclusive_scan(
-        thrust::device,
-        split,
-        split + n,
-        offsets_.data(),
-        ChildCount{},
-        std::uint64_t{0},
-        thrust::plus<std::uint64_t>{}
-    );
-    std::uint64_t lastOffset = 0;
-    std::uint8_t lastSplit = 0;
-    gpu::check(
-        cudaMemcpy(&lastOffset, offsets_.data() + n - 1, sizeof(lastOffset), cudaMemcpyDeviceToHost),
-        "read split offsets"
-    );
-    gpu::check(
-        cudaMemcpy(&lastSplit, split + n - 1, sizeof(lastSplit), cudaMemcpyDeviceToHost),
-        "read split flag"
-    );
-    const std::uint64_t total = lastOffset + (lastSplit != 0 ? 8u : 1u);
-    const std::size_t splits = static_cast<std::size_t>((total - n) / 7u);
+    // The front has already been consumed on this stream. A prefix
+    // of split counts fits in 32 bits even when the output would not.
+    front_.resizeDiscard(n);
+    thrust::transform_inclusive_scan(thrust::device,split,split+n,front_.data(),
+                                     IsSplit{},thrust::plus<unsigned>{});
+    unsigned splits=0;
+    gpu::check(cudaMemcpy(&splits,front_.data()+n-1,sizeof(splits),cudaMemcpyDeviceToHost),
+               "read split count");
+    const std::uint64_t total=n+7ull*splits;
     if (splits == 0) {
         return 0;
     }
@@ -702,22 +689,9 @@ std::size_t OcTreeData::splitMarked(
     nextLevels_.resizeDiscard(total);
     nextFlags_.resizeDiscard(total);
     nextState_.resizeDiscard(total);
-    scatterSplit<<<blocksFor(n), kBlockSize>>>(
-        grid_,
-        bvh,
-        static_cast<std::uint32_t>(n),
-        codes_.data(),
-        levels_.data(),
-        flags_.data(),
-        split,
-        keep,
-        offsets_.data(),
-        nextCodes_.data(),
-        nextLevels_.data(),
-        nextFlags_.data(),
-        nextState_.data()
-    );
-    checkLaunch("scatterSplit");
+    const SplitOutput out{nextCodes_.data(),nextLevels_.data(),nextFlags_.data(),nextState_.data()};
+    scatterFamilies<<<blocksFor(n),kBlockSize>>>(deviceView(),split,keep,front_.data(),bvh,out);
+    checkLaunch("emit kept leaves and children");
     codes_.swap(nextCodes_);
     levels_.swap(nextLevels_);
     flags_.swap(nextFlags_);
@@ -881,31 +855,27 @@ BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers,
     stats.leafCount = leafCount();
     if (layers == 0 || leafCount() == 0) return stats;
     zonesValid_ = false;
-    gpu::DeviceArray<unsigned> targets, next;
     while (true) {
         const auto n = leafCount();
-        targets.resizeDiscard(n);
-        next.resizeDiscard(n);
-        // A field pass already classified every leaf against this exact BVH.
-        // scatterSplit below then maintains those flags through layer splits.
-        initializeCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), bvh,
-            afterField ? nullptr : flags_.data(), targets.data());
-        checkLaunch("initializeCutLevels");
-        for (std::size_t layer = 0; layer < std::min<std::size_t>(layers, n); ++layer) {
-            gpu::check(cudaMemcpy(next.data(), targets.data(), n * sizeof(unsigned), cudaMemcpyDeviceToDevice),
-                       "copy CUT layer targets");
-            propagateCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), targets.data(), next.data());
-            checkLaunch("propagateCutLevels");
-            targets.swap(next);
-        }
+        // Neither active-front indices nor component labels are live
+        // during layer repair. The scan reuses front_ after these reads.
+        front_.resizeDiscard(n);
+        if (layers>1) labels_.resizeDiscard(n);
+        auto* targets=front_.data();
+        auto* next=labels_.data();
         split_.resizeDiscard(n);
-        markCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), targets.data(), split_.data(),
-                                                   afterField ? state_.data() : nullptr);
-        checkLaunch("markCutLevels");
-        // Reuse the existing balance kernel with every leaf active, after
-        // exact CUT classification has completed on the default stream.
-        balanceFront<<<blocksFor(n), kBlockSize>>>(grid_, nullptr, n,
-            codes_.data(), levels_.data(), flags_.data(), n, split_.data(), nullptr);
+        initializeCutLevels<<<blocksFor(n),kBlockSize>>>(deviceView(),bvh,
+            afterField ? nullptr : flags_.data(),targets,split_.data(),afterField ? state_.data() : nullptr);
+        checkLaunch("initializeCutLevels");
+        for (std::size_t layer=1;layer<std::min<std::size_t>(layers,n);++layer) {
+            gpu::check(cudaMemcpy(next,targets,n*sizeof(unsigned),cudaMemcpyDeviceToDevice),
+                       "copy CUT layer targets");
+            propagateCutLevels<<<blocksFor(n),kBlockSize>>>(deviceView(),targets,next);
+            checkLaunch("propagateCutLevels");
+            std::swap(targets,next);
+        }
+        balanceFront<<<blocksFor(n),kBlockSize>>>(grid_,nullptr,n,
+            codes_.data(),levels_.data(),flags_.data(),n,split_.data(),nullptr,targets);
         checkLaunch("CUT layer balance");
         ++stats.rounds;
         const auto splits = splitMarked(split_.data(), nullptr, bvh);
