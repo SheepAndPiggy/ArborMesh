@@ -1,5 +1,6 @@
 #include "Overset.hpp"
 #include "OversetMotion3D.hpp"
+#include "DeviceMesh3D.hpp"
 #ifdef ARBORMESH_FOUNDATION_EXPORT
 #include "dmx_mesh_api.h"
 #include "ExportDmh.hpp"
@@ -17,6 +18,81 @@ namespace {
 
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
+}
+
+__global__ void consume(mesh3d::DeviceMesh3D grid, unsigned* result) {
+    using mesh3d::Boundary;
+    const auto i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i >= grid.cellCount()) return;
+    bool valid = true;
+    const bool bg = i < grid.view.backgroundCount;
+    if (bg) {
+        valid &= grid.cellId(grid.leafId(i)) == i && grid.level(i)>0;
+        if (grid.view.active) valid &= grid.region(i) == (grid.blockId(i) ? 2 : 1);
+        else valid &= grid.region(i) == grid.view.tree.zones[i];
+    } else {
+        valid &= grid.level(i)==0 && grid.region(i)==3 && grid.blockId(i)>0;
+        if (grid.vertexCount(i)==4) atomicAdd(result+3,1u);
+    }
+    const auto center = grid.center(i);
+    mesh::Vec3d mean{};
+    for (unsigned v=0; v<grid.vertexCount(i); ++v) {
+        const auto p = grid.vertex(i,v);
+        mean.x += p.x/grid.vertexCount(i);
+        mean.y += p.y/grid.vertexCount(i);
+        mean.z += p.z/grid.vertexCount(i);
+    }
+    valid &= fabs(mean.x-center.x)+fabs(mean.y-center.y)+fabs(mean.z-center.z)<1e-12;
+    if (grid.hasSizing()) {
+        const double p[] = {center.x,center.y,center.z};
+        const auto h = grid.sizing.at(p);
+        valid &= h>=grid.sizing.hMin && h<=grid.sizing.hMax;
+    }
+    for (unsigned f=0; f<grid.faceCount(i); ++f) {
+        const auto neighbors = grid.adjacent(i,f);
+        const auto row = grid.donors(i,f);
+        if (neighbors.count==4) atomicAdd(result+2,1u);
+        if (neighbors.boundary==Boundary::Wall) atomicAdd(result+4,1u);
+        if (neighbors.boundary==Boundary::Top) atomicAdd(result+5,1u);
+        if (neighbors.boundary==Boundary::Interior) valid &= neighbors.count>0;
+        if (grid.hasDonors() && (neighbors.boundary==Boundary::Hole ||
+            neighbors.boundary==Boundary::Top || neighbors.boundary==Boundary::Mixed)) valid &= row.count>0;
+        unsigned mask = 0;
+        for (unsigned j=0; j<neighbors.count; ++j) {
+            const auto n=neighbors.cells[j];
+            if (n.cell>=grid.cellCount() || n.cell==i || unsigned(n.side)>=grid.faceCount(n.cell)) {
+                valid=false;
+                continue;
+            }
+            const unsigned bit=1u<<neighbors.quadrant[j];
+            valid &= (mask&bit)==0;
+            mask |= bit;
+            const auto reverse=grid.adjacent(n.cell,n.side);
+            unsigned hits=0;
+            for (unsigned k=0; k<reverse.count; ++k)
+                hits += reverse.cells[k].cell==i && unsigned(reverse.cells[k].side)==f;
+            valid &= hits==1;
+        }
+        for (unsigned j=0; j<row.count; ++j) {
+            const auto link=row.data[j];
+            valid &= link.receiver.cell==i && unsigned(link.receiver.side)==f &&
+                     link.donor<grid.cellCount() && link.donor!=i;
+        }
+        if (row.count) atomicAdd(result+1,row.count);
+    }
+    if (!valid) atomicAdd(result,1u);
+}
+
+void verifyView(mesh3d::DeviceMesh3D grid, bool sizing, bool donors) {
+    check(grid.hasSizing()==sizing && grid.hasDonors()==donors,"unexpected optional GPU arrays");
+    gpu::DeviceArray<unsigned> counters(6);
+    counters.fillBytes(0);
+    consume<<<(grid.cellCount()+127)/128,128>>>(grid,counters.data());
+    gpu::check(cudaGetLastError(),"external mesh consumer");
+    const auto result = counters.download();
+    check(!result[0] && result[1]==grid.view.linkCount,"invalid device neighbor or donor row");
+    check(result[2]>0,"missing four-way neighbor fan");
+    if (grid.view.nearCount) check(result[3]==156 && result[4]==18 && result[5]==162,"near-wall topology");
 }
 
 mesh::MeshIR cube(double x, double r) {
@@ -196,13 +272,14 @@ void movingBlocks() {
             right.volume.offsets.push_back(right.volume.connectivity.size());
         }
     }
-    const octree::MotionGrid3D cfg{{{-3,-2,-2},{3,2,2}},{1,1,1},{-2.8,1.8,1.8},
+    const octree::MotionGrid3D cfg{{{-4,-3,-3},{4,3,3}},{1,1,1},{-2.8,1.8,1.8},
                                   4,{{-2.5,-1.6,-1.6},{2.5,1.6,1.6}},1};
     for (bool adaptive : {false,true}) {
         overset::Motion3D motion(cfg,{left,right},adaptive);
         const octree::Pose3D jump{{},{0,0,1},.13,{.22,.08,.1}};
         motion.updateDevice({});
         motion.updateDevice(jump,false);
+        verifyView(motion.deviceMesh(),false,false);
         for (const auto& pose : {jump,octree::Pose3D{},octree::Pose3D{}}) {
             const auto view = motion.updateDevice(pose);
             const auto actual = motion.downloadConnections();
@@ -220,6 +297,7 @@ void movingBlocks() {
             {{1.1,0,0},{0,1,0},-.17,{.1,-.09,.04}}
         }};
         motion.updateBodies(poses);
+        verifyView(motion.deviceMesh(),false,true);
         const auto moved = motion.downloadBlocks();
         const auto actual = motion.downloadConnections();
         const auto cold = overset::connectivity(motion.tree(),motion.downloadBackground(),moved);
@@ -232,6 +310,7 @@ void movingBlocks() {
         std::array<mesh::Geometry,2> walls{left.wall.geometry,right.wall.geometry};
         octree::IbmMotion3D ibm(cfg,walls,adaptive);
         ibm.updateBodies(poses);
+        verifyView(ibm.deviceMesh(),false,false);
         auto merged = moved[0].wall.geometry;
         const auto& other = moved[1].wall.geometry;
         const unsigned base = merged.positions.size();
@@ -245,11 +324,13 @@ void movingBlocks() {
               std::abs(moved[1].wall.geometry.positions[0].y+0.44)<1e-12,"wrong body transform");
         auto sized = cfg;
         sized.sizing = feature::SizeFieldOptions{};
+        sized.sizing->gradation = 2;
         overset::Motion3D fieldMotion(sized,{left,right},adaptive);
         fieldMotion.updateDevice({});
         for (int step=0; step<2; ++step) {
             if (step) fieldMotion.updateDevice({});
             else fieldMotion.updateBodies(poses);
+            verifyView(fieldMotion.deviceMesh(),true,true);
             check(fieldMotion.sizeField().bvh.triangleCount == 24,"unexpected Top sizing faces");
             const auto full = overset::connectivity(fieldMotion.tree(),fieldMotion.downloadBackground(),
                                                     fieldMotion.downloadBlocks());

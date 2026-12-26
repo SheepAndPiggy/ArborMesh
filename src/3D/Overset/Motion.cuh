@@ -73,6 +73,7 @@ struct Motion3D::State {
     DeviceArray<coverage::Cell> cells;
     DeviceArray<mesh::Vec3d> points;
     DeviceArray<DeviceNearCell> near;
+    DeviceArray<mesh3d::NearFace> nearFaces;
     DeviceArray<BoxD> bounds;
     Partition partition;
     std::shared_ptr<DonorCache> cache;
@@ -212,6 +213,31 @@ MotionView Motion3D::updateBodies(std::span<const octree::Pose3D> poses, bool co
 MotionView Motion3D::deviceView() const {
     if (!state_->ready) throw std::logic_error("no completed OverSet frame");
     return state_->view;
+}
+mesh3d::DeviceMesh3D Motion3D::deviceMesh() const {
+    const auto frame = deviceView();
+    // Connectivity within a rigid block is invariant. Index it only once,
+    // on demand, so the standalone VTU path never pays the matching cost.
+    if (!state_->nearFaces.size()) {
+        std::vector<mesh3d::NearFace> rows(6ull*frame.nearCount);
+        unsigned base = 0, top = 0;
+        for (const auto& block : state_->blocks) {
+            auto row = [&](Face f) -> mesh3d::NearFace& {
+                return rows[6ull*(base+f.cell)+f.side];
+            };
+            interface::visit(block,{},[](unsigned){},
+                [&](const auto&,Face a,Face b,int) {
+                    row(a) = {base+b.cell,b.side,mesh3d::missing};
+                    row(b) = {base+a.cell,a.side,mesh3d::missing};
+                },
+                [&](Face f,bool onTop) { if (onTop) row(f).topIndex = top++; });
+            base += block.volume.types.size();
+        }
+        if (frame.links && frame.backgroundReceivers+top!=frame.receiverCount)
+            throw std::logic_error("inconsistent Top receiver index");
+        state_->nearFaces.upload(rows);
+    }
+    return {frame,state_->partition.neighbors.data(),state_->nearFaces.data(),state_->currentField};
 }
 feature::SizeFieldView Motion3D::sizeField() const {
     deviceView();

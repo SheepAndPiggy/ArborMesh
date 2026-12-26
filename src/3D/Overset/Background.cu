@@ -1,4 +1,6 @@
 #include "MotionDonors.cuh"
+#include "DeviceMesh3D.hpp"
+#include "Interface.hpp"
 #include "../Rigid.cuh"
 #include "../Refit.cuh"
 #include "../MotionSizing.cuh"

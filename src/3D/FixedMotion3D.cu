@@ -1,6 +1,7 @@
 #include "Rigid.cuh"
 #include "MotionSizing.cuh"
 #include "FixedMotion3D.hpp"
+#include "DeviceMesh3D.hpp"
 #include "OctreeNeighbors.cuh"
 #include "Refit.cuh"
 
@@ -185,6 +186,15 @@ feature::SizeFieldView IbmMotion3D::sizeField() const {
     tree();
     if (!currentField_.bvh.triangleCount) throw std::logic_error("no size field for this frame");
     return currentField_;
+}
+
+mesh3d::DeviceMesh3D IbmMotion3D::deviceMesh() const {
+    mesh3d::DeviceMesh3D mesh;
+    mesh.view.tree = deviceView();
+    mesh.view.backgroundCount = mesh.view.tree.count;
+    mesh.neighbors = neighbors_.data();
+    mesh.sizing = currentField_;
+    return mesh;
 }
 
 const OcTreeData& IbmMotion3D::tree() const {

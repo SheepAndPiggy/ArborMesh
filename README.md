@@ -250,6 +250,10 @@ python3 examples/pitch3d.py pitch3d
 
 IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式均可省略 `--adaptive-motion` 使用固定背景。C++ 传入多个几何或近壁块后调用 `updateBodies(poses)`。单个姿态在 API 中表示所有物体共同运动，独立姿态数量应与物体数一致。所有轨迹必须保持在域内，运动不会自动处理实体碰撞。
 
+## 三维 GPU 网格访问
+
+在三维 IBM 或 OverSet 运动对象更新完成后调用 `deviceMesh()`。CUDA 内核可直接按组合 VTU 的单元编号读取顶点、区域、跨层邻居、几何尺寸及按接收面组织的供体连接。无需先生成 VTU 或 DMH。参见[设备视图和可编译的 CUDA 示例](docs/device-mesh-3d.md)以及[双翼独立运动算例](docs/motion-fields-3d.md#复现双翼试算)。
+
 ## 三维静态 OverSet
 
 每个物体都需要三份输入。示例的 [wall.vtu](examples/wall.vtu) 是真实物面，[near-wall.vtu](examples/near-wall.vtu) 包含 26 个近壁六面体，[top.vtu](examples/top.vtu) 是近壁层的外壳。Top 必须显式提供。物面和 Top 可用 STL 或表面 VTU，近壁体网格支持 VTU 的 HEX8、HEX27、TET4 和 TET10。VTU 可用 ASCII 或未压缩的 appended raw 编码。

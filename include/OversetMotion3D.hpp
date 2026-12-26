@@ -29,6 +29,13 @@ struct MotionView {
     std::size_t linkCount = 0;
     std::size_t reusedSamples = 0;
     std::size_t totalSamples = 0;
+    // Borrowed receiver rows. Null for updates without connectivity.
+    const unsigned* compact = nullptr;
+    const unsigned* receiverOffsets = nullptr;
+    const unsigned char* receiverMasks = nullptr;
+    const Face* receivers = nullptr;
+    const std::uint64_t* linkOffsets = nullptr;
+    unsigned backgroundReceivers = 0, receiverCount = 0;
 };
 
 // Explicit blocks. Select connectivity independently from output.
@@ -39,6 +46,7 @@ public:
     MotionView updateDevice(const octree::Pose3D& pose, bool connect = true);
     MotionView updateBodies(std::span<const octree::Pose3D> poses, bool connect = true);
     MotionView deviceView() const;
+    mesh3d::DeviceMesh3D deviceMesh() const;
     const octree::OcTreeData& tree() const;
     feature::SizeFieldView sizeField() const;
     Background downloadBackground() const;

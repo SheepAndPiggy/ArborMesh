@@ -19,3 +19,22 @@ python3 examples/pitch3d.py pitch3d
 重新从转动后的顶点搜索中轴会在共边三角形间改变等距接触归属。L6 首个非零姿态下，同一层次结构中有 1,559 个接触改变了见证三角形，而半径与弦长之差均小于 1e-11。与完全重建的场相比，L5 中心值一致，L6 最大差值 0.000559026（单位弦长），此次未改变树布局。其他几何或临界分辨率下，单元数量仍可能不同。
 
 双翼各自旋转和平移的补充试算使用同一个参考网格两次。L5 共 65 帧、保存 17 帧，RTX 5070 Ti、CUDA 13.4、Release。分组前后同一轨迹的单次 GPU 更新总耗时 IBM 7.86 → 3.18 s，OverSet 含供体 5.92 → 2.90 s，未计初始化及文件输出。所有保存帧的顶点、连接、分区和目标值一致，OverSet 的 993,630 条连接逐条相同。以上试算不代表所有物体布置的性能。
+
+## 复现双翼试算
+
+从仓库根目录运行。两个算例分别使用各自的闭合物面。IBM 使用完整翼型，OverSet 使用带端面的截短翼型。两套几何不用于彼此比较绝对单元数或速度。
+
+```bash
+python3 examples/pitch3d.py wing-ibm
+python3 examples/overset_pitch3d.py wing-over
+./build/arbormesh3d --surface wing-ibm/wing.vtu --surface wing-ibm/wing.vtu \
+  --body-motion examples/two-wings.txt --adaptive-motion --feature-size --gradation 1.5 \
+  --domain -1 -1 -1 2 1 1 --root .5 .5 .5 --level 5 --cut-layers 2 --seed -.9 -.9 -.9 \
+  --export-every 4 --out pair-ibm
+./build/arbormesh3d \
+  --overset-block wing-over/wall.vtu wing-over/volume.vtu wing-over/top.vtu \
+  --overset-block wing-over/wall.vtu wing-over/volume.vtu wing-over/top.vtu \
+  --body-motion examples/two-wings.txt --adaptive-motion --feature-size --gradation 1.5 \
+  --domain -1 -1 -1 2 1 1 --root .5 .5 .5 --level 5 --cut-layers 2 --seed -.9 -.9 -.9 \
+  --export-every 4 --donors --out pair-over
+```

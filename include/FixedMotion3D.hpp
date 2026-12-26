@@ -6,6 +6,7 @@
 #include <optional>
 #include <span>
 
+namespace mesh3d { struct DeviceMesh3D; }
 namespace octree {
 namespace rigid { struct Rigid; }
 
@@ -38,6 +39,7 @@ public:
     OcTreeDeviceView updateDevice(const Pose3D& pose);
     OcTreeDeviceView updateBodies(std::span<const Pose3D> poses);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
+    mesh3d::DeviceMesh3D deviceMesh() const;
     const OcTreeData& tree() const;
     feature::SizeFieldView sizeField() const;
 

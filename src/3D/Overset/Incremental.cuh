@@ -229,5 +229,12 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     view.linkCount = total;
     view.reusedSamples = counters[1];
     view.totalSamples = samples-c.padding;
+    view.compact = r.compact.data();
+    view.receiverOffsets = r.offsets.data();
+    view.receiverMasks = r.masks.data();
+    view.receivers = r.faces.data();
+    view.linkOffsets = offsets;
+    view.backgroundReceivers = r.background;
+    view.receiverCount = count;
 }
 } // namespace overset
