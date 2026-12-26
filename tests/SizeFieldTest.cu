@@ -3,6 +3,7 @@
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <utility>
 
 namespace {
 __global__ void queryAPlane(feature::SizeFieldView view, double* results) {
@@ -51,6 +52,50 @@ __global__ void checkDecision(unsigned* errors) {
     for (double edge:thresholds)
         if (feature::detail::triangleRequiresSplit(tri,h,gap,p,g,edge)!=(exact<edge))
             atomicAdd(errors,1u);
+}
+
+// Compare the fast threshold traversal with the double-precision field,
+// including the two representable values adjacent to the answer.
+__global__ void checkHierarchy(feature::SizeFieldView view, double origin, double scale,
+                               unsigned* errors) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    const double p[]={origin+scale*(.041*(int(i%61)-31)),
+                      -origin+scale*(.037*(int(i/61%59)-28)),
+                      origin+scale*(.053*(int(i/3599)-6))};
+    double h=view.hMax;
+    for (int t=0;t<view.bvh.triangleCount;++t)
+        h=fmin(h,feature::detail::triangleEnvelope(view.bvh.triangles[t],view.curvatureH+3*t,
+                                                  view.gapH[t],p,view.gradient));
+    h=fmax(h,view.hMin);
+    if (!isfinite(h) || view.at(p)!=h || view.requiresSplit(p,h) ||
+        view.requiresSplit(p,nextafter(h,0.)) || !view.requiresSplit(p,nextafter(h,CUDART_INF)))
+        atomicAdd(errors,1u);
+}
+
+void testHierarchyDecisions() {
+    gpu::DeviceArray<unsigned> errors(1);
+    errors.fillBytes(0);
+    for (const auto& [origin,scale]:{std::pair{0.,1.},std::pair{1.e9,1.},
+                                    std::pair{-17.,1.e-6},std::pair{0.,1.e20}}) {
+        mesh::Geometry g;
+        for (const double z:{0.,.25}) {
+            for (double x:{-1.,0.,1.}) for (double y:{-1.,1.})
+                g.positions.push_back({origin+x*scale,-origin+y*scale,origin+z*scale});
+        }
+        for (unsigned k:{0u,2u,6u,8u}) {
+            g.triangles.push_back({k,k+2,k+3});
+            g.triangles.push_back({k,k+3,k+1});
+        }
+        surface::SurfaceData surface(g);
+        feature::SizeField field(surface,.01*scale,scale);
+        for (double gradient:{.01,.5,2.}) {
+            auto view=field.view();
+            view.gradient=gradient;
+            checkHierarchy<<<256,256>>>(view,origin,scale,errors.data());
+            gpu::check(cudaGetLastError(),"compare hierarchy thresholds");
+        }
+    }
+    if (errors.download().front()) throw std::runtime_error("threshold traversal disagrees with sampled size");
 }
 
 // A tiny patch faces the interior of a much larger triangle. Its witness
@@ -179,6 +224,7 @@ int main() {
         checkDecision<<<256,256>>>(errors.data());
         gpu::check(cudaGetLastError(),"compare triangle split decisions");
         if (errors.download().front()) throw std::runtime_error("triangle decision disagrees with envelope");
+        testHierarchyDecisions();
         testSmoothContactsDoNotContribute();
         testMedialSizeAtBothContacts();
         testOffNormalContactSize();

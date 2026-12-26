@@ -123,13 +123,38 @@ __device__ inline bool triangleRequiresSplit(const surface::TriangleD& tri, cons
     const double margin=1024*DBL_EPSILON*(g*scale+edge);
     const double upper=fmin(gap,fmax(h[0],fmax(h[1],h[2])));
     if (upper+g*radius < edge-margin) return true;
-    bool separated=radius>0;
+    bool separated=radius>0, awayFromGap=radius>0;
     for (int i=0;i<3;++i) {
         double v[3];
         for (int k=0;k<3;++k) v[k]=p[k]-tri.v[i][k];
-        separated &= g*dot3(d,v) > radius*((edge-fmin(gap,h[i]))+margin);
+        const auto projection=g*dot3(d,v);
+        separated &= projection > radius*((edge-h[i])+margin);
+        awayFromGap &= projection > radius*((edge-gap)+margin);
     }
-    if (separated) return false;
+    if (awayFromGap || gap>=edge) {
+        if (separated) return false;
+        // Curvature may increase steeply away from an edge. Use an
+        // independent supporting direction for the linear interpolant.
+        // The edge opposite the largest value only chooses a direction.
+        // All three vertices must still pass the separating-plane test.
+        int hi=h[1]>h[0] ? 1 : 0;
+        if (h[2]>h[hi]) hi=2;
+        const auto* a=tri.v[(hi+1)%3];
+        const auto* b=tri.v[(hi+2)%3];
+        double ab[3];
+        for (int k=0;k<3;++k) { d[k]=p[k]-a[k]; ab[k]=b[k]-a[k]; }
+        const double norm2=dot3(ab,ab);
+        const double t=norm2>0 ? fmin(1.,fmax(0.,dot3(ab,d)/norm2)) : 0.;
+        for (int k=0;k<3;++k) d[k]-=t*ab[k];
+        const double length=sqrt(dot3(d,d));
+        bool reject=length>0;
+        for (int i=0;i<3;++i) {
+            double v[3];
+            for (int k=0;k<3;++k) v[k]=p[k]-tri.v[i][k];
+            reject &= g*dot3(d,v)>length*((edge-h[i])+margin);
+        }
+        if (reject) return false;
+    }
     return triangleEnvelope(tri,h,gap,p,g)<edge;
 }
 
@@ -202,8 +227,42 @@ __device__ inline bool SizeFieldView::requiresSplit(const double p[3], double ed
 __device__ inline double SizeFieldView::queryPoint(const double p[3], double cutoff,
                                                    bool decisionOnly) const {
     double best = fmin(hMax, cutoff);
-    const auto lower = [&](int node) {
-        return nodeMin[node] + gradient * sqrt(surface::boxDistanceSq(bvh.boxes[node], p));
+    // In a threshold query only boxes within (cutoff-nodeMin)/gradient
+    // can affect the answer. Enlarge this radius by the L1 conversion
+    // error of the centre and round it up. Round squared box distances
+    // down. Even an exact tangency continues to the double-precision test.
+    // A rounded box distance can be a few ulps above the analytic
+    // triangle result. Include that uncertainty in *both* traversals,
+    // never in the final strict comparison with the requested edge.
+    float point[3]{};
+    double scale=0, error=0;
+    for (int a=0;a<3;++a) {
+        const auto& bounds=bvh.boxes[0];
+        scale+=fabs(p[a])+fabs(double(bounds.lo[a]))+fabs(double(bounds.hi[a]));
+        if (decisionOnly) {
+            point[a]=__double2float_rn(p[a]);
+            error=__dadd_ru(error,fabs(p[a]-double(point[a])));
+        }
+    }
+    const double margin=128*DBL_EPSILON*(gradient*scale+best);
+    const double inverse=decisionOnly ? __ddiv_ru(1.,gradient) : 0.;
+    const auto priority = [&](int node) {
+        const double h=nodeMin[node];
+        if (h>=best) return best;
+        const auto& box=bvh.boxes[node];
+        if (!decisionOnly) return h+gradient*sqrt(surface::boxDistanceSq(box,p))-margin;
+        float d2=0;
+        for (int k=0;k<3;++k) {
+            const auto d=fmaxf(0.f,fmaxf(__fsub_rd(box.lo[k],point[k]),__fsub_rd(point[k],box.hi[k])));
+            d2=__fmaf_rd(d,d,d2);
+        }
+        const double r=__dmul_ru(__dadd_ru(__dsub_ru(best,h),margin),inverse);
+        const auto rad=__double2float_ru(__dadd_ru(r,error));
+        const auto radius2=__fmul_ru(rad,rad);
+        if (d2>radius2) return best;
+        // A nonpositive score retains the node. Visit the larger overlap
+        // first, handling infinite or equal bounds without subtracting them.
+        return d2<radius2 ? double(d2-radius2) : 0.;
     };
     int stack[surface::kLbvhStackSize];
     int top = 0;
@@ -212,7 +271,7 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
         const int node = stack[--top];
         // In decision mode we exit on the first improvement, so the
         // lower bound already checked when pushing a child is still valid.
-        if ((!decisionOnly || node == 0) && lower(node) >= best) {
+        if ((!decisionOnly || node == 0) && priority(node) >= best) {
             continue;
         }
         const int t = node - (bvh.triangleCount - 1);
@@ -226,7 +285,7 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
                                                        p, gradient));
         } else {
             const int l = bvh.left[node], r = bvh.right[node];
-            const double ll = lower(l), rr = lower(r);
+            const double ll = priority(l), rr = priority(r);
             if (ll < rr) {
                 if (rr < best) {
                     stack[top++] = r;
