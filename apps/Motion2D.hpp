@@ -1,5 +1,6 @@
 #pragma once
-#include "FixedMotion2D.hpp"
+#include "AdaptiveMotion2D.hpp"
+#include <type_traits>
 
 #include <chrono>
 #include <filesystem>
@@ -36,6 +37,7 @@ std::vector<TimedPose> readMotion(const std::string& path, mesh2d::Vec2 pivot) {
     return poses;
 }
 
+template<class Grid>
 void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
                const mesh2d::Geometry& wall, const mesh2d::OversetInput* blocks,
                const std::filesystem::path& directory, bool distance, bool tecplot) {
@@ -53,7 +55,8 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
             box.hi = {std::max(box.hi.x,p.x),std::max(box.hi.y,p.y)};
         }
     }
-    auto grid = blocks ? FixedMotion2D(config,*blocks) : FixedMotion2D(config,wall);
+    constexpr bool adaptive = std::is_same_v<Grid,AdaptiveMotion2D>;
+    auto grid = blocks ? Grid(config,*blocks) : Grid(config,wall);
     std::optional<SurfaceData> reference;
     if (distance) reference.emplace(wall);
     std::filesystem::create_directories(directory);
@@ -62,7 +65,10 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
     log.exceptions(std::ios::failbit | std::ios::badbit);
     pvd << std::setprecision(17)
         << "<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n<Collection>\n";
-    log << std::setprecision(17) << "frame,time,update_ms,changed,exposed,links\n";
+    log << std::setprecision(17) << "frame,time,update_ms,";
+    if constexpr (adaptive)
+        log << "leaves,cells,splits,merges,retained,links,reused_links,cached_edges,searched_edges\n";
+    else log << "changed,exposed,links\n";
     for (std::size_t i=0;i<poses.size();++i) {
         const auto& step = poses[i];
         const auto start = std::chrono::steady_clock::now();
@@ -85,13 +91,22 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
         } else write(frame.mesh);
         if (blocks) frame.writeLinks(prefix+"_links.csv");
         pvd << "<DataSet timestep=\"" << step.time << "\" part=\"0\" file=\"" << name << ".vtu\"/>\n";
-        log << i << ',' << step.time << ',' << ms << ',' << grid.changedCells().size()
-            << ',' << grid.exposedCells().size() << ',' << frame.links.size() << '\n';
+        log << i << ',' << step.time << ',' << ms << ',';
+        if constexpr (adaptive) {
+            const auto& stats = grid.stats();
+            log << grid.layout().codes.size() << ',' << frame.mesh.quads.size() << ','
+                << stats.splits << ',' << stats.merges << ',' << stats.retained << ','
+                << frame.links.size() << ',' << stats.reusedLinks << ',' << stats.cachedEdges << ','
+                << stats.searchedEdges << '\n';
+        } else {
+            log << grid.changedCells().size() << ',' << grid.exposedCells().size()
+                << ',' << frame.links.size() << '\n';
+        }
     }
     pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
     log.close();
-    std::cout << "Fixed background: " << grid.layout().codes.size() << " leaves, "
+    std::cout << (adaptive ? "Final adaptive background: " : "Fixed background: ") << grid.layout().codes.size() << " leaves, "
               << poses.size() << " frames, " << (directory/"motion.pvd") << '\n';
 }
 }

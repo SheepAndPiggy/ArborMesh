@@ -44,15 +44,48 @@ def check_frames(folder, overset):
             assert data == first
 
 
+def adaptive_frames(root, flag, source):
+    # Hold, move by more than the chord, and return to the initial pose.
+    folder = root/('local'+flag)
+    args = [app,flag,str(root/source),'--domain','-2','-1','3','1',
+            '--root','.25','.25','--level','6','--seed','-1.8','.8','--cut-layers','2']
+    trajectory = root/'jump.txt'
+    trajectory.write_text('0 0 0 0\n1 0 0 0\n2 9 1.25 .08\n3 -7 .2 -.1\n4 0 0 0\n')
+    subprocess.run(args+['--motion',str(trajectory),'--adaptive-motion','--pivot','.25','0',
+                         '--out',str(folder)],check=True)
+    assert subprocess.run(args+['--adaptive-motion','--out',str(root/'invalid')],
+                          capture_output=True).returncode != 0
+    with (folder/'steps.csv').open() as f:
+        stats = [{k:float(v) for k,v in row.items()} for row in csv.DictReader(f)]
+    assert len(stats)==5 and stats[1]['retained']==stats[0]['leaves']
+    assert stats[1]['splits']==stats[1]['merges']==0
+    for prev,cur in zip(stats[1:],stats[2:]):
+        assert min(cur['splits'],cur['merges'])>0
+        assert prev['leaves']+3*cur['splits']==cur['leaves']+3*cur['merges']
+    suffixes = ['.vtu']
+    if flag=='--overset-block':
+        suffixes.append('_links.csv')
+        assert stats[1]['reused_links']==stats[1]['links']>0
+        assert stats[1]['cached_edges']>0
+        assert stats[2]['reused_links']==0 and stats[2]['searched_edges']>0
+    subprocess.run(args+['--out',str(folder/'reference')],check=True)
+    for suffix in suffixes:
+        ref = (folder/('reference'+suffix)).read_bytes()
+        for i in (0,1,4):
+            assert (folder/(f'frame_{i}'+suffix)).read_bytes()==ref
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     subprocess.run([sys.executable,example,tmp,'--steps','8'],check=True)
-    subprocess.run([compare,tmp,'6','1'],check=True)
+    for layers in ('0','2','3'):
+        subprocess.run([compare,tmp,'6','1',layers],check=True)
     poses = root/'poses.txt'
     poses.write_text('0 0 0 0\n.25 10 .04 0\n.5 0 0 0\n.75 -10 0 .02\n1 0 0 0\n')
     common = [app,'--domain','-1.5','-1.5','2.5','1.5','--root','.25','.25','--level','5',
               '--seed','-1','1','--motion',str(poses),'--pivot','.25','0','--wall-distance']
     for name,flag,src in [('ibm','--geometry','wall.xy'),('overset','--overset-block','layers.xy')]:
+        adaptive_frames(root,flag,src)
         out = root/name
         cmd = common+[flag,str(root/src),'--out',str(out)]
         subprocess.run(cmd,check=True)

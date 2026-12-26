@@ -1,4 +1,4 @@
-#include "FixedMotion2D.hpp"
+#include "AdaptiveMotion2D.hpp"
 #include "VolumeMesh.hpp"
 #include <chrono>
 #include <filesystem>
@@ -83,9 +83,41 @@ void compare(const FixedMotion2D& motion, const OversetMesh& frame,
     }
 }
 
-void run(const std::filesystem::path& dir, bool overset, unsigned level, int repeats) {
+void compareLocal(const HostData& layout, const OversetMesh& local, const QuadTreeData& tree,
+                  const OversetMesh& rebuilt, double& error) {
+    const auto ref=tree.download();
+    if (layout.codes!=ref.codes || layout.levels!=ref.levels) {
+        std::cerr<<"local "<<layout.codes.size()<<" ref "<<ref.codes.size()<<'\n';
+        for (std::size_t i=0;i<std::min(layout.codes.size(),ref.codes.size());++i) {
+            if (layout.levels[i]==ref.levels[i] && layout.codes[i]==ref.codes[i]) continue;
+            const auto box=quadtree::cellBox(tree.grid(),layout.codes[i],layout.levels[i]);
+            std::cerr<<"mismatch "<<i<<" x "<<box.lo.x<<" y "<<box.lo.y<<" level "
+                     <<int(layout.levels[i])<<" vs "<<int(ref.levels[i])<<'\n';
+            break;
+        }
+        throw std::runtime_error("local topology mismatch");
+    }
+    require(layout.flags==ref.flags && layout.zones==ref.zones,"local partition mismatch");
+    const auto& a=local.mesh;
+    const auto& b=rebuilt.mesh;
+    require(a.quads==b.quads && a.zones==b.zones && a.levels==b.levels &&
+            a.blockId==b.blockId && a.oversetState==b.oversetState && a.boundaryMask==b.boundaryMask &&
+            a.points.size()==b.points.size(),"local mesh mismatch");
+    for (std::size_t i=0;i<a.points.size();++i)
+        require(length(a.points[i]-b.points[i])<=1e-12,"local point mismatch");
+    require(local.links.size()==rebuilt.links.size(),"local link count mismatch");
+    for (std::size_t i=0;i<local.links.size();++i) {
+        const auto &x=local.links[i], &y=rebuilt.links[i];
+        require(x.receiver==y.receiver && x.edge==y.edge && x.donor==y.donor,"local donor mismatch");
+        error=std::max({error,std::abs(x.begin-y.begin),std::abs(x.end-y.end)});
+        for (unsigned j=0;j<4;++j) error=std::max(error,std::abs(x.weights[j]-y.weights[j]));
+    }
+    require(error<1e-10,"local weight mismatch");
+}
+
+void run(const std::filesystem::path& dir, bool overset, unsigned level, int repeats, unsigned layers) {
     const MotionGrid cfg{{{-1.5,-1.5},{2.5,1.5}}, {.25,.25}, {-1,1},
-                         static_cast<quadtree::Level>(level), {{-.15,-.34},{1.15,.34}}, 2};
+                         static_cast<quadtree::Level>(level), {{-.15,-.34},{1.15,.34}}, layers};
     const auto wall = readGeometry((dir/"wall.xy").string());
     const OversetInput blocks({(dir/"layers.xy").string()});
     std::ifstream poses(dir/"poses.txt");
@@ -95,19 +127,47 @@ void run(const std::filesystem::path& dir, bool overset, unsigned level, int rep
         path.push_back({{.25,0},angle*(std::numbers::pi/180),{dx,dy}});
     require(path.size()>=5,"missing trajectory");
     std::ofstream csv(dir/(overset ? "overset.csv" : "ibm.csv"));
-    csv << "repeat,frame,setup_ms,update_ms,fixed_ms,adaptive_ms,fixed_cells,adaptive_cells,changed,exposed,links,max_error\n";
-    // Warm up CUDA and both paths before collecting timings.
+    csv << "repeat,frame,setup_ms,update_ms,fixed_ms,adaptive_ms,fixed_cells,adaptive_cells,"
+           "changed,exposed,links,max_error,local_setup_ms,local_ms,local_cells,local_output,"
+           "fixed_output,rebuilt_output,splits,merges,retained,reused_links,cached_edges,"
+           "searched_edges,local_error,fixed_active,local_active\n";
+    // Warm up CUDA and all update/rebuild paths before collecting timings.
     for (int rep=-1; rep<repeats; ++rep) {
         auto start = Clock::now();
         auto motion = overset ? FixedMotion2D(cfg,blocks) : FixedMotion2D(cfg,wall);
         const double setup = elapsed(start);
+        start = Clock::now();
+        auto local = overset ? AdaptiveMotion2D(cfg,blocks) : AdaptiveMotion2D(cfg,wall);
+        const double localSetup = elapsed(start);
         std::vector<std::uint8_t> prev;
+        HostData previousLayout;
         const auto frames = rep<0 ? 2u : path.size();
         for (std::size_t step=0;step<frames;++step) {
             const auto& pose = path[step];
             start = Clock::now();
             const auto& frame = motion.update(pose);
             const double update = elapsed(start);
+            start = Clock::now();
+            const auto& adapted = local.update(pose);
+            const double localTime=elapsed(start);
+            const auto& now=local.layout();
+            if (step) {
+                require(previousLayout.codes.size()+3*local.stats().splits ==
+                        now.codes.size()+3*local.stats().merges,"unbalanced split/merge count");
+                std::size_t kept=0;
+                for (std::size_t i=0;i<now.codes.size();++i) {
+                    const auto j=local.previousIds().at(i);
+                    if (j==UINT32_MAX) continue;
+                    require(previousLayout.codes.at(j)==now.codes[i] &&
+                            previousLayout.levels.at(j)==now.levels[i],"stale leaf ID");
+                    ++kept;
+                }
+                require(kept==local.stats().retained,"retained count mismatch");
+            }
+            previousLayout=now;
+            require(local.stats().reusedLinks<=adapted.links.size(),"invalid link statistics");
+            double localError=0;
+            std::size_t output=0;
             const auto& zones = motion.layout().zones;
             if (step) {
                 std::vector<unsigned> diff, exposed;
@@ -144,16 +204,30 @@ void run(const std::filesystem::path& dir, bool overset, unsigned level, int rep
                 if (overset) ref=assembleOverset(*input,tree);
                 else ref.mesh=makeMesh(tree);
                 timings[fixed] = elapsed(start);
+                if (!fixed) {
+                    compareLocal(local.layout(),adapted,tree,ref,localError);
+                    output=ref.mesh.quads.size();
+                }
                 compare(motion,frame,tree,ref,fixed,error);
             }
             if (rep>=0) csv << rep << ',' << step << ',' << setup << ',' << update << ','
                 << timings[1] << ',' << timings[0] << ',' << zones.size() << ',' << adaptive << ','
                 << motion.changedCells().size() << ',' << motion.exposedCells().size() << ','
-                << frame.links.size() << ',' << error << '\n';
+                << frame.links.size() << ',' << error << ',' << localSetup << ',' << localTime << ','
+                << local.layout().codes.size() << ',' << adapted.mesh.quads.size() << ',' << frame.mesh.quads.size()
+                << ',' << output << ',' << local.stats().splits << ',' << local.stats().merges << ','
+                << local.stats().retained << ',' << local.stats().reusedLinks << ',' << local.stats().cachedEdges << ',' << local.stats().searchedEdges
+                << ',' << localError << ','
+                << frame.mesh.quads.size()-std::count(zones.begin(),zones.end(),mesh::GEOM_ZONE) << ','
+                << adapted.mesh.quads.size()-std::count(adapted.mesh.zones.begin(),adapted.mesh.zones.end(),mesh::GEOM_ZONE)
+                << '\n';
         }
         bool rejected=false;
         try { motion.update({{},0,{10,0}}); } catch (const std::invalid_argument&) { rejected=true; }
         require(rejected,"out-of-envelope pose accepted");
+        rejected=false;
+        try { local.update({{},0,{10,0}}); } catch (const std::invalid_argument&) { rejected=true; }
+        require(rejected,"adaptive out-of-envelope pose accepted");
     }
     csv.close();
     require(bool(csv),"timing output failed");
@@ -162,10 +236,12 @@ void run(const std::filesystem::path& dir, bool overset, unsigned level, int rep
 
 int main(int argc, char** argv) {
     try {
-        if (argc!=4) throw std::invalid_argument("motion2d_test case-dir level repeats");
+        if (argc!=4 && argc!=5) throw std::invalid_argument("motion2d_test case-dir level repeats [layers]");
         const int level=std::stoi(argv[2]), repeats=std::stoi(argv[3]);
         require(level>=1 && level<=32 && repeats>0,"invalid benchmark parameters");
-        for (bool overset : {false,true}) run(argv[1],overset,level,repeats);
+        const int layers = argc==5 ? std::stoi(argv[4]) : 2;
+        require(layers>=0,"invalid layer count");
+        for (bool overset : {false,true}) run(argv[1],overset,level,repeats,layers);
         std::cout << "IBM and OverSet match fixed and adaptive rebuilds\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

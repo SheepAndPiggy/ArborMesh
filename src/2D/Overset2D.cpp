@@ -1,4 +1,4 @@
-#include "FixedMotion2D.hpp"
+#include "AdaptiveMotion2D.hpp"
 #include "VolumeMesh.hpp"
 #include <fstream>
 #include <iomanip>
@@ -9,7 +9,7 @@ namespace mesh2d {
 namespace {
 using Ring = std::vector<Vec2>;
 using Quad = std::array<Vec2,4>;
-using Span = std::tuple<double,double,unsigned>;
+using Span = std::tuple<double,double,unsigned,bool>; // t0, t1, donor, from history
 
 bool inside(const Ring& ring, Vec2 p) {
     bool result = false;
@@ -28,7 +28,7 @@ Quad vertices(const Mesh& mesh, unsigned id) {
 }
 
 // Clip a receiver edge to the four interior half-planes of a convex donor.
-void clip(Vec2 a, Vec2 b, const Quad& q, unsigned donor, std::vector<Span>& spans) {
+void clip(Vec2 a, Vec2 b, const Quad& q, unsigned donor, std::vector<Span>& spans, bool reused=false) {
     double lo = 0, hi = 1;
     for (int e=0; e<4; ++e) {
         const auto d = q[(e+1)%4]-q[e];
@@ -37,7 +37,7 @@ void clip(Vec2 a, Vec2 b, const Quad& q, unsigned donor, std::vector<Span>& span
         if (x < 0) lo = std::max(lo,x/(x-y));
         if (y < 0) hi = std::min(hi,x/(x-y));
     }
-    if (hi > lo) spans.emplace_back(lo,hi,donor);
+    if (hi > lo) spans.emplace_back(lo,hi,donor,reused);
 }
 
 std::array<double,4> weights(const Quad& q, Vec2 target) {
@@ -125,14 +125,71 @@ OversetInput::OversetInput(const std::vector<std::string>& paths) {
     validateGeometry(top);
 }
 
+namespace {
+struct History {
+    const std::vector<Transfer>& links;
+    const std::vector<unsigned>& remap;
+    AdaptiveStats& stats;
+};
+
+struct Edge {
+    unsigned cell, side;
+    std::vector<Span> spans;
+    bool complete = false;
+    std::size_t reused = 0;
+
+    void search(Vec2 a, Vec2 b, const Quad& q, unsigned donor) {
+        if (complete) return;
+        for (std::size_t i=0;i<reused;++i)
+            if (std::get<2>(spans[i])==donor) return;
+        clip(a,b,q,donor,spans);
+    }
+};
+
+// Previous receiver groups are ordered by cell and edge. The Morton merge
+// preserves this order even when compact indices change after hole cutting.
+void revalidate(const History& old, const Mesh& m, std::vector<Edge>& edges) {
+    std::size_t pos=0;
+    for (const auto& link : old.links) {
+        const unsigned r=old.remap[link.receiver], d=old.remap[link.donor];
+        if (r==UINT32_MAX || d==UINT32_MAX) continue;
+        while (pos<edges.size() && std::tie(edges[pos].cell,edges[pos].side)<std::tie(r,link.edge)) ++pos;
+        if (pos==edges.size()) break;
+        auto& e=edges[pos];
+        if (e.cell!=r || e.side!=link.edge) continue;
+        const auto q=vertices(m,r), donor=vertices(m,d);
+        const auto a=q[e.side], b=q[(e.side+1)%4];
+        // On a shared donor boundary two cells can cover the same interval.
+        // Let the full deterministic ordering select the tie in that case.
+        bool aligned=false;
+        for (int k=0;k<4;++k) {
+            const auto side=donor[(k+1)%4]-donor[k];
+            if (cross(side,a-donor[k])==0 && cross(side,b-donor[k])==0) aligned=true;
+        }
+        if (!aligned) clip(a,b,donor,d,e.spans,true);
+    }
+    for (auto& edge : edges) {
+        edge.reused=edge.spans.size();
+        std::sort(edge.spans.begin(),edge.spans.end());
+        double end=0;
+        for (auto [lo,hi,id,reused] : edge.spans) {
+            if (lo>end) break;
+            end=std::max(end,hi);
+        }
+        edge.complete=end==1;
+        if (edge.complete) ++old.stats.cachedEdges;
+        else ++old.stats.searchedEdges;
+    }
+}
+}
+
 // Static exports compact the background. With a fixed layout the unperforated
 // mesh is already available and inactive cells keep their original IDs.
 static void connectOverset(OversetMesh& result, const OversetInput& input, const quadtree::HostData& leaves,
-                    const quadtree::GridGeometry& grid, std::size_t fixedPoints) {
+                    const quadtree::GridGeometry& grid, std::size_t fixedPoints, History* history=nullptr) {
     result.links.clear();
     auto& m = result.mesh;
     std::vector<unsigned> strip;
-    struct Edge { unsigned cell, side; std::vector<Span> spans; };
     std::vector<Edge> edges;
     std::vector<std::size_t> first;
     quadtree::HostData active;
@@ -174,8 +231,7 @@ static void connectOverset(OversetMesh& result, const OversetInput& input, const
             if (leaves.zones[i]==mesh::GEOM_ZONE) m.oversetState[i] = 0;
     }
     for (unsigned i : strip) m.oversetState[i] = 2;
-    Strip index;
-    index.build(m,strip,0,strip.size());
+    const auto backgroundEdges=edges.size();
     unsigned blockId = 0;
     for (const auto& block : input.blocks) {
         ++blockId;
@@ -187,7 +243,6 @@ static void connectOverset(OversetMesh& result, const OversetInput& input, const
         if (!reuse) m.points.resize(point);
         auto dst = m.points.begin()+base;
         for (const auto& ring : rings) dst = std::copy(ring.begin(),ring.end(),dst);
-        bool hasHole = false;
         for (unsigned j=1;j<rings.size();++j) for (unsigned k=0;k<n;++k) {
             const unsigned a = base+(j-1)*n+k, b = base+(j-1)*n+(k+1)%n;
             const unsigned donor = next++;
@@ -201,7 +256,23 @@ static void connectOverset(OversetMesh& result, const OversetInput& input, const
                 m.oversetState[donor] = 3;
                 m.blockId[donor] = blockId;
             }
+            if (j+1==rings.size()) edges.push_back({donor,1,{}});
+        }
+    }
+    if (history) revalidate(*history,m,edges);
+    const bool allCached = history && std::all_of(edges.begin(),edges.begin()+backgroundEdges,
+        [](const Edge& e){return e.complete;});
+    Strip index;
+    index.build(m,strip,0,strip.size());
+    std::size_t topEdge = backgroundEdges;
+    next = bgCount;
+    for (const auto& block : input.blocks) {
+        const auto& rings = block.loops;
+        const unsigned n = rings.front().size();
+        for (unsigned j=1;j<rings.size();++j) for (unsigned k=0;k<n;++k) {
+            const unsigned donor = next++;
             const auto q = vertices(m,donor);
+            const auto blockId = m.blockId[donor];
             Box box{q[0],q[0]};
             for (int t=0;t<4;++t) {
                 if (!(cross(q[(t+1)%4]-q[t],q[(t+2)%4]-q[t])>0))
@@ -210,7 +281,7 @@ static void connectOverset(OversetMesh& result, const OversetInput& input, const
                 box.hi = {std::max(box.hi.x,q[t].x),std::max(box.hi.y,q[t].y)};
             }
             const bool outer = j+1==rings.size();
-            if (outer) edges.push_back({donor,1,{}});
+            if (allCached && j!=1 && !outer) continue;
             index.visit(box,[&](unsigned cell,Box bounds) {
                 if (j==1 && segmentIntersectsBox({q[3],q[0],0,0,{},{}},bounds))
                     throw std::invalid_argument("Wall and Top share a leaf; increase --level");
@@ -219,35 +290,62 @@ static void connectOverset(OversetMesh& result, const OversetInput& input, const
                     auto& owner = m.blockId[cell];
                     if (owner && owner!=blockId) throw std::invalid_argument("Top blocks share a leaf; increase --level");
                     owner = blockId;
-                    clip(q[1],q[2],bg,cell,edges.back().spans);
+                    edges[topEdge].search(q[1],q[2],bg,cell);
                 }
                 for (auto i=first[cell]; i<first[cell+1]; ++i) {
                     auto& e = edges[i];
-                    auto count = e.spans.size();
-                    clip(bg[e.side],bg[(e.side+1)%4],q,donor,e.spans);
-                    if (e.spans.size()!=count) hasHole = true;
+                    e.search(bg[e.side],bg[(e.side+1)%4],q,donor);
                 }
             });
+            if (outer) ++topEdge;
         }
-        if (!hasHole) throw std::invalid_argument("Unresolved OverSet block; increase --level");
     }
     for (unsigned i : strip) if (!m.blockId[i])
         throw std::runtime_error("Top cell has no block owner");
     m.zones.resize(m.quads.size(),mesh::FLUID_ZONE);
+    std::vector<bool> hasHole(input.blocks.size()+1);
     for (auto& edge : edges) {
         const auto q = vertices(m,edge.cell);
         const auto a = q[edge.side], b = q[(edge.side+1)%4];
-        std::sort(edge.spans.begin(),edge.spans.end());
+        if (!edge.complete) std::sort(edge.spans.begin(),edge.spans.end());
         double start = 0;
-        for (auto [lo,hi,donor] : edge.spans) {
+        for (auto [lo,hi,donor,reused] : edge.spans) {
             if (hi <= start) continue;
             if (lo > start+1e-10) break;
             const auto mid = a+(b-a)*(.5*(start+hi));
+            if (history && reused)
+                ++history->stats.reusedLinks;
+            if (edge.cell<bgCount) hasHole[m.blockId[donor]]=true;
             result.links.push_back({edge.cell,edge.side,donor,start,hi,weights(vertices(m,donor),mid)});
             start = hi;
         }
         if (start < 1-1e-10) throw std::runtime_error("Uncovered 2D receiver edge; check Top clearance and level");
     }
+    if (std::find(hasHole.begin()+1,hasHole.end(),false)!=hasHole.end())
+        throw std::invalid_argument("Unresolved OverSet block; increase --level");
+}
+
+void AdaptiveMotion2D::reconnect() {
+    // Cache keys are the unperforated Morton leaf and the local near-wall
+    // ordinal. Never reuse a compact ID directly across frames.
+    std::vector<unsigned> remap(frame_.mesh.quads.size(),UINT32_MAX);
+    std::vector<unsigned> active(layout_.codes.size(),UINT32_MAX);
+    unsigned count=0;
+    for (std::size_t i=0;i<active.size();++i) {
+        if (layout_.zones[i]==mesh::GEOM_ZONE) continue;
+        active[i]=count++;
+        const auto old=previous_[i];
+        if (layout_.zones[i]==mesh::CUT_ZONE && old!=UINT32_MAX && old<compact_.size() &&
+            compact_[old]!=UINT32_MAX) remap[compact_[old]]=active[i];
+    }
+    for (std::size_t i=backgroundCount_;i<remap.size();++i)
+        remap[i]=count+(i-backgroundCount_);
+    History history{frame_.links,remap,stats_};
+    OversetMesh next;
+    connectOverset(next,*posed_,layout_,tree_.grid(),0,&history);
+    frame_=std::move(next);
+    compact_=std::move(active);
+    backgroundCount_=count;
 }
 
 void FixedMotion2D::reconnect() {

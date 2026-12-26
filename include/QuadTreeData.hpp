@@ -1,6 +1,7 @@
 #pragma once
 #include "SurfaceData2D.hpp"
 #include <cstdint>
+namespace mesh2d { class AdaptiveMotion2D; }
 namespace quadtree {
 using MortonCode = std::uint64_t;
 using Level = std::uint8_t;
@@ -93,6 +94,7 @@ public:
     DeviceView deviceView() const noexcept;
     HostData download() const;
 private:
+    friend class mesh2d::AdaptiveMotion2D;
     void refine(const mesh2d::SurfaceData& surface, Level level,
                 mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions);
     bool splitMarked();
