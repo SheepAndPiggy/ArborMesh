@@ -1,5 +1,7 @@
 # 二维动网格的 GPU 原生访问
 
+可选的 [FlowField2D](flow-field-2d.md) 可用于跨步保存和转移单元平均值。以下原有网格基准未启用该模块。
+
 [DeviceMesh2D](../include/DeviceMesh2D.hpp) 是借用的只读 CUDA 视图，适用于 [AdaptiveMotion2D](../include/AdaptiveMotion2D.hpp) 和 [FixedMotion2D](../include/FixedMotion2D.hpp)。两者都支持 IBM 和显式 Top 的 OverSet。当前接口面向单 GPU、二维刚体运动，多块共享姿态。
 
 ## 从 CUDA 核函数消费当帧网格

@@ -108,6 +108,12 @@ IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个�
 
 下方任一运动命令均可追加 `--export-every 8`，保留首尾帧并每 8 步导出一次。中间步骤照常计算，不下载整帧数组。默认仍导出全部帧。详见 [CUDA 调用示例、指针有效期和性能对照](docs/device-motion-2d.md)。
 
+## 二维 GPU 流场转移
+
+需要在运动步之间保留单元平均值时，可在 C++ 中使用 [FlowField2D](include/FlowField2D.hpp)。首次网格调用 `field.initialize(mesh)`，随后每次 `grid.updateDevice(pose)` 后调用 `field.transfer(mesh)`，可直接从 CUDA 核函数读写返回的设备视图。支持固定背景和自适应 IBM、OverSet。原有网格命令不会自动分配流场。
+
+详见[流场接入、守恒范围、俯仰试验和 ParaView 诊断](docs/flow-field-2d.md)。
+
 ## 二维固定背景动网格
 
 在二维 IBM 或 OverSet 命令上加 `--motion poses.txt`。每行按 `时间 角度(度) x平移 y平移` 填写，时间严格递增，可用 `#` 注释。每帧从原始坐标绕 `--pivot x y`（默认原点）逆时针旋转，再平移。所有物体共用同一刚体变换。保留一个始终位于外部流体的种子点，所有时刻的物面或 Top 应在域内并与外边界留出间距。
