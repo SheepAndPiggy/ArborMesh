@@ -2,7 +2,7 @@
 
 ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性四叉树，三维使用线性八叉树。支持浸入边界法（IBM）、二维和三维静态重叠网格（OverSet）、壁面距离和等值面提取。
 
-当前命令按静态几何生成网格。运动物体的复用实验和设计建议见[动网格调研](docs/moving-mesh.md)。
+二维支持在固定背景上更新刚体运动，见[俯仰算例](#二维固定背景动网格)。
 
 | 想完成的任务 | 命令 | 主要输出 |
 |---|---|---|
@@ -101,6 +101,27 @@ IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个�
 
 - `results/overset2d.vtu` 包含全部保留单元。按 `overset_state` 着色，1 为外部背景，2 为与 Top 相交的背景，3 为近壁层。公共背景的 `block_id` 为 0，其余从 1 开始按输入顺序编号。近壁单元的 `level` 为 0。可用 `--tecplot` 同时输出 DAT。
 - `results/overset2d_links.csv` 每行对应接收边上的一段。单元编号与 VTU 一致，从 0 开始。`receiver` 的 `edge=i` 从局部节点 i 指向 (i+1) mod 4。`t0,t1` 是该段在边上的归一化区间。用 `w0..w3` 加权 `donor` 的四个节点值，可得到区间中点的双线性插值。背景孔边和近壁 Top 双向查找供体。此文件不包含守恒通量修正。
+
+## 二维固定背景动网格
+
+在二维 IBM 或 OverSet 命令上加 `--motion poses.txt`。每行按 `时间 角度(度) x平移 y平移` 填写，时间严格递增，可用 `#` 注释。每帧从原始坐标绕 `--pivot x y`（默认原点）逆时针旋转，再平移。所有物体共用同一刚体变换。保留一个始终位于外部流体的种子点，所有时刻的物面或 Top 应在域内并与外边界留出间距。
+
+用 [pitch2d.py](examples/pitch2d.py) 生成闭尾缘 NACA 0012 和显式的近壁层。以下两条命令分别输出 65 帧，`--out` 指定新目录或空目录。
+
+```bash
+python3 examples/pitch2d.py pitch --steps 64
+./build/arbormesh2d --geometry pitch/wall.xy \
+  --domain -1.5 -1.5 2.5 1.5 --root .25 .25 --level 7 --seed -1 1 \
+  --cut-layers 2 --motion pitch/poses.txt --pivot .25 0 --out pitch/ibm
+./build/arbormesh2d --overset-block pitch/layers.xy \
+  --domain -1.5 -1.5 2.5 1.5 --root .25 .25 --level 7 --seed -1 1 \
+  --cut-layers 2 --motion pitch/poses.txt --pivot .25 0 --out pitch/overset
+```
+
+- 在 ParaView 中打开各目录的 `motion.pvd`。IBM 按 `zone` 着色，OverSet 按 `overset_state` 着色。动网格保留原始背景编号，OverSet 的挖洞单元标为 0 并设为 VTK 隐藏单元。读取 Tecplot 时请过滤状态 0。
+- `frame_N_links.csv` 对应当帧 VTU 中的固定单元编号。`steps.csv` 记录更新毫秒数、区域状态改变数、新露出单元数和插值段数，首帧将全部背景单元记为初始化。更新时间不含壁距和文件写出。
+- 程序将所有输入姿态的界面范围预加密到 `--level`，按 `--cut-layers` 扩展并预留一圈邻居。支持 `--wall-distance` 和 `--tecplot`。当前运动模式不叠加特征尺寸场、额外局部加密和中轴输出。无 `--motion` 时仍使用原静态模式。
+- [C++ 更新接口、性能对照及范围限制](docs/moving-mesh.md)。
 
 ## 三维 IBM
 
