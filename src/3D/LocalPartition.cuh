@@ -27,7 +27,8 @@ public:
     void addBody(const mesh::Geometry& geometry, const mesh::Geometry* top = nullptr);
     // Returns an empty graph when exterior contraction cannot be proven safe.
     LocalGraph build(OcTreeData& tree, const MotionGrid3D& config,
-                     std::span<const Pose3D> poses, bool fixed);
+                     std::span<const Pose3D> poses, bool fixed,
+                     std::span<const surface::BoxD> current = {});
     const unsigned* label(OcTreeData& tree, const std::uint8_t* barriers) const;
     static void indexFaces(OcTreeDeviceView tree, gpu::DeviceArray<unsigned>& neighbors);
     static void finishSetup(OcTreeData& tree);

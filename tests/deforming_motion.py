@@ -1,0 +1,108 @@
+"""Independent surface rebuilds, native VTU arrays and malformed motion input."""
+from pathlib import Path
+from xml.etree import ElementTree as ET
+import math
+import struct
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+from motion3d import frame
+
+
+def coordinates(path):
+    tree = ET.parse(path)
+    values = list(map(float, tree.find('.//Points/DataArray').text.split()))
+    return tree, list(zip(values[::3], values[1::3], values[2::3]))
+
+
+def deform_wall(folder, wall):
+    doc, points = coordinates(wall)
+    shape, manifest = [], folder/'motions.txt'
+    files = ['-', '"new points.xyz"', 'step.disp', 'wall3.vtu', '-']
+    for i, amp in enumerate((0, .45, -.35, .2, 0)):
+        def target(x, y, z):
+            return x+amp*z+.16*amp*y, y+amp*x*x, z+amp*x*y
+        coords = [target(*p) for p in points]
+        doc.find('.//Points/DataArray').text = ' '.join(str(v) for p in coords for v in p)
+        path = folder/f'wall{i}.vtu'
+        doc.write(path)
+        shape.append(path)
+        if i == 1:
+            (folder/'new points.xyz').write_text('\n'.join(' '.join(map(str,p)) for p in coords))
+        if i == 2:
+            (folder/'step.disp').write_text('\n'.join(
+                ' '.join(str(a-b) for a, b in zip(p,q)) for p,q in zip(coords,points)))
+    manifest.write_text('# nonuniform sampling\n' + '\n'.join(
+        f'{t} {s}   # frame' for t,s in zip((0,.08,.2,.7,1), files)))
+    return shape, manifest
+
+
+def run(folder):
+    app, examples = sys.argv[1:]
+    wall = Path(examples)/'wall.vtu'
+    shape, manifest = deform_wall(folder, wall)
+    common = [app, '--domain','-2','-2','-2','2','2','2','--seed','-1.8','-1.8','-1.8',
+              '--root','1','1','1','--level','5','--cut-layers','2']
+    cmd = [*common,'--surface',wall,'--deform',manifest]
+    for sizing in ([], ['--feature-size','--gradation','1.6']):
+        out = folder/('sized' if sizing else 'plain')
+        subprocess.run([*cmd,'--adaptive-motion',*sizing,'--out',out],check=True)
+        times = [float(e.get('timestep')) for e in ET.parse(out/'motion.pvd').findall('.//DataSet')]
+        assert times == [0,.08,.2,.7,1]
+        for i, moved in enumerate(shape):
+            prefix = folder/'static'
+            subprocess.run([*common,'--surface',moved,*sizing,'--out',prefix],
+                           check=True,stdout=subprocess.DEVNULL)
+            actual = frame(out/f'frame_{i}.vtu')
+            expected = frame(prefix.with_suffix('.vtu'))
+            for key in expected:
+                assert expected[key] == actual[key], (i,key)
+            if sizing:
+                h = list(struct.iter_unpack('<d',actual[b'target_size']))
+                assert len(h) == len(actual[b'level'])
+                assert all(math.isfinite(a) and 1/16 <= a <= 1 for (a,) in h)
+        assert frame(out/'frame_0.vtu') == frame(out/'frame_4.vtu')
+        assert frame(out/'frame_1.vtu') != frame(out/'frame_2.vtu')
+
+    fixed = folder/'fixed'
+    subprocess.run([*cmd,'--out',fixed], check=True)
+    ref = frame(fixed/'frame_0.vtu')
+    for i in range(1,5):
+        actual = frame(fixed/f'frame_{i}.vtu')
+        for key in [b'Points',b'connectivity',b'level']:
+            assert ref[key] == actual[key]
+    assert ref[b'zone'] != frame(fixed/'frame_2.vtu')[b'zone']
+
+    rejected = 0
+
+    def reject(text, *extra):
+        nonlocal rejected
+        rejected += 1
+        manifest.write_text(text)
+        result = subprocess.run([*cmd,*extra,'--out',folder/f'bad{rejected}'],capture_output=True)
+        assert result.returncode != 0 and result.stderr, text
+
+    reject('0 absent.vtu\n')
+    reject('0 -\n0 -\n')
+    reject('0 - extra\n')
+    reject('0 -\n','--motion',manifest)
+    (folder/'short.xyz').write_text('1 2 3\n')
+    reject('0 short.xyz')
+    (folder/'flat.xyz').write_text('0 0 0\n'*8)
+    reject('0 flat.xyz')
+    (folder/'nan.xyz').write_text('nan 0 0\n'*8)
+    reject('0 nan.xyz')
+    doc = ET.parse(shape[0])
+    connectivity = doc.find('.//Cells/DataArray')
+    indices = connectivity.text.split()
+    indices[0],indices[1] = indices[1],indices[0]
+    connectivity.text = ' '.join(indices)
+    doc.write(folder/'mismatch.vtu')
+    reject('0 mismatch.vtu')
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as temp:
+        run(Path(temp))

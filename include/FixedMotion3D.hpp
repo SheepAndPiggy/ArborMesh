@@ -10,6 +10,7 @@ namespace mesh3d { struct DeviceMesh3D; }
 namespace octree {
 class LocalPartition;
 struct MotionSizing;
+class VertexMotion;
 struct ContactStats {
     std::size_t rays = 0;
     std::size_t reusedSelf = 0;
@@ -24,6 +25,16 @@ struct Pose3D {
     mesh::Vec3d axis{0,0,1};
     double radians = 0;
     mesh::Vec3d translation;
+};
+
+enum class VertexMemory { Host, Device };
+
+// Absolute wall coordinates in original point order, before the optional
+// rigid pose. The caller owns this storage for the duration of the call.
+struct VertexFrame3D {
+    std::span<const mesh::Vec3d> points;
+    Pose3D pose{};
+    VertexMemory memory = VertexMemory::Host;
 };
 
 struct MotionGrid3D {
@@ -46,6 +57,7 @@ public:
     IbmMotion3D(const MotionGrid3D& config, std::span<const mesh::Geometry> bodies, bool adaptive);
     OcTreeDeviceView updateDevice(const Pose3D& pose);
     OcTreeDeviceView updateBodies(std::span<const Pose3D> poses);
+    OcTreeDeviceView updateVertices(std::span<const VertexFrame3D> frames);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     mesh3d::DeviceMesh3D deviceMesh() const;
     const OcTreeData& tree() const;
@@ -54,6 +66,7 @@ public:
     ContactStats contactStats() const;
 
 private:
+    OcTreeDeviceView update(std::span<const Pose3D> poses, VertexMotion* vertices);
     MotionGrid3D config_;
     bool adaptive_;
     AdaptiveLayout3D layout_;
@@ -72,6 +85,7 @@ private:
     gpu::DeviceArray<unsigned> owners_;
     gpu::DeviceArray<rigid::Rigid> motions_;
     std::shared_ptr<MotionSizing> sizing_;
+    std::shared_ptr<VertexMotion> vertices_;
     feature::SizeFieldView currentField_{};
 };
 

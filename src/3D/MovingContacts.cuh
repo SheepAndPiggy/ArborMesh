@@ -2,6 +2,7 @@
 
 #include "SizeField.hpp"
 #include "SurfaceCurvature.hpp"
+#include <span>
 
 namespace feature::motion {
 // A rigid transform preserves the intrinsic first contact. Several incident
@@ -41,10 +42,14 @@ void update(surface::LbvhView posed, Segment* bodies, unsigned count, const Self
 
 struct Field {
     Field(surface::LbvhView reference, const std::vector<unsigned>& counts, const unsigned* owners,
-          const unsigned* sorted, double minimum, double maximum, const SizeFieldOptions& options);
-    SizeFieldView advance(surface::LbvhView posed, const int* parents, int* arrivals);
+          const unsigned* sorted, double minimum, double maximum, const SizeFieldOptions& options,
+          bool deforming);
+    SizeFieldView advance(surface::LbvhView posed, const int* parents, int* arrivals,
+                          std::span<const unsigned> changed);
+    void refresh(surface::LbvhView wall, std::span<const unsigned> changed);
     SizeFieldOptions options;
     double minimum, maximum;
+    std::vector<Segment> segments;
     gpu::DeviceArray<FaceAdjacency> adjacency;
     gpu::DeviceArray<Self> intrinsic;
     gpu::DeviceArray<Segment> bodies;

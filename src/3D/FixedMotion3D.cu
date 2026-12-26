@@ -100,12 +100,14 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
     if (!bodies_ || !finite(cfg.seed)) throw std::invalid_argument("missing wall or invalid seed");
     mesh::Geometry merged;
     local_ = std::make_shared<LocalPartition>();
+    vertices_=std::make_shared<VertexMotion>();
     if (cfg.sizing) sizing_=std::make_shared<MotionSizing>();
     std::vector<unsigned> owners;
     for (unsigned i=0; i<bodies_; ++i) {
         const auto& wall = bodies[i];
         if (wall.triangles.empty()) throw std::invalid_argument("empty IBM body");
         local_->addBody(wall);
+        vertices_->addBody(wall);
         if (sizing_) sizing_->counts.push_back(wall.triangles.size());
         if (bodies_ == 1) break;
         if (wall.positions.size() > UINT32_MAX-merged.positions.size()) throw std::length_error("too many wall points");
@@ -140,26 +142,44 @@ OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose) {
 }
 
 OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
+    vertices_->invalidate();
+    return update(poses,nullptr);
+}
+
+OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> frames) {
+    vertices_->load(frames,config_.sizing.has_value());
+    auto result=update(vertices_->poses,vertices_.get());
+    vertices_->accept();
+    return result;
+}
+
+OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion* vertices) {
     const auto move = prepare(poses,bodies_,motions_);
     currentField_ = {};
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
     moveWall<<<blocks(bvh.triangleCount),threads>>>(bvh, move, config_.envelope, posed_.data(), invalid_.data(),
-        poses.size()>1 ? motions_.data() : nullptr,owners_.data(),reference_.sortedTriangleIds().data());
+        poses.size()>1 ? motions_.data() : nullptr,owners_.data(),reference_.sortedTriangleIds().data(),
+        vertices ? vertices->view() : VertexView{});
     gpu::check(cudaGetLastError(), "move IBM wall");
     bvh.triangles = posed_.data();
     bvh.boxes = boxes_.data();
     surface::refitTriangles(bvh, parents_.data(), arrivals_.data(), boxes_.data());
-    if (invalid_.download().front()) throw std::invalid_argument("wall left motion envelope");
+    const auto invalid=invalid_.download().front();
+    if (invalid&1) throw std::invalid_argument("wall left motion envelope");
+    if (invalid&2) throw std::invalid_argument("degenerate deformed IBM triangle");
     if (sizing_) currentField_=sizing_->update(config_,tree_.grid(),reference_,bvh,owners_.data(),
-                                              poses.size()==1,parents_.data(),arrivals_.data());
+                                              poses.size()==1,parents_.data(),arrivals_.data(),
+                                              vertices ? std::span<const unsigned>(vertices->changed)
+                                                       : std::span<const unsigned>{});
     if (adaptive_) {
         neighborsValid_=false;
         if (config_.sizing) {
             layout_.fitField(tree_,currentField_,config_.level,config_.layers);
         } else layout_.update(tree_,bvh,config_.level,config_.layers);
     }
-    const auto graph=local_->build(tree_,config_,poses,!adaptive_);
+    const auto graph=local_->build(tree_,config_,poses,!adaptive_,
+        vertices ? std::span<const surface::BoxD>(vertices->bounds) : std::span<const surface::BoxD>{});
     const auto n=tree_.leafCount();
     tree_.zones_.resizeDiscard(n);
     if (graph.count) {

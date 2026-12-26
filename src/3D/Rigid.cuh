@@ -1,5 +1,7 @@
 #pragma once
 #include "FixedMotion3D.hpp"
+#include "VertexMotion.cuh"
+#include <cfloat>
 #include <cmath>
 #include <stdexcept>
 
@@ -58,15 +60,37 @@ inline Rigid prepare(std::span<const Pose3D> poses, std::size_t count, gpu::Devi
     return transforms.front();
 }
 
+__device__ inline bool validTriangle(const surface::TriangleD& tri) {
+    double u[3], v[3], scale=0;
+    for (int a=0;a<3;++a) {
+        u[a]=tri.v[1][a]-tri.v[0][a];
+        v[a]=tri.v[2][a]-tri.v[0][a];
+        scale=fmax(scale,fmax(fabs(u[a]),fabs(v[a])));
+    }
+    if (!(scale>0 && isfinite(scale))) return false;
+    for (int a=0;a<3;++a) { u[a]/=scale; v[a]/=scale; }
+    double area=0;
+    for (int a=0;a<3;++a) {
+        const int b=(a+1)%3,c=(a+2)%3;
+        const double d=u[b]*v[c]-u[c]*v[b];
+        area+=d*d;
+    }
+    return area>(32*DBL_EPSILON)*(32*DBL_EPSILON);
+}
+
 __global__ static void moveWall(surface::LbvhView reference, Rigid common, Domain limits,
                          surface::TriangleD* posed, unsigned* invalid,
-                         const Rigid* poses, const unsigned* owners, const unsigned* sorted) {
+                         const Rigid* poses, const unsigned* owners, const unsigned* sorted,
+                         VertexView vertices = {}) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= reference.triangleCount) return;
     const auto pose = poses ? poses[owners[sorted[i]]] : common;
+    const auto face = vertices.points ? (vertices.wall ? vertices.wall[sorted[i]] : sorted[i]) : UINT32_MAX;
+    const auto tri = face==UINT32_MAX ? mesh::Triangle{} : vertices.triangles[face];
     for (int j = 0; j < 3; ++j) {
         const auto v = reference.triangles[i].v[j];
-        const auto q = pose({v[0],v[1],v[2]});
+        const auto q = pose(face==UINT32_MAX ? Vec3d{v[0],v[1],v[2]} :
+                            vertices.points[j==0 ? tri.v0 : j==1 ? tri.v1 : tri.v2]);
         if (!(q.x >= limits.min.x && q.y >= limits.min.y && q.z >= limits.min.z &&
               q.x <= limits.max.x && q.y <= limits.max.y && q.z <= limits.max.z)) {
             atomicOr(invalid, 1u);
@@ -75,6 +99,7 @@ __global__ static void moveWall(surface::LbvhView reference, Rigid common, Domai
         posed[i].v[j][1] = q.y;
         posed[i].v[j][2] = q.z;
     }
+    if (face!=UINT32_MAX && !validTriangle(posed[i])) atomicOr(invalid,2u);
 }
 
 } // namespace octree::rigid

@@ -25,7 +25,7 @@ bool touch(const Brick& a, const Brick& b) {
     return true;
 }
 
-bool windows(const std::vector<BoxD>& bounds, const MotionGrid3D& cfg, const GridGeometry& grid,
+bool windows(std::span<const BoxD> bounds, const MotionGrid3D& cfg, const GridGeometry& grid,
              std::span<const Pose3D> poses, Windows& boxes) {
     if (bounds.size()>maxBricks) return false;
     const auto step = cellUnits(grid,cfg.level);
@@ -174,11 +174,14 @@ void LocalPartition::addBody(const mesh::Geometry& geometry, const mesh::Geometr
 }
 
 LocalGraph LocalPartition::build(OcTreeData& tree, const MotionGrid3D& cfg,
-                                 std::span<const Pose3D> poses, bool fixed) {
+                                 std::span<const Pose3D> poses, bool fixed,
+                                 std::span<const surface::BoxD> current) {
     graph={};
     const auto t=tree.deviceView();
     Windows boxes{};
-    if (!windows(bounds_,cfg,t.grid,poses,boxes)) return graph;
+    if (current.empty()) current=bounds_;
+    if (current.size()!=bounds_.size()) throw std::invalid_argument("motion bounds count mismatch");
+    if (!windows(current,cfg,t.grid,poses,boxes)) return graph;
     invalid_.resizeDiscard(1);
     invalid_.fillBytes(0);
     unsigned n=1;

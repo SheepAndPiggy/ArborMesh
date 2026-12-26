@@ -113,6 +113,9 @@ if(BUILD_TESTING)
         add_test(NAME fixed_motion3d_test COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/motion3d.py $<TARGET_FILE:arbormesh3d>
             $<TARGET_FILE:pitch3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch3d.py $<TARGET_FILE:motion_field3d_test>)
+        add_test(NAME deforming_motion_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/deforming_motion.py $<TARGET_FILE:arbormesh3d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples)
         add_test(NAME pitch_flow2d COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/flow2d.py
             $<TARGET_FILE:pitch_flow2d> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch2d.py)
         add_test(NAME fixed_motion2d_test COMMAND ${Python3_EXECUTABLE}

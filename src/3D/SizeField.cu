@@ -116,41 +116,29 @@ SizeFieldView SizeField::view() const noexcept {
 
 motion::Field::Field(surface::LbvhView reference, const std::vector<unsigned>& counts,
                      const unsigned* owners, const unsigned* sorted, double hMin, double hMax,
-                     const SizeFieldOptions& settings)
+                     const SizeFieldOptions& settings, bool deforming)
     : options(settings), minimum(hMin), maximum(hMax) {
     if (!(minimum>0 && maximum>=minimum && std::isfinite(maximum)) ||
         !(options.gradation>1 && std::isfinite(options.gradation)) ||
-        !(options.layersPerGap>0 && std::isfinite(options.layersPerGap)) || !sorted || !owners)
+        !(options.layersPerGap>0 && std::isfinite(options.layersPerGap)) ||
+        (!deforming && (!sorted || !owners)))
         throw std::invalid_argument("invalid motion field parameters");
     const unsigned n=reference.triangleCount;
     curvature.resizeDiscard(3ull*n);
     adjacency.resizeDiscard(n);
-    std::vector<Segment> segments;
     unsigned first=0;
-    {
-        gpu::DeviceArray<unsigned char> edges;
-        // Weld and measure within each body. Reference copies of the same
-        // part are allowed to coincide before their independent transforms.
-        for (unsigned size:counts) {
-            if (!size || size>n-first) throw std::invalid_argument("invalid sizing body range");
-            auto part=reference;
-            part.triangles+=first;
-            part.triangleCount=size;
-            edges.resizeDiscard(size);
-            computeCurvature(part,options.sharpAngleDegrees,options.pointsPerCircle,hMin,hMax,
-                curvature.data()+3ull*first,edges.data(),adjacency.data()+first);
-            if (first) {
-                translateNeighbors<<<(size+threads-1)/threads,threads>>>(adjacency.data(),first,size);
-                gpu::check(cudaGetLastError(),"translate body adjacency");
-            }
-            segments.push_back({first,first+size});
-            first+=size;
-        }
+    for (unsigned size:counts) {
+        if (!size || size>n-first) throw std::invalid_argument("invalid sizing body range");
+        segments.push_back({first,first+size});
+        first+=size;
     }
     if (first!=n) throw std::invalid_argument("missing sizing body range");
-    bodies.upload(segments);
-    intrinsic.resizeDiscard(2ull*n);
-    prepare(reference,bodies.data(),bodies.size(),owners,sorted,intrinsic.data());
+    if (!deforming) {
+        refresh(reference,{});
+        bodies.upload(segments);
+        intrinsic.resizeDiscard(2ull*n);
+        prepare(reference,bodies.data(),bodies.size(),owners,sorted,intrinsic.data());
+    }
     witness.resizeDiscard(2ull*n);
     witness.fillBytes(0xff);
     gap.resizeDiscard(n);
@@ -158,8 +146,29 @@ motion::Field::Field(surface::LbvhView reference, const std::vector<unsigned>& c
     counters.resizeDiscard(3);
 }
 
-SizeFieldView motion::Field::advance(surface::LbvhView posed, const int* parents, int* arrivals) {
+void motion::Field::refresh(surface::LbvhView wall, std::span<const unsigned> changed) {
+    gpu::DeviceArray<unsigned char> edges;
+    // Weld within each body, including when reference copies coincide.
+    for (std::size_t i=0;i<segments.size();++i) {
+        if (!changed.empty() && !changed[i]) continue;
+        const auto first=segments[i].begin, size=segments[i].end-first;
+        auto part=wall;
+        part.triangles+=first;
+        part.triangleCount=size;
+        edges.resizeDiscard(size);
+        computeCurvature(part,options.sharpAngleDegrees,options.pointsPerCircle,minimum,maximum,
+            curvature.data()+3ull*first,edges.data(),adjacency.data()+first);
+        if (first) {
+            translateNeighbors<<<(size+threads-1)/threads,threads>>>(adjacency.data(),first,size);
+            gpu::check(cudaGetLastError(),"translate body adjacency");
+        }
+    }
+}
+
+SizeFieldView motion::Field::advance(surface::LbvhView posed, const int* parents, int* arrivals,
+                                     std::span<const unsigned> changed) {
     const unsigned n=posed.triangleCount, blocks=(n+threads-1)/threads;
+    if (!changed.empty()) refresh(posed,changed);
     counters.fillBytes(0);
     // Clear both ends of every constraint each frame: a separating pair
     // must be able to release a smaller target on either witness.

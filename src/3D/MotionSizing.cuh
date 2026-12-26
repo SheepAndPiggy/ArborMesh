@@ -14,14 +14,18 @@ struct MotionSizing {
 
     feature::SizeFieldView update(const MotionGrid3D& cfg, const GridGeometry& grid,
             const surface::SurfaceData& reference, surface::LbvhView posed,
-            const unsigned* owners, bool together, const int* parent, int* arrivals) {
+            const unsigned* owners, bool together, const int* parent, int* arrivals,
+            std::span<const unsigned> changed = {}) {
         const auto bulk = grid.maxRootSize();
         const auto minimum=std::ldexp(bulk,1-int(cfg.level));
-        if (!together) {
+        const bool deforming=!changed.empty();
+        if (!together || deforming) {
             common.reset();
-            if (!independent) independent.emplace(reference.view(),counts,owners,
-                reference.sortedTriangleIds().data(),minimum,bulk,*cfg.sizing);
-            return independent->advance(posed,parent,arrivals);
+            if (!independent || independent->intrinsic.empty()!=deforming) {
+                independent.emplace(reference.view(),counts,owners,reference.sortedTriangleIds().data(),
+                                    minimum,bulk,*cfg.sizing,deforming);
+            }
+            return independent->advance(posed,parent,arrivals,changed);
         }
         independent.reset();
         if (!common) common.emplace(reference,minimum,bulk,*cfg.sizing);
@@ -33,7 +37,7 @@ struct MotionSizing {
     ContactStats stats() const {
         if (!independent) return {};
         const auto values=independent->counters.download();
-        return {independent->intrinsic.size(),values[0],values[1],values[2]};
+        return {independent->witness.size(),values[0],values[1],values[2]};
     }
 };
 

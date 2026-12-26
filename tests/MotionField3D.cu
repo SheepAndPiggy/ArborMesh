@@ -62,6 +62,49 @@ void gapTest() {
     }
 }
 
+void vertexInput() {
+    mesh::Geometry patch;
+    patch.positions={{0,0,0},{.7,0,0},{0,.7,0},{.1,.1,.7}};
+    patch.triangles={{0,2,1},{0,1,3},{1,2,3},{2,0,3}};
+    MotionGrid3D cfg{{{-2,-2,-2},{2,2,2}},{1,1,1},{-1.7,-1.7,-1.7},5,
+                     {{-1.5,-1.5,-1.5},{1.5,1.5,1.5}},2,feature::SizeFieldOptions{20,4,1.6,45}};
+    for (bool adaptive : {false,true}) {
+        IbmMotion3D motion(cfg,patch,adaptive);
+        gpu::DeviceArray<mesh::Vec3d> input;
+        const Pose3D pose{{.25,0,0},{1,2,3},.19,{.08,.06,-.15}};
+        for (double x : {.25,-.35,-.35,.1}) {
+            auto geometry=patch;
+            geometry.positions[3].x=x;
+            geometry.positions[2].z=x*x;
+            input.upload(geometry.positions);
+            const VertexFrame3D frame{{input.data(),input.size()},pose,VertexMemory::Device};
+            motion.updateVertices({&frame,1});
+            const auto active=motion.tree().download();
+            const feature::SizeField cold(motion.sizeField().bvh,1./16,1,*cfg.sizing);
+            const auto u=evaluate(motion.sizeField(),motion.tree()), v=evaluate(cold.view(),motion.tree());
+            for (std::size_t i=0;i<u.size();++i)
+                check(std::abs(u[i]-v[i])<1.e-10,"deformed field mismatch");
+            transform(geometry,pose);
+            IbmMotion3D fresh(cfg,geometry,adaptive);
+            fresh.updateDevice({});
+            const auto ref=fresh.tree().download();
+            check(active.codes==ref.codes && active.levels==ref.levels && active.zones==ref.zones,
+                  "deformed mesh mismatch");
+        }
+        auto bad=patch.positions;
+        bad[1]=bad[2];
+        const VertexFrame3D invalid{bad};
+        bool rejected=false;
+        try { motion.updateVertices({&invalid,1}); } catch (const std::invalid_argument&) { rejected=true; }
+        check(rejected,"degenerate triangle accepted");
+        motion.updateDevice({});
+        const auto ref=motion.tree().download();
+        const VertexFrame3D restore{patch.positions};
+        motion.updateVertices({&restore,1});
+        check(motion.tree().download().zones==ref.zones,"stale deformed geometry after rigid frame");
+    }
+}
+
 void changingCompetitor() {
     mesh::Geometry panel;
     panel.positions={{-.4,-.4,0},{.4,-.4,0},{0,.8,0}};
@@ -144,6 +187,7 @@ int main(int argc, char** argv) {
     try {
         gapTest();
         changingCompetitor();
+        vertexInput();
         if (argc==4) {
             const auto level = std::stoul(argv[2]), steps = std::stoul(argv[3]);
             check(level>0 && level<=22 && steps>0 && steps<UINT32_MAX,"invalid pitch settings");

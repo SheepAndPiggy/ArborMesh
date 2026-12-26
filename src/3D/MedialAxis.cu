@@ -580,10 +580,12 @@ __global__ void movingKernel(surface::LbvhView bvh, const motion::Segment* bodie
         witnesses[i]=-1;
         return;
     }
-    const auto cached=records[i];
+    // A changed shape has no invariant self-contact radius. The previous
+    // witness may still bound the new search after exact reevaluation.
+    const auto cached=records ? records[i] : motion::Self{};
     Winner best{CUDART_INF};
     for (int j=0;j<cached.count;++j) best.consider(bvh,cached.faces[j],frame);
-    const bool reuse=wellResolved(bvh.triangles[face],frame) &&
+    const bool reuse=records && wellResolved(bvh.triangles[face],frame) &&
                      (cached.count==0 || (cached.count>0 && best.face>=0 &&
                      fabs(best.radius-cached.radius)<=1.e-9*cached.radius));
     if (reuse) atomicAdd(counts,1u);
@@ -653,7 +655,7 @@ void motion::prepare(surface::LbvhView reference, Segment* bodies, unsigned coun
 void motion::update(surface::LbvhView posed, Segment* bodies, unsigned count, const Self* intrinsic,
                     int* witness, const FaceAdjacency* adjacency, double sharpAngle, Limits limits,
                     unsigned* counters) {
-    if (count<=16) {
+    if (count && count<=16) {
         bodyBounds<<<count,128>>>(posed,bodies);
         gpu::check(cudaGetLastError(),"refit body bounds");
     }
