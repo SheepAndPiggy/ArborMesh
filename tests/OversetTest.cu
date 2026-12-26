@@ -189,7 +189,7 @@ void verifyWarpedTop() {
             if (p.z == 0.85) p.z += 0.1 * p.x * p.y / (0.85*0.85);
         }
     }
-    block.top.metadata.quad_starts = {2};
+    block.top.metadata.quad_starts.push_back(2);
     for (bool reverse : {false, true}) {
         if (reverse) {
             block.top.geometry.triangles[2] = {5,7,6};

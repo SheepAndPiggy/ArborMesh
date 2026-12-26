@@ -9,6 +9,7 @@ ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性�
 | 从闭合轮廓生成二维四边形网格 | [`arbormesh2d`](#二维-ibm) | VTU、Tecplot DAT、中轴 VTP、诊断 CSV |
 | 组合二维近壁网格和四叉树背景 | [`arbormesh2d`](#二维-overset) | VTU、双向插值 CSV、Tecplot DAT |
 | 从 STL 或 VTU 物面生成三维六面体网格 | [`arbormesh3d`](#三维-ibm) | VTU、分区、切片、Tecplot DAT |
+| 在固定三维 IBM 背景上更新刚体运动 | [`arbormesh3d --motion`](#三维-ibm-固定背景动网格) | ParaView PVD 和逐帧 VTU |
 | 将近壁体网格与自适应背景网格组合 | [`arbormesh3d --near-wall … --near-wall-top …`](#三维静态-overset) | 组合 VTU、分块 VTU、Tecplot DAT |
 | 从 Tecplot 体数据提取等值面 | [`arbormesh_iso`](#提取等值面) | STL 或 VTU 三角面 |
 | 生成 Foundation 网格和求解点壁距 | [`arbormesh3d --dmh` 与 `arbormesh_dmh_dat`](#foundation-导出) | DMH、原生 DMH.DAT，需另备 SDK |
@@ -172,6 +173,25 @@ python3 examples/pitch2d.py pitch --steps 64
 | `--dat` | 需种子点。额外输出 Tecplot ASCII `FEBRICK` 体网格。 |
 | `--wall-distance` | 需种子点。与 `--parts` 或 `--dat` 配合保存顶点壁距。完整 VTU 和切片包含 `level`、`surface`，分区后还有 `zone`。 |
 | `--iso 数值` | 需 `--wall-distance`。提取该壁距等值面，结果非空时生成 `_iso.stl`。 |
+
+## 三维 IBM 固定背景动网格
+
+下例生成有限展长的 NACA 0012 机翼，绕四分之一弦长处的展向轴俯仰 ±10°。一个周期含 65 帧，计算每一帧并保存其中 9 帧。
+
+```bash
+python3 examples/pitch3d.py pitch3d
+./build/arbormesh3d --surface pitch3d/wing.vtu \
+  --domain -1 -1 -1 2 1 1 --root .5 .5 .5 --seed -.9 -.9 -.9 \
+  --level 7 --cut-layers 2 --motion pitch3d/poses.txt \
+  --pivot .25 0 0 --axis 0 0 1 --export-every 8 --out pitch3d/frames
+```
+
+在 ParaView 中打开 `pitch3d/frames/motion.pvd`，按 `zone` 着色，用 Threshold 选择 1 查看 CUT 层。输出目录应为新目录或空目录。
+
+- `--motion` 每行填写 `时间 角度(度) tx ty tz`，时间严格递增，支持空行和 `#` 注释。每帧从原始坐标按右手规则旋转后平移。
+- `--pivot` 为旋转中心，默认原点。`--axis` 为非零旋转轴方向，默认正 z 轴。`--export-every N` 默认 1，始终保存首尾帧。
+- 需要一个始终位于目标流体内的 `--seed`。所有姿态应严格位于计算域内部。程序预加密整个运动范围和邻居层，随后固定单元编号和层级，只更新物面和分区。运动范围较大时会占用更多显存。
+- 此模式只接受三维 IBM 的完整 VTU 输出，暂不叠加尺寸场、额外区域、壁距、DMH 或 OverSet。无 `--motion` 时沿用静态流程。参见 [GPU 接口和逐帧对照](docs/fixed-motion-3d.md)。
 
 ## 尺寸场与局部加密
 

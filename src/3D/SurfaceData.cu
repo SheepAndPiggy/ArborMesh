@@ -1,4 +1,5 @@
 #include "SurfaceData.hpp"
+#include "Refit.cuh"
 
 #include "Morton.hpp"
 
@@ -393,6 +394,18 @@ std::vector<TriangleD> toTriangles(const mesh::Geometry& geometry) {
 }
 
 }  // namespace
+
+void refitTriangles(LbvhView posed, const int* parents, int* arrivals, BoxF* boxes) {
+    const auto n = posed.triangleCount;
+    computeLeafBoxes<<<blocksFor(n), kBlockSize>>>(posed.triangles, n, boxes);
+    checkLaunch("compute posed triangle boxes");
+    if (n > 1) {
+        gpu::check(cudaMemset(arrivals, 0, (n-1)*sizeof(int)), "reset refit arrivals");
+        refitInternalBoxes<<<blocksFor(n), kBlockSize>>>(
+            parents, posed.left, posed.right, arrivals, n, boxes);
+        checkLaunch("refit posed hierarchy");
+    }
+}
 
 BoxTree::BoxTree(const std::vector<BoxD>& bounds) {
     if (bounds.empty() || bounds.size() > std::numeric_limits<int>::max() / 2) {

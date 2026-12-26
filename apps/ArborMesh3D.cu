@@ -44,6 +44,7 @@
 #include "TecplotDat.hpp"
 #include "WallDistance.hpp"
 #include "MedialPointsWriter.hpp"
+#include "FixedMotion3D.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,6 +54,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <numbers>
+#include <sstream>
 #include <iostream>
 #include <limits>
 #include <optional>
@@ -107,6 +112,9 @@ void row(const char* name, double seconds, const std::string& detail = "") {
 }
 
 struct Options {
+    std::string motion;
+    mesh::Vec3d pivot, axis{0,0,1};
+    unsigned exportEvery = 1;
     std::string surfacePath;
     bool surfaceVtu = false;
     std::vector<overset::BlockFiles> blocks;
@@ -150,6 +158,8 @@ struct Options {
         "          [--region-mesh <file> L surface|volume]\n"
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
+        "          [--motion poses.txt [--pivot x y z] [--axis x y z] [--export-every N]]\n"
+        "          fixed IBM motion needs --seed and a new or empty --out directory\n"
         "          [--medial-points path.vtp]  export retained medial points and sizes (requires --feature-size)\n"
         "          [--wall-distance] [--dat] [--iso <value>]\n"
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
@@ -167,6 +177,7 @@ Options parse(int argc, char** argv) {
     Options o;
     std::optional<std::string> nearWall, top;
     bool oversetOptions = false;
+    bool motionOptions = false;
     bool hasSizingParameter = false;
     bool hasDomain = false;
     bool hasRoot = false;
@@ -213,6 +224,22 @@ Options parse(int argc, char** argv) {
             if (!o.surfacePath.empty()) throw std::invalid_argument("specify only one surface input");
             o.surfacePath = argv[++i];
             o.surfaceVtu = key == "--surface";
+        } else if (key == "--motion") {
+            need(1);
+            o.motion = argv[++i];
+            if (o.motion.empty()) throw std::invalid_argument("empty --motion path");
+        } else if (key == "--pivot" || key == "--axis") {
+            need(3);
+            motionOptions = true;
+            const mesh::Vec3d value{number(),number(),number()};
+            if (key == "--pivot") o.pivot = value;
+            else o.axis = value;
+        } else if (key == "--export-every") {
+            need(1);
+            motionOptions = true;
+            const auto step = integer();
+            if (step < 1) throw std::invalid_argument("--export-every must be positive");
+            o.exportEvery = step;
         } else if (key == "--near-wall" || key == "--near-wall-top") {
             need(1);
             auto& target = key == "--near-wall" ? nearWall : top;
@@ -330,6 +357,12 @@ Options parse(int argc, char** argv) {
             throw std::invalid_argument("unknown option " + key);
         }
     }
+    if (motionOptions && o.motion.empty()) throw std::invalid_argument("motion options require --motion");
+    if (!o.motion.empty() && (!o.blocks.empty() || nearWall || top || o.seeds.size() != 1 ||
+        o.featureSizing || !o.regions.empty() || !o.full || o.parts || o.slice || o.wallDistance ||
+        o.dat || o.dmh || o.foundationVtu || o.iso)) {
+        throw std::invalid_argument("--motion supports fixed IBM with one --seed and full VTU output only");
+    }
     if (nearWall || top) {
         if (!o.blocks.empty() || o.surfacePath.empty() || !nearWall || nearWall->empty() ||
             !top || top->empty()) {
@@ -422,6 +455,66 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("--iso needs --wall-distance");
     }
     return o;
+}
+
+int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
+              const mesh::Geometry& geometry) {
+    namespace fs = std::filesystem;
+    std::ifstream input(o.motion);
+    if (!input) throw std::invalid_argument("cannot open motion file " + o.motion);
+    std::vector<double> times;
+    std::vector<octree::Pose3D> poses;
+    std::string line;
+    unsigned lineNo = 0;
+    while (std::getline(input, line)) {
+        ++lineNo;
+        std::istringstream fields(line.substr(0,line.find('#')));
+        if ((fields >> std::ws).eof()) continue;
+        mesh::Vec3d offset;
+        double t, deg;
+        std::string extra;
+        if (!(fields >> t >> deg >> offset.x >> offset.y >> offset.z) || fields >> extra ||
+            !std::isfinite(t) || (!times.empty() && t <= times.back())) {
+            throw std::invalid_argument("expected increasing time, degrees, tx ty tz at motion line " +
+                                        std::to_string(lineNo));
+        }
+        times.push_back(t);
+        poses.push_back({o.pivot,o.axis,deg*(std::numbers::pi/180),offset});
+    }
+    if (input.bad()) throw std::runtime_error("error reading motion file");
+    const fs::path dir(o.out);
+    const auto status = fs::symlink_status(dir);
+    if (fs::exists(status) && (!fs::is_directory(status) || !fs::is_empty(dir))) {
+        throw std::invalid_argument("motion --out must be a new or empty directory");
+    }
+    auto mark = Clock::now();
+    const octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),
+                                  octree::motionEnvelope(geometry,poses),o.cutLayers};
+    octree::FixedMotion3D motion(grid,geometry);
+    row("fixed IBM setup", lap(mark));
+    fs::create_directories(dir);
+    std::ofstream pvd(dir/"motion.pvd");
+    pvd.exceptions(std::ios::badbit | std::ios::failbit);
+    pvd << std::setprecision(17) << "<VTKFile type=\"Collection\" version=\"0.1\" "
+           "byte_order=\"LittleEndian\">\n<Collection>\n";
+    double updates = 0, exports = 0;
+    for (std::size_t i = 0; i < poses.size(); ++i) {
+        mark = Clock::now();
+        motion.updateDevice(poses[i]);
+        gpu::check(cudaDeviceSynchronize(), "complete fixed IBM frame");
+        updates += lap(mark);
+        if (i % o.exportEvery && i+1 != poses.size()) continue;
+        const auto file = "frame_" + std::to_string(i) + ".vtu";
+        octree::writeVtu((dir/file).string(), motion.tree());
+        pvd << "<DataSet timestep=\"" << times[i] << "\" part=\"0\" file=\"" << file << "\"/>\n";
+        exports += lap(mark);
+    }
+    pvd << "</Collection>\n</VTKFile>\n";
+    pvd.close();
+    row("fixed IBM GPU updates", updates, std::to_string(poses.size()) + " frames, " +
+        std::to_string(motion.tree().leafCount()) + " leaves");
+    row("motion VTU exports", exports);
+    return 0;
 }
 
 int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d& rootSize) {
@@ -542,6 +635,7 @@ int main(int argc, char** argv) {
         const mesh::MeshIR surfaceMesh = o.surfaceVtu
             ? mesh::readVtu(o.surfacePath) : mesh::readStl(o.surfacePath);
         const double tRead = lap(mark);
+        if (!o.motion.empty()) return runMotion(o, domain, rootSize, surfaceMesh.geometry);
 
         const surface::SurfaceData surfaceData(surfaceMesh);
         const double tLbvh = lap(mark);
