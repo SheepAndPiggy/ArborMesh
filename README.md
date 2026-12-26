@@ -244,6 +244,7 @@ python3 examples/pitch3d.py pitch3d
 | 选项 | 用法 |
 |---|---|
 | `--near-wall 体网格 --near-wall-top 外壳` | 配合 `--surface` 或 `--stl` 运行单物体 Full OverSet。 |
+| `--donors` | 为普通 VTU 附加 `前缀_donors.csv`。列为 `receiver,side,donor`，单元从 0 开始按组合 VTU 顺序编号。面编号沿用 Foundation 局部顺序，六面体依次为 z−、y−、x+、y+、x−、z+。每条记录为一个供体候选，同一接收面可有多个供体。无需 SDK，不受 DMH 的 128 关联上限约束。 |
 | `--overset-block 物面 体网格 外壳` | 每个物体写一次，替代单物体输入。多个物体共用背景树。 |
 | `--overset-config blocks.json` | 从 JSON 读取物体列表，需要编译时有 Boost.PropertyTree 头文件。路径相对于 JSON 所在目录。 |
 | `--seed x y z` | 选在需要保留的背景流体中，可重复指定以保留多个连通域。 |

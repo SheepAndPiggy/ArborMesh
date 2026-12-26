@@ -277,6 +277,10 @@ void verifyPartialFaces() {
     // Only the 0.25 x 0.25 patch moves the hole boundary out by one L5 cell.
     check(volume == 64 - 1.5*1.5*1.5 - 0.25*0.25*0.0625, "wrong mixed-face volume");
     check(times.partitions == 1 && top == 320 && bg.leaves.size() == 1456, "unexpected repartition");
+    const auto links = overset::connectivity(tree,bg,blocks);
+    check(std::count_if(links.begin(),links.end(),[&](auto link) {
+        return link.receiver.cell < bg.leaves.size() && link.donor < bg.leaves.size();
+    }) == 32, "native mixed-face links");
 #ifdef ARBORMESH_FOUNDATION_EXPORT
     char scratch[] = "/tmp/arbormesh-mixed.XXXXXX";
     check(mkdtemp(scratch) != nullptr, "temporary directory");
@@ -293,10 +297,18 @@ void verifyPartialFaces() {
     using Side = std::pair<DmxObjId,int>;
     std::map<Side, std::set<DmxObjId>> neighbors;
     std::set<Side> near;
+    const auto id = [&](unsigned i) {
+        return dmxGetCellId(i < bg.leaves.size() ? dmxGetMeshObjCuboid(mesh,i)
+                                                 : dmxGetMeshObjHexK1(mesh,i-bg.leaves.size()));
+    };
+    std::set<std::tuple<DmxObjId,int,DmxObjId>> native;
+    for (const auto& link : links) native.emplace(id(link.receiver.cell),link.receiver.side,id(link.donor));
+    check(native.size() == links.size(), "duplicate native links");
     for (long long i=0; i<dmxGetMeshObjOversetConnectivityNumber(mesh); ++i) {
         DmxObjId r, d;
         int side;
         dmxGetOversetConnectivityParam(dmxGetMeshObjOversetConnectivity(mesh, i), &r, &side, &d);
+        check(native.erase({r,side,d}) == 1, "DMH link missing from native output");
         if (!background.contains(r)) continue;
         if (background.contains(d)) {
             check(r != d && neighbors[{r,side}].insert(d).second, "duplicate or self link");
@@ -315,6 +327,7 @@ void verifyPartialFaces() {
             check(neighbors.at({d,opposite[side]}).contains(cell), "nonreciprocal background link");
     }
     check(coarse == 8 && neighbors.size() == 24, "missing mixed-face receivers");
+    check(native.empty(), "additional native links");
     for (long long i=0; i<dmxGetMeshObjNonConformalConnectivityNumber(mesh); ++i) {
         DmxObjId a, b;
         int s, t, position;

@@ -22,6 +22,11 @@ def test(work):
                        ('overset', ['--overset-config', examples/'blocks.json',
                                     '--co-resident-extra-level', '2'])]:
         run(standalone, args, mode)
+        if mode == 'overset':
+            run(standalone, args, 'native', '--donors')
+            assert (work/'native.vtu').read_bytes() == (work/'overset.vtu').read_bytes()
+            lines = (work/'native_donors.csv').read_text().splitlines()
+            assert lines[0] == 'receiver,side,donor' and len(lines) > 1
         failed = run(standalone, args, mode+'-bad', '--dmh', ok=False)
         assert b'Foundation' in failed.stderr
         if enabled == '0':

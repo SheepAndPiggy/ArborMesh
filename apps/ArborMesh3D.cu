@@ -148,6 +148,7 @@ struct Options {
     unsigned seamExtra = 4;
     bool foundationVtu = false;
     bool repairOverlap = false;
+    bool donors = false;
     int level = -1;
     bool featureSizing = false;
     feature::SizeFieldOptions sizing;
@@ -176,6 +177,7 @@ struct Options {
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
         "          or --overset-config blocks.json; --seed is mandatory for OverSet\n"
         "          [--co-resident-extra-level N] [--seam-extra-level N]\n"
+        "          [--donors]  add native OverSet receiver CSV alongside binary VTU\n"
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          --root <dx> <dy> <dz> --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
@@ -345,6 +347,8 @@ Options parse(int argc, char** argv) {
             o.slice = std::make_pair(axis, number());
         } else if (key == "--wall-distance") {
             o.wallDistance = true;
+        } else if (key == "--donors") {
+            o.donors = true;
         } else if (key == "--repair-overlap") {
             o.repairOverlap = true;
         } else if (key == "--dmh-out") {
@@ -410,6 +414,12 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("--repair-overlap requires Full OverSet and DMH output");
     }
     if (o.blocks.empty() && oversetOptions) throw std::invalid_argument("extra levels require OverSet");
+    if (o.donors && (o.blocks.empty() || o.dmh || o.foundationVtu || !o.full)) {
+        throw std::invalid_argument("--donors requires full binary OverSet VTU output");
+    }
+    if (o.donors && o.motion.empty() && std::filesystem::exists(o.out+"_donors.csv")) {
+        throw std::invalid_argument("donor CSV already exists");
+    }
     if (!o.blocks.empty()) {
         if (!o.seed) throw std::invalid_argument("Full OverSet requires --seed");
         if (o.slice || o.iso || (!o.full && !o.parts && !o.dat && !o.dmh && !o.foundationVtu)) {
@@ -664,6 +674,13 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     }
 #endif
     if (o.full) overset::writeVtu(o.out + ".vtu", bg, blocks);
+    if (o.donors) {
+        auto begin = Clock::now();
+        const auto links = overset::connectivity(tree,bg,blocks);
+        row("native donor search",lap(begin),std::to_string(links.size())+" links");
+        overset::writeConnections(o.out+"_donors.csv",links);
+        row("donor CSV",lap(begin));
+    }
 #ifdef ARBORMESH_FOUNDATION_EXPORT
     if (!o.dmhOut.empty()) {
         auto startDmh = Clock::now();

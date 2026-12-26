@@ -98,6 +98,11 @@ struct Connection {
     std::uint32_t donor;
 };
 
+// Native compact receiver links. No SDK dependency or DMH fan-in limit.
+std::vector<Connection> connectivity(const octree::OcTreeData& tree, const Background& bg,
+                                     const std::vector<Block>& blocks);
+void writeConnections(const std::filesystem::path& file, const std::vector<Connection>& links);
+
 std::vector<Connection> findDonors(const octree::OcTreeData& tree, const Background& bg,
                                    const std::vector<Block>& blocks, const std::vector<Face>& faces);
 
