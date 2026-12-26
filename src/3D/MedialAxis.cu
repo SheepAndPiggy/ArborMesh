@@ -223,7 +223,7 @@ __device__ bool separated(const TriangleD& tri, const Frame& frame, double r) {
     return true;
 }
 
-template<bool moving = false>
+template<bool moving = false, bool buildingCache = false>
 __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, Winner best,
                          int root=0, int omit=-1, unsigned* visits=nullptr) {
     int stack[surface::kLbvhStackSize];
@@ -235,7 +235,7 @@ __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, 
     const auto& global=bvh.boxes[0];
     const double extent=fmax(global.hi[0]-global.lo[0],
                         fmax(global.hi[1]-global.lo[1],global.hi[2]-global.lo[2]));
-    const bool seeded = moving && best.face>=0 && best.radius<extent*1.e7;
+    bool seeded = moving && best.face>=0 && best.radius<extent*1.e7;
     while (top > 0) {
         const int node = stack[--top];
         if (moving && (node==omit || outsideBall(bvh.boxes[node],frame,best.radius))) continue;
@@ -250,6 +250,11 @@ __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, 
             if (moving && visits) ++*visits;
             best.consider(bvh,leaf,frame);
             if (best.radius==0) break;
+            // A ray missing a previous witness can acquire a useful
+            // sphere during traversal. Keep near-first descent for the
+            // initial cache, where every direction starts without one.
+            if (moving && !buildingCache && !seeded && best.face>=0 && best.radius<extent*1.e7)
+                seeded=true;
         } else {
             const int left = bvh.left[node], right = bvh.right[node];
             if (seeded) {
@@ -562,7 +567,9 @@ __device__ unsigned supportDirections(surface::LbvhView tree, int root, int face
     for (int k=0;k<3;++k) span=fmax(span,double(box.hi[k])-box.lo[k]);
     const double guard=1.e-8*span;
     const double n[]={frame.n.x,frame.n.y,frame.n.z};
-    unsigned mask=sharedOnly|along;
+    // Bits 0..2 test projection along a triangle edge. Bits 4..6
+    // additionally test a constant coordinate normal to the plane.
+    unsigned mask=sharedOnly|along|(normal<<4);
     int stack[surface::kLbvhStackSize], top=0;
     stack[top++]=root;
     while (top && mask) {
@@ -582,6 +589,8 @@ __device__ unsigned supportDirections(surface::LbvhView tree, int root, int face
             for (const auto& v:tree.triangles[t].v) {
                 if (dot(frame.n,sub(load(v),frame.base)) < -guard) continue;
                 unsigned same=0;
+                for (int k=0;k<3;++k)
+                    if (v[k]==anchor.v[0][k]) same|=16u<<k;
                 for (const auto& a:anchor.v) {
                     const bool x=v[0]==a[0], y=v[1]==a[1], z=v[2]==a[2];
                     if (x && y && z) same|=sharedOnly;
@@ -591,7 +600,7 @@ __device__ unsigned supportDirections(surface::LbvhView tree, int root, int face
             }
         }
     }
-    return mask|normal;
+    return (mask&15u)|(mask>>4);
 }
 
 __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segment* bodies,
@@ -614,10 +623,20 @@ __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segme
         const int hint=previous[2u*face+blockIdx.y];
         if (unsigned(hint)>=first && unsigned(hint)<end) bound.consider(reference,hint,frame);
     }
-    const auto best=search<true>(reference,face,frame,bound,cached.root);
+    // A supporting projection also proves that no vertex is above the
+    // plane in this frame. Avoid a second, unbounded radius traversal.
+    if (bound.face<0) {
+        const auto directions=supportDirections(reference,cached.root,face,frame);
+        if (directions) {
+            cached.radius=CUDART_INF;
+            cached.plane={owner,directions};
+            return;
+        }
+    }
+    const auto best=search<true,true>(reference,face,frame,bound,cached.root);
     cached.radius=best.radius;
     if (best.face<0) {
-        cached.plane={owner,supportDirections(reference,cached.root,face,frame)};
+        cached.plane={owner,0};
         return;
     }
     if (!(best.radius>0)) {
@@ -637,7 +656,7 @@ __global__ void intrinsicKernel(surface::LbvhView reference, const motion::Segme
         if (other<0) {
             stack[top++]=reference.left[node];
             stack[top++]=reference.right[node];
-        } else if (unsigned(other)!=face) {
+        } else if (unsigned(other)!=face && !separated(reference.triangles[other],frame,reach)) {
             double chord;
             if (triangleRadius(reference.triangles[other],frame,chord)<=reach) {
                 if (cached.count==4) { cached.count=-1; return; }
