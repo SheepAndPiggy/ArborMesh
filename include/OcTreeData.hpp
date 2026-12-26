@@ -321,7 +321,7 @@ private:
                                     const struct LocalGraph* local);
     friend class IbmMotion3D;
     friend class AdaptiveLayout3D;
-    BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, bool afterField = false);
+    BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit = 0);
     void buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset);
 
     // Splits every leaf with split[i] != 0 into its eight children, keeping

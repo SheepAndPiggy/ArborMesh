@@ -77,11 +77,14 @@ __global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCod
 
 __global__ void initializeCutLevels(OcTreeDeviceView tree, surface::LbvhView bvh,
                                      std::uint8_t* flags, unsigned* targets,
-                                     std::uint8_t* split, std::uint8_t* fieldFront) {
+                                     std::uint8_t* split, std::uint8_t* fieldFront, Level fieldLimit) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
     split[i]=0;
-    if (fieldFront) fieldFront[i]=tree.flags[i]&LeafPending;
+    // Children emitted by layer repair already have exact surface flags.
+    // All still participate in balance below. Only children which can
+    // split again need another field query after the repair converges.
+    if (fieldFront) fieldFront[i]=(tree.flags[i]&LeafPending) && tree.levels[i]<fieldLimit;
     if (flags) {
         const bool cut = surface::boxIntersectsSurface(bvh, cellBox(tree.grid, tree.codes[i], tree.levels[i]));
         flags[i] = static_cast<std::uint8_t>((flags[i] & ~LeafSurface) | (cut ? LeafSurface : 0));
@@ -839,7 +842,7 @@ void AdaptiveLayout3D::fitField(OcTreeData& tree, const feature::SizeFieldView& 
         // Each field pass clears Pending as it checks a leaf. Layer repair
         // classifies its new children exactly, but only those children may
         // still need a field split. No other leaf changed within the frame.
-        while (tree.refineLayerView(field.bvh,layers,true).splitCount) {
+        while (tree.refineLayerView(field.bvh,layers,level).splitCount) {
             if (!tree.propagateBalance(field.bvh,&field,level,true).splitCount) break;
         }
     }
@@ -864,7 +867,8 @@ BalanceStats OcTreeData::refineCutLayers(const surface::SurfaceData& surface, un
     return refineLayerView(surface.view(),layers);
 }
 
-BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers, bool afterField) {
+BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit) {
+    const bool afterField=fieldLimit!=0;
     BalanceStats stats;
     stats.leafCount = leafCount();
     if (layers == 0 || leafCount() == 0) return stats;
@@ -879,7 +883,8 @@ BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers,
         auto* next=labels_.data();
         split_.resizeDiscard(n);
         initializeCutLevels<<<blocksFor(n),kBlockSize>>>(deviceView(),bvh,
-            afterField ? nullptr : flags_.data(),targets,split_.data(),afterField ? state_.data() : nullptr);
+            afterField ? nullptr : flags_.data(),targets,split_.data(),afterField ? state_.data() : nullptr,
+            fieldLimit);
         checkLaunch("initializeCutLevels");
         for (std::size_t layer=1;layer<std::min<std::size_t>(layers,n);++layer) {
             gpu::check(cudaMemcpy(next,targets,n*sizeof(unsigned),cudaMemcpyDeviceToDevice),
