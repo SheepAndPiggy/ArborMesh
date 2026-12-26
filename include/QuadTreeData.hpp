@@ -98,6 +98,7 @@ private:
     void refine(const mesh2d::SurfaceData& surface, Level level,
                 mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions);
     bool splitMarked();
+    void propagateLayers(const mesh2d::SurfaceData* surface, unsigned layers);
     GridGeometry grid_;
     gpu::DeviceArray<MortonCode> codes_, nextCodes_;
     gpu::DeviceArray<Level> levels_, nextLevels_;

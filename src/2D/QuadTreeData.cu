@@ -279,13 +279,18 @@ void QuadTreeData::refineRegions(const mesh2d::SurfaceData& surface, const std::
     refine(surface, 1, {}, regions);
 }
 void QuadTreeData::refineCutLayers(const mesh2d::SurfaceData& surface, unsigned layers) {
+    propagateLayers(&surface,layers);
+}
+void QuadTreeData::propagateLayers(const mesh2d::SurfaceData* surface, unsigned layers) {
     if (layers == 0) return;
     zonesValid_ = false;
     surfaceFlagsValid_ = false;
     gpu::DeviceArray<unsigned> targets, next;
     do {
         const auto n = codes_.size();
-        surfaceFlags<<<blocks(n), block>>>(deviceView(), surface.view(), flags_.data());
+        // Adaptive motion already has exact flags at the maximum depth.
+        // Only non-CUT leaves can split in that case, inheriting a zero flag.
+        if (surface) surfaceFlags<<<blocks(n), block>>>(deviceView(), surface->view(), flags_.data());
         targets.resizeDiscard(n);
         next.resizeDiscard(n);
         initializeCutLevels<<<blocks(n), block>>>(deviceView(), targets.data());

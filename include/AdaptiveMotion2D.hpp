@@ -1,6 +1,5 @@
 #pragma once
 #include "FixedMotion2D.hpp"
-#include <unordered_map>
 
 namespace mesh2d {
 struct AdaptiveStats {
@@ -8,7 +7,7 @@ struct AdaptiveStats {
     std::size_t reusedLinks = 0, cachedEdges = 0, searchedEdges = 0;
 };
 
-// Reference counts belong to spatial cells, never to transient array indices.
+// Adaptive Morton layout persists on the GPU between steps.
 class AdaptiveMotion2D {
 public:
     AdaptiveMotion2D(MotionGrid config, Geometry wall);
@@ -20,29 +19,24 @@ public:
     const std::vector<unsigned>& previousIds() const noexcept { return previous_; }
 private:
     using Code = quadtree::MortonCode;
-    struct Node { unsigned cuts = 0, splits = 0; };
-    struct Edit { Code code; unsigned level; };
     void initialize();
-    std::vector<Code> rasterize();
-    void adjust(unsigned level, unsigned x, unsigned y, int delta, bool cut);
-    void adapt(const std::vector<Code>& current);
-    void emit(Code code, unsigned level);
+    void adapt(const Pose2D& pose);
     void reconnect();
     void classify(quadtree::HostData& current);
     MotionGrid config_;
     Geometry reference_, boundary_;
     std::optional<OversetInput> blocks_, posed_;
     quadtree::QuadTreeData tree_;
-    quadtree::HostData base_, next_, layout_;
-    std::vector<std::unordered_map<Code,Node>> nodes_;
-    std::vector<Code> cuts_;
-    std::vector<Edit> edits_;
+    quadtree::HostData layout_;
+    std::vector<Code> roots_;
+    gpu::DeviceArray<unsigned long long> keys_;
+    gpu::DeviceArray<unsigned> bits_, descendants_, frontier_, counters_;
+    gpu::DeviceArray<std::uint8_t> scratch_, packed_;
     std::vector<unsigned> previous_, compact_;
     unsigned backgroundCount_ = 0;
-    std::vector<Segment> segments_;
+    unsigned hitCapacity_ = 0;
     gpu::DeviceArray<Segment> deviceSegments_;
-    gpu::DeviceArray<Code> hits_;
-    gpu::DeviceArray<unsigned> count_, neighbors_, parents_;
+    gpu::DeviceArray<unsigned> neighbors_, parents_;
     OversetMesh frame_;
     AdaptiveStats stats_;
 };
