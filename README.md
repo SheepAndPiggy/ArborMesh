@@ -265,6 +265,8 @@ IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式�
 
 固定和自适应背景自动按当前物体位置划分局部窗口。当窗口分离时，OverSet 多块可共用一次剩余区域判定。没有可靠的外部连通性保证时自动回退到全域检查。无需更改命令。只读取设备数组时使用 `deviceView()`，需要完整邻接时再调用 `deviceMesh()`。参见[双翼 L5、L7、L8 耗时、显存与复现实验](docs/local-partition-3d.md)。
 
+三维尺寸查询、子单元生成及 OverSet 供体采样和壁面归属优化自动生效。参见[双翼独立运动与弯扭变形的 L5–L8 对照](docs/motion-hotspots-3d.md)，其中分别列出每步更新、全体单元中心尺寸查询、峰值显存和结果校验。
+
 ## 三维 GPU 网格访问
 
 在三维 IBM 或 OverSet 运动对象更新完成后调用 `deviceMesh()`。CUDA 内核可直接按组合 VTU 的单元编号读取顶点、区域、跨层邻居、几何尺寸及按接收面组织的供体连接。无需先生成 VTU 或 DMH。参见[设备视图和可编译的 CUDA 示例](docs/device-mesh-3d.md)以及[双翼独立运动算例](docs/motion-fields-3d.md#复现双翼试算)。
