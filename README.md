@@ -191,7 +191,7 @@ python3 examples/pitch3d.py pitch3d
 - `--motion` 每行填写 `时间 角度(度) tx ty tz`，时间严格递增，支持空行和 `#` 注释。每帧从原始坐标按右手规则旋转后平移。
 - `--pivot` 为旋转中心，默认原点。`--axis` 为非零旋转轴方向，默认正 z 轴。`--export-every N` 默认 1，始终保存首尾帧。
 - 需要一个始终位于目标流体内的 `--seed`。所有姿态应严格位于计算域内部。程序预加密整个运动范围和邻居层，随后固定单元编号和层级，只更新物面和分区。运动范围较大时会占用更多显存。
-- 此模式只接受三维 IBM 的完整 VTU 输出，暂不叠加尺寸场、额外区域、壁距、DMH 或 OverSet。无 `--motion` 时沿用静态流程。参见 [GPU 接口和逐帧对照](docs/fixed-motion-3d.md)。
+- 此模式默认生成完整二进制 VTU，可按需追加 `--dmh-out 目录`。暂不叠加尺寸场、额外区域、壁距或 OverSet。无 `--motion` 时沿用静态流程。参见 [GPU 接口和逐帧对照](docs/fixed-motion-3d.md)。
 
 ## 尺寸场与局部加密
 
@@ -284,6 +284,10 @@ python3 examples/pitch3d.py pitch3d
 
 ## Foundation 导出
 
+网格生成、GPU 访问和默认的高速二进制 VTU 输出均不依赖 DMH。仅需要这些功能时，直接使用 `arbormesh3d` 即可。配置时加 `-DARBORMESH_ENABLE_DMH=OFF` 可明确禁用 SDK 检测。
+
+在普通三维命令上追加 `--dmh-out results/native` 和种子点，可复用同一次网格生成，额外写入 `results/native/mesh.dmh`，跳过 Foundation ASCII 文件。动网格只在选定的导出帧额外写入 `results/native/frame_N/mesh.dmh`。请使用独立的新目录或空目录。OverSet 的 `--repair-overlap` 只修改 DMH 输出副本，不改变普通 VTU。
+
 ### 构建 SDK 版本
 
 Foundation SDK 单独提供。将 `dmx_mesh_api.h` 和 `libDmxMeshAPI.so` 放入同一目录，运行以下命令时，将 `/path/to/sdk` 替换为该目录的绝对路径。CMake 也会自动检测 `third_party/dmxMeshAPI/`。导出使用 API 版本 9356。
@@ -295,6 +299,8 @@ cmake --build build-sdk -j 4
 ./build-sdk/arbormesh3d --help
 ./build-sdk/arbormesh_dmh_dat --help
 ```
+
+部署 DMH 功能时将同一构建的 `libarbormesh_foundation.so` 放在程序旁，并确保可找到 `libDmxMeshAPI.so`。主程序仅在显式请求 Foundation 输出时加载此模块。独立的 `arbormesh_dmh_dat` 工具仍需要这些库。
 
 ### 生成 DMH
 

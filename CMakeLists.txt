@@ -63,18 +63,22 @@ arbormesh_executable(arbormesh_iso apps/IsoSurface.cu)
 
 set(DMX_MESH_API_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dmxMeshAPI"
     CACHE PATH "Directory containing dmx_mesh_api.h and libDmxMeshAPI.so")
-if(EXISTS "${DMX_MESH_API_DIR}/dmx_mesh_api.h" AND EXISTS "${DMX_MESH_API_DIR}/libDmxMeshAPI.so")
+option(ARBORMESH_ENABLE_DMH "Build the optional Foundation exporter when the SDK is available" ON)
+if(ARBORMESH_ENABLE_DMH AND EXISTS "${DMX_MESH_API_DIR}/dmx_mesh_api.h" AND EXISTS "${DMX_MESH_API_DIR}/libDmxMeshAPI.so")
     add_library(DmxMeshAPI SHARED IMPORTED)
     set_target_properties(DmxMeshAPI PROPERTIES
         IMPORTED_LOCATION "${DMX_MESH_API_DIR}/libDmxMeshAPI.so"
         INTERFACE_INCLUDE_DIRECTORIES "${DMX_MESH_API_DIR}"
     )
-    add_library(arbormesh_foundation STATIC src/io/writer/ExportDmh.cu)
+    set_target_properties(arbormesh PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_library(arbormesh_foundation SHARED src/io/writer/ExportDmh.cu)
+    set_property(TARGET arbormesh_foundation APPEND PROPERTY BUILD_RPATH "$ORIGIN")
     target_link_libraries(arbormesh_foundation PUBLIC arbormesh DmxMeshAPI)
     target_compile_options(arbormesh_foundation PRIVATE -Xcompiler=-Wall,-Wextra)
 
     target_compile_definitions(arbormesh3d PRIVATE ARBORMESH_FOUNDATION_EXPORT)
-    target_link_libraries(arbormesh3d PRIVATE arbormesh_foundation)
+    add_dependencies(arbormesh3d arbormesh_foundation)
+    target_link_libraries(arbormesh3d PRIVATE ${CMAKE_DL_LIBS})
 
     arbormesh_executable(arbormesh_dmh_dat apps/DmhExportDat.cu)
     target_link_libraries(arbormesh_dmh_dat PRIVATE arbormesh_foundation)
@@ -92,6 +96,9 @@ if(BUILD_TESTING)
     arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME optional_dmh_test COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/optional_dmh.py $<TARGET_FILE:arbormesh3d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples $<TARGET_EXISTS:arbormesh_foundation>)
         add_test(NAME fixed_motion3d_test COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/motion3d.py $<TARGET_FILE:arbormesh3d>
             $<TARGET_FILE:pitch3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch3d.py)

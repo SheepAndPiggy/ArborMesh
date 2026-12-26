@@ -285,7 +285,8 @@ void publishDirectory(const std::filesystem::path& directory, Writer write) {
 }
 
 void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData& tree,
-               const mesh::Geometry& geometry, bool writeNative) {
+               const mesh::Geometry& geometry, bool writeNative, bool ascii) {
+    if (!ascii && !writeNative) throw std::invalid_argument("no requested IBM export");
     if (tree.leafCount() == 0 || !tree.hasZones()) {
         throw std::invalid_argument("DMH export requires a classified octree");
     }
@@ -299,7 +300,7 @@ void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData&
             addBackground(context, tree, volume.data(), cells, nullptr, holes);
             writeContext(context, staging / "mesh.dmh");
         }
-        writeAsciiParts(staging, volume, geometry);
+        if (ascii) writeAsciiParts(staging, volume, geometry);
     });
 }
 
@@ -311,7 +312,8 @@ void exportDmh(const std::filesystem::path& directory, const octree::OcTreeData&
 void overset::exportFoundation(const std::filesystem::path& directory,
                                const octree::OcTreeData& tree, const Background& bg,
                                const std::vector<Block>& blocks, bool native,
-                               bool repairOverlap, Timings* timings) {
+                               bool repairOverlap, Timings* timings, bool ascii) {
+    if (!ascii && !native) throw std::invalid_argument("no requested OverSet export");
     Timings scratch;
     auto& times = timings ? *timings : scratch;
     foundation::publishDirectory(directory, [&](const std::filesystem::path& staging) {
@@ -334,6 +336,7 @@ void overset::exportFoundation(const std::filesystem::path& directory,
             }
             retry.record(times.topology);
         }
+        if (!ascii) return;
         StageClock clock;
         writeVtu(staging / "FluidZone.vtu", bg, repaired.empty() ? blocks : repaired, true);
         for (int face = 0; face < mesh::kDomainBoundaryCount; ++face) {
@@ -349,3 +352,7 @@ void overset::exportFoundation(const std::filesystem::path& directory,
         clock.record(times.vtu);
     });
 }
+
+// The CLI loads this matched-build adapter only on explicit request.
+extern "C" auto arborIbmWriterV1() { return &foundation::exportDmh; }
+extern "C" auto arborOversetWriterV1() { return &overset::exportFoundation; }

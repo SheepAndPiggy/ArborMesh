@@ -1,0 +1,52 @@
+"""Check that the normal executable, VTU layout and motion do not depend on the SDK."""
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def test(work):
+    app, examples, enabled = sys.argv[1:]
+    examples = Path(examples)
+    standalone = shutil.copy2(app, work/'arbormesh3d')
+    common = '--domain -3 -2 -2 3 2 2 --root 1 1 1 --level 5 --seed -2.8 1.8 1.8'.split()
+
+    def run(binary, args, name, *more, ok=True):
+        p = subprocess.run([binary, *args, *common, '--out', work/name, *more], capture_output=True)
+        if ok != (p.returncode == 0):
+            raise RuntimeError(str(p.args) + p.stderr.decode())
+        return p
+
+    for mode, args in [('ibm', ['--surface', examples/'wall.vtu']),
+                       ('overset', ['--overset-config', examples/'blocks.json',
+                                    '--co-resident-extra-level', '2'])]:
+        run(standalone, args, mode)
+        failed = run(standalone, args, mode+'-bad', '--dmh', ok=False)
+        assert b'Foundation' in failed.stderr
+        if enabled == '0':
+            run(app, args, mode+'-bad', '--dmh-out', work/'absent', ok=False)
+            continue
+        directory = work/(mode+'-extra')
+        run(app, args, mode+'-dual', '--dmh-out', directory)
+        assert (work/(mode+'.vtu')).read_bytes() == (work/(mode+'-dual.vtu')).read_bytes()
+        assert list(directory.iterdir()) == [directory/'mesh.dmh']
+        assert (directory/'mesh.dmh').stat().st_size > 0
+        run(app, args, mode+'-old', '--dmh')
+        assert (work/(mode+'-old')/'FluidZone.vtu').exists()
+        assert (work/(mode+'-old')/'mesh.dmh').exists()
+        run(app, args, mode+'-bad', '--dmh-out', directory, ok=False)
+
+    poses = work/'poses.txt'
+    poses.write_text('0 0 0 0 0\n1 5 0 0 0\n')
+    args = ['--surface', examples/'wall.vtu', '--motion', poses]
+    run(standalone, args, 'frames')
+    if enabled == '1':
+        run(app, args, 'dual', '--dmh-out', work/'extra')
+        for i in range(2):
+            assert (work/'extra'/f'frame_{i}'/'mesh.dmh').stat().st_size > 0
+            assert (work/'frames'/f'frame_{i}.vtu').read_bytes() == (work/'dual'/f'frame_{i}.vtu').read_bytes()
+
+
+with tempfile.TemporaryDirectory() as directory:
+    test(Path(directory))

@@ -103,7 +103,7 @@ std::vector<Connection> findDonors(const octree::OcTreeData& tree, const Backgro
 
 void exportFoundation(const std::filesystem::path& directory, const octree::OcTreeData& tree,
                       const Background& bg, const std::vector<Block>& blocks, bool native,
-                      bool repairOverlap = false, Timings* timings = nullptr);
+                      bool repairOverlap = false, Timings* timings = nullptr, bool ascii = true);
 
 // Optional Foundation target. Writes into an already allocated staging directory.
 void writeDmh(const std::filesystem::path& file, const octree::OcTreeData& tree,

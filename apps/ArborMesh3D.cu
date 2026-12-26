@@ -27,6 +27,7 @@
 
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
 #include "ExportDmh.hpp"
+#include <dlfcn.h>
 #endif
 
 #include "OcTreeData.hpp"
@@ -68,6 +69,29 @@
 namespace {
 
 using Clock = std::chrono::steady_clock;
+
+#ifdef ARBORMESH_FOUNDATION_EXPORT
+template<class Writer>
+Writer loadWriter(const char* symbol) {
+    // Keep loaded for the process lifetime, including CUDA shutdown.
+    const auto path = std::filesystem::read_symlink("/proc/self/exe").parent_path() /
+                      "libarbormesh_foundation.so";
+    auto* handle = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (!handle) throw std::runtime_error(std::string("cannot load optional Foundation exporter: ") + dlerror());
+    auto factory = reinterpret_cast<Writer(*)()>(dlsym(handle, symbol));
+    if (!factory) throw std::runtime_error("incompatible Foundation exporter, install the matching build");
+    return factory();
+}
+
+auto ibmWriter() {
+    static const auto writer = loadWriter<decltype(&foundation::exportDmh)>("arborIbmWriterV1");
+    return writer;
+}
+auto oversetWriter() {
+    static const auto writer = loadWriter<decltype(&overset::exportFoundation)>("arborOversetWriterV1");
+    return writer;
+}
+#endif
 
 __global__ void sampleMedialSizes(feature::SizeFieldView field, const double* centers,
                                   std::size_t count, double* sizes) {
@@ -139,6 +163,7 @@ struct Options {
     bool wallDistance = false;
     bool dat = false;
     bool dmh = false;
+    std::string dmhOut;
     std::optional<double> iso;
 };
 
@@ -164,6 +189,7 @@ struct Options {
         "          [--wall-distance] [--dat] [--iso <value>]\n"
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
         "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n"
+        "          [--dmh-out <separate directory>]  add native DMH alongside binary VTU\n"
         "          [--repair-overlap]  repair overloaded HEX8 blocks during OverSet --dmh export\n",
 #else
         "          Foundation export unavailable in this build.\n",
@@ -317,6 +343,10 @@ Options parse(int argc, char** argv) {
             o.wallDistance = true;
         } else if (key == "--repair-overlap") {
             o.repairOverlap = true;
+        } else if (key == "--dmh-out") {
+            need(1);
+            o.dmhOut = argv[++i];
+            if (o.dmhOut.empty()) throw std::invalid_argument("empty --dmh-out path");
         } else if (key == "--dmh") {
             o.dmh = true;
         } else if (key == "--foundation-vtu") {
@@ -372,8 +402,8 @@ Options parse(int argc, char** argv) {
     } else if (!o.blocks.empty() && !o.surfacePath.empty()) {
         throw std::invalid_argument("IBM and OverSet blocks cannot be mixed");
     }
-    if (o.repairOverlap && (o.blocks.empty() || !o.dmh)) {
-        throw std::invalid_argument("--repair-overlap requires Full OverSet and --dmh");
+    if (o.repairOverlap && (o.blocks.empty() || (!o.dmh && o.dmhOut.empty()))) {
+        throw std::invalid_argument("--repair-overlap requires Full OverSet and DMH output");
     }
     if (o.blocks.empty() && oversetOptions) throw std::invalid_argument("extra levels require OverSet");
     if (!o.blocks.empty()) {
@@ -427,10 +457,28 @@ Options parse(int argc, char** argv) {
             }
         }
     }
-    if (o.dmh || o.foundationVtu) {
+    if (!o.dmhOut.empty()) {
+        namespace fs = std::filesystem;
+        if (o.dmh || o.foundationVtu || !o.seed || !o.full) {
+            throw std::invalid_argument("--dmh-out requires --seed and normal full VTU output");
+        }
+        const auto dir = fs::weakly_canonical(fs::absolute(o.dmhOut));
+        const auto normal = fs::weakly_canonical(fs::absolute(o.motion.empty() ? o.out+".vtu" : o.out));
+        if (dir == normal || dir == normal.parent_path() || dir.parent_path() == normal ||
+            !fs::is_directory(dir.parent_path()) ||
+            (fs::exists(dir) && (!fs::is_directory(dir) || !fs::is_empty(dir)))) {
+            throw std::invalid_argument("--dmh-out needs a separate new or empty directory");
+        }
+    }
+    if (o.dmh || o.foundationVtu || !o.dmhOut.empty()) {
 #if !defined(ARBORMESH_FOUNDATION_EXPORT)
         throw std::invalid_argument("Foundation output mode requires the Foundation SDK at build time");
+#else
+        if (o.blocks.empty()) ibmWriter();
+        else oversetWriter();
 #endif
+    }
+    if (o.dmh || o.foundationVtu) {
         if (!o.seed) throw std::invalid_argument("Foundation output requires --seed");
         if (o.parts || o.slice || o.wallDistance || o.dat || o.iso) {
             throw std::invalid_argument("Foundation export fixes the output layout; --parts, --slice, "
@@ -493,11 +541,12 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     octree::FixedMotion3D motion(grid,geometry);
     row("fixed IBM setup", lap(mark));
     fs::create_directories(dir);
+    if (!o.dmhOut.empty()) fs::create_directory(o.dmhOut);
     std::ofstream pvd(dir/"motion.pvd");
     pvd.exceptions(std::ios::badbit | std::ios::failbit);
     pvd << std::setprecision(17) << "<VTKFile type=\"Collection\" version=\"0.1\" "
            "byte_order=\"LittleEndian\">\n<Collection>\n";
-    double updates = 0, exports = 0;
+    double updates = 0, exports = 0, dmhTime = 0;
     for (std::size_t i = 0; i < poses.size(); ++i) {
         mark = Clock::now();
         motion.updateDevice(poses[i]);
@@ -508,12 +557,19 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         octree::writeVtu((dir/file).string(), motion.tree());
         pvd << "<DataSet timestep=\"" << times[i] << "\" part=\"0\" file=\"" << file << "\"/>\n";
         exports += lap(mark);
+#ifdef ARBORMESH_FOUNDATION_EXPORT
+        if (!o.dmhOut.empty()) {
+            ibmWriter()(fs::path(o.dmhOut)/("frame_"+std::to_string(i)), motion.tree(), {}, true, false);
+            dmhTime += lap(mark);
+        }
+#endif
     }
     pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
     row("fixed IBM GPU updates", updates, std::to_string(poses.size()) + " frames, " +
         std::to_string(motion.tree().leafCount()) + " leaves");
     row("motion VTU exports", exports);
+    if (!o.dmhOut.empty()) row("motion DMH exports", dmhTime);
     return 0;
 }
 
@@ -561,7 +617,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     }
     if (field) row("feature size field", lap(mark));
     overset::Timings times;
-    const overset::Refinement opt{unsigned(o.level), o.extra, o.cutLayers, o.seamExtra, o.dmh};
+    const overset::Refinement opt{unsigned(o.level), o.extra, o.cutLayers, o.seamExtra, o.dmh || !o.dmhOut.empty()};
     auto bg = overset::generate(tree, blocks, o.seeds, opt, field ? &*field : nullptr, o.regions, &times);
     row("refine, cut holes and compact", lap(mark), std::to_string(tree.leafCount()) + " leaves");
     row("  interface and volume LBVH", times.index);
@@ -588,7 +644,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     }
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
     if (o.dmh || o.foundationVtu) {
-        overset::exportFoundation(o.out, tree, bg, blocks, o.dmh, o.repairOverlap, &times);
+        oversetWriter()(o.out, tree, bg, blocks, o.dmh, o.repairOverlap, &times, true);
         if (o.dmh) {
             row("  DMH face topology", times.topology, std::to_string(times.mixedFaces) + " mixed faces");
             row("  donor search and checks", times.donors, std::to_string(times.links) +
@@ -604,6 +660,13 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     }
 #endif
     if (o.full) overset::writeVtu(o.out + ".vtu", bg, blocks);
+#ifdef ARBORMESH_FOUNDATION_EXPORT
+    if (!o.dmhOut.empty()) {
+        auto startDmh = Clock::now();
+        oversetWriter()(o.dmhOut, tree, bg, blocks, true, o.repairOverlap, &times, false);
+        row("optional DMH export", lap(startDmh));
+    }
+#endif
     if (o.dat) overset::writeTecplot(o.out + ".dat", bg, blocks);
     if (o.parts) {
         overset::writeVtu(o.out + "_background.vtu", bg, {});
@@ -708,7 +771,7 @@ int main(int argc, char** argv) {
         double tDmh = 0.0;
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
         if (o.dmh || o.foundationVtu) {
-            foundation::exportDmh(o.out, tree, surfaceMesh.geometry, o.dmh);
+            ibmWriter()(o.out, tree, surfaceMesh.geometry, o.dmh, true);
             tDmh = lap(mark);
         }
 #endif
@@ -721,6 +784,13 @@ int main(int argc, char** argv) {
         if (o.full) {
             full = octree::writeVtu(o.out + ".vtu", tree);
             tFull = lap(mark);
+#ifdef ARBORMESH_FOUNDATION_EXPORT
+            if (!o.dmhOut.empty()) {
+                ibmWriter()(o.dmhOut, tree, {}, true, false);
+                tDmh = lap(mark);
+                row("optional DMH export", tDmh);
+            }
+#endif
         }
         octree::VtuWriteStats slice;
         double tSlice = 0.0;
