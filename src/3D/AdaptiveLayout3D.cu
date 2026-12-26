@@ -164,6 +164,7 @@ __global__ void emit(Table t, OcTreeDeviceView old, const std::uint64_t* offsets
 
 void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers) {
     const auto old = tree.deviceView();
+    previous_ = nullptr;
     if (!old.count || !level || level > old.grid.unitLevel || !bvh.triangleCount)
         throw std::invalid_argument("invalid moving interface or depth");
     unsigned cap = std::max<std::size_t>(keys_.size(),4096);
@@ -218,6 +219,7 @@ void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level lev
         tree.zonesValid_ = false;
         tree.state_.fillBytes(0);
         if (layers > 2) tree.refineLayerView(bvh,layers);
+        else previous_ = offsets;
         return;
     }
 }

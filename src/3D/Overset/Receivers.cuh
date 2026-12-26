@@ -30,7 +30,7 @@ __global__ static void invert(const unsigned* leaves, unsigned n, unsigned* comp
 
 // For a coarse/fine transition both retained sides become receivers if
 // any of the four fine leaves is missing. Test the coarse face from either side.
-__device__ bool incomplete(OcTreeDeviceView t, const unsigned* compact, unsigned coarse, int face) {
+__device__ inline bool incomplete(OcTreeDeviceView t, const unsigned* compact, unsigned coarse, int face) {
     unsigned u[3];
     morton::decode(t.codes[coarse],u[0],u[1],u[2]);
     const auto h = octree::cellUnits(t.grid,t.levels[coarse]);

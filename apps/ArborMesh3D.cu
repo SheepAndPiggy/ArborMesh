@@ -26,7 +26,7 @@
 //                                           (off by default; needs --wall-distance)
 
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
-#include "ExportDmh.hpp"
+#include "FoundationAddon.hpp"
 #include <dlfcn.h>
 #endif
 
@@ -46,6 +46,7 @@
 #include "WallDistance.hpp"
 #include "MedialPointsWriter.hpp"
 #include "FixedMotion3D.hpp"
+#include "OversetMotion3D.hpp"
 
 #include <cuda_runtime.h>
 
@@ -84,11 +85,11 @@ Writer loadWriter(const char* symbol) {
 }
 
 auto ibmWriter() {
-    static const auto writer = loadWriter<decltype(&foundation::exportDmh)>("arborIbmWriterV1");
+    static const auto writer = loadWriter<foundation::IbmWriter>("arborIbmWriterV1");
     return writer;
 }
 auto oversetWriter() {
-    static const auto writer = loadWriter<decltype(&overset::exportFoundation)>("arborOversetWriterV1");
+    static const auto writer = loadWriter<foundation::OversetWriter>("arborOversetWriterV1");
     return writer;
 }
 #endif
@@ -396,10 +397,10 @@ Options parse(int argc, char** argv) {
         }
     }
     if (motionOptions && o.motion.empty()) throw std::invalid_argument("motion options require --motion");
-    if (!o.motion.empty() && (!o.blocks.empty() || nearWall || top || o.seeds.size() != 1 ||
+    if (!o.motion.empty() && (oversetOptions || o.seeds.size() != 1 ||
         o.featureSizing || !o.regions.empty() || !o.full || o.parts || o.slice || o.wallDistance ||
         o.dat || o.dmh || o.foundationVtu || o.iso)) {
-        throw std::invalid_argument("--motion requires IBM with one --seed and full VTU output");
+        throw std::invalid_argument("--motion requires one --seed and full VTU, without static refinement options");
     }
     if (nearWall || top) {
         if (!o.blocks.empty() || o.surfacePath.empty() || !nearWall || nearWall->empty() ||
@@ -520,7 +521,7 @@ Options parse(int argc, char** argv) {
 }
 
 int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
-              const mesh::Geometry& geometry) {
+              const mesh::Geometry& geometry, std::vector<overset::Block> blocks = {}) {
     namespace fs = std::filesystem;
     std::ifstream input(o.motion);
     if (!input) throw std::invalid_argument("cannot open motion file " + o.motion);
@@ -552,8 +553,11 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     auto mark = Clock::now();
     const octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),
                                   octree::motionEnvelope(geometry,poses),o.cutLayers};
-    octree::IbmMotion3D motion(grid,geometry,o.adaptive);
-    row(o.adaptive ? "adaptive IBM setup" : "fixed IBM setup", lap(mark));
+    std::unique_ptr<octree::IbmMotion3D> ibm;
+    std::unique_ptr<overset::Motion3D> overlap;
+    if (blocks.empty()) ibm = std::make_unique<octree::IbmMotion3D>(grid,geometry,o.adaptive);
+    else overlap = std::make_unique<overset::Motion3D>(grid,std::move(blocks),o.adaptive);
+    row(o.adaptive ? "adaptive setup" : "fixed setup", lap(mark));
     fs::create_directories(dir);
     if (!o.dmhOut.empty()) fs::create_directory(o.dmhOut);
     std::ofstream pvd(dir/"motion.pvd");
@@ -561,29 +565,55 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     pvd << std::setprecision(17) << "<VTKFile type=\"Collection\" version=\"0.1\" "
            "byte_order=\"LittleEndian\">\n<Collection>\n";
     double updates = 0, exports = 0, dmhTime = 0;
+    std::string dmhFailure;
+    std::size_t reused = 0, samples = 0, cells = 0;
     for (std::size_t i = 0; i < poses.size(); ++i) {
         mark = Clock::now();
-        motion.updateDevice(poses[i]);
-        gpu::check(cudaDeviceSynchronize(), "complete IBM frame");
+        if (ibm) cells = ibm->updateDevice(poses[i]).count;
+        else {
+            const auto view = overlap->updateDevice(poses[i],o.donors);
+            cells = view.backgroundCount+view.nearCount;
+            reused += view.reusedSamples;
+            samples += view.totalSamples;
+        }
+        gpu::check(cudaDeviceSynchronize(), "complete motion frame");
         updates += lap(mark);
         if (i % o.exportEvery && i+1 != poses.size()) continue;
-        const auto file = "frame_" + std::to_string(i) + ".vtu";
-        octree::writeVtu((dir/file).string(), motion.tree());
+        const auto stem = "frame_" + std::to_string(i);
+        const auto file = stem + ".vtu";
+        overset::Background bg;
+        std::vector<overset::Block> posed;
+        if (ibm) octree::writeVtu((dir/file).string(),ibm->tree());
+        else {
+            bg = overlap->downloadBackground();
+            posed = overlap->downloadBlocks();
+            overset::writeVtu(dir/file,bg,posed);
+            if (o.donors) overset::writeConnections(dir/(stem+"_donors.csv"),overlap->downloadConnections());
+        }
         pvd << "<DataSet timestep=\"" << times[i] << "\" part=\"0\" file=\"" << file << "\"/>\n";
         exports += lap(mark);
 #ifdef ARBORMESH_FOUNDATION_EXPORT
-        if (!o.dmhOut.empty()) {
-            ibmWriter()(fs::path(o.dmhOut)/("frame_"+std::to_string(i)), motion.tree(), {}, true, false);
+        if (!o.dmhOut.empty() && dmhFailure.empty()) {
+            const auto path = fs::path(o.dmhOut)/stem;
+            try {
+                if (ibm) ibmWriter()(path,ibm->tree(),{},true,false);
+                else oversetWriter()(path,overlap->tree(),bg,posed,true,o.repairOverlap,nullptr,false);
+            } catch (const std::exception& e) {
+                // Finish the independent VTU series, then report a failed command.
+                dmhFailure = "DMH stopped at "+stem+"; VTU series completed. "+e.what();
+            }
             dmhTime += lap(mark);
         }
 #endif
     }
     pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
-    row(o.adaptive ? "adaptive IBM GPU updates" : "fixed IBM GPU updates", updates, std::to_string(poses.size()) + " frames, " +
-        std::to_string(motion.tree().leafCount()) + " leaves");
-    row("motion VTU exports", exports);
+    row(o.adaptive ? "adaptive GPU updates" : "fixed GPU updates",updates,
+        std::to_string(poses.size())+" frames, "+std::to_string(cells)+" cells in last frame");
+    if (samples) std::cout << "  reused donor samples: " << reused << " / " << samples << '\n';
+    row("motion VTU and diagnostics", exports);
     if (!o.dmhOut.empty()) row("motion DMH exports", dmhTime);
+    if (!dmhFailure.empty()) throw std::runtime_error(dmhFailure);
     return 0;
 }
 
@@ -611,6 +641,15 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     }
     row("Full OverSet input", lap(mark), std::to_string(blocks.size()) + " blocks, " +
         std::to_string(nearCells) + " near-wall cells");
+    if (!o.motion.empty()) {
+        mesh::Geometry envelope;
+        for (const auto& block : blocks) {
+            for (const auto* g : {&block.wall.geometry,&block.top.geometry}) {
+                envelope.positions.insert(envelope.positions.end(),g->positions.begin(),g->positions.end());
+            }
+        }
+        return runMotion(o,domain,rootSize,envelope,std::move(blocks));
+    }
     octree::OcTreeData tree;
     tree.buildOversetGrid(domain, rootSize);
     const auto& grid = tree.grid();
@@ -681,6 +720,11 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
         overset::writeConnections(o.out+"_donors.csv",links);
         row("donor CSV",lap(begin));
     }
+    if (o.dat) overset::writeTecplot(o.out + ".dat", bg, blocks);
+    if (o.parts) {
+        overset::writeVtu(o.out + "_background.vtu", bg, {});
+        overset::writeVtu(o.out + "_near_wall.vtu", {}, blocks);
+    }
 #ifdef ARBORMESH_FOUNDATION_EXPORT
     if (!o.dmhOut.empty()) {
         auto startDmh = Clock::now();
@@ -688,11 +732,6 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
         row("optional DMH export", lap(startDmh));
     }
 #endif
-    if (o.dat) overset::writeTecplot(o.out + ".dat", bg, blocks);
-    if (o.parts) {
-        overset::writeVtu(o.out + "_background.vtu", bg, {});
-        overset::writeVtu(o.out + "_near_wall.vtu", {}, blocks);
-    }
     row("diagnostics and export", lap(mark));
     row("Full OverSet total", std::chrono::duration<double>(mark-start).count());
     return 0;
@@ -805,13 +844,6 @@ int main(int argc, char** argv) {
         if (o.full) {
             full = octree::writeVtu(o.out + ".vtu", tree);
             tFull = lap(mark);
-#ifdef ARBORMESH_FOUNDATION_EXPORT
-            if (!o.dmhOut.empty()) {
-                ibmWriter()(o.dmhOut, tree, {}, true, false);
-                tDmh = lap(mark);
-                row("optional DMH export", tDmh);
-            }
-#endif
         }
         octree::VtuWriteStats slice;
         double tSlice = 0.0;
@@ -851,6 +883,13 @@ int main(int argc, char** argv) {
                 tIso = lap(mark);
             }
         }
+#ifdef ARBORMESH_FOUNDATION_EXPORT
+        if (!o.dmhOut.empty()) {
+            ibmWriter()(o.dmhOut, tree, {}, true, false);
+            tDmh = lap(mark);
+            row("optional DMH export", tDmh);
+        }
+#endif
         const double tTotal = std::chrono::duration<double>(mark - start).count();
 
         const surface::BoxD& b = surfaceData.bounds();

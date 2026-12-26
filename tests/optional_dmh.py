@@ -3,6 +3,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -51,6 +52,14 @@ def test(work):
         for i in range(2):
             assert (work/'extra'/f'frame_{i}'/'mesh.dmh').stat().st_size > 0
             assert (work/'frames'/f'frame_{i}.vtu').read_bytes() == (work/'dual'/f'frame_{i}.vtu').read_bytes()
+        # The SDK cannot represent this fan-in. The complete native
+        # sequence must still be readable, and the process must report failure.
+        overloaded = ['--overset-config', examples/'blocks.json', '--motion', poses, '--adaptive-motion']
+        failure = run(app, overloaded, 'overloaded', '--level', '6', '--dmh-out', work/'limit', ok=False)
+        assert b'128 receiver-face limit' in failure.stderr
+        frames = ET.parse(work/'overloaded'/'motion.pvd').findall('.//DataSet')
+        assert len(frames) == 2
+        assert all((work/'overloaded'/frame.get('file')).exists() for frame in frames)
 
 
 with tempfile.TemporaryDirectory() as directory:

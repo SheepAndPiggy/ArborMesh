@@ -8,8 +8,12 @@ namespace octree {
 class AdaptiveLayout3D {
 public:
     void update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers);
+    // First output rank of each old leaf, valid until the next topology change.
+    // Merged leaves can map past the end. Always verify spatial containment.
+    const std::uint64_t* previousStarts() const noexcept { return previous_; }
 
 private:
+    const std::uint64_t* previous_ = nullptr;
     gpu::DeviceArray<unsigned long long> keys_;
     gpu::DeviceArray<unsigned> below_, slots_, counters_;
     gpu::DeviceArray<MortonCode> queue_;

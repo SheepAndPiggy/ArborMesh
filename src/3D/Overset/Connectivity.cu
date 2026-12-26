@@ -20,7 +20,8 @@ std::vector<Connection> connectivity(const octree::OcTreeData& tree, const Backg
 }
 
 void writeConnections(const std::filesystem::path& file, const std::vector<Connection>& links) {
-    std::unique_ptr<FILE,decltype(&std::fclose)> out(std::fopen(file.c_str(),"wx"),std::fclose);
+    auto close = [](FILE* file) { std::fclose(file); };
+    std::unique_ptr<FILE,decltype(close)> out(std::fopen(file.c_str(),"wx"),close);
     if (!out) throw std::runtime_error("cannot create new donor CSV: "+file.string());
     std::fprintf(out.get(),"receiver,side,donor\n");
     for (const auto& link : links)

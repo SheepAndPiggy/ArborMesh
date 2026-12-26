@@ -1,15 +1,15 @@
 # ArborMesh
 
-ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性四叉树，三维使用线性八叉树。支持浸入边界法（IBM）、二维和三维静态重叠网格（OverSet）、壁面距离和等值面提取。
+ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性四叉树，三维使用线性八叉树。支持浸入边界法（IBM）、重叠网格（OverSet）、壁面距离和等值面提取。默认使用二进制 VTU，DMH 为可选导出模块。
 
-二维刚体运动可选择[固定背景](#二维固定背景动网格)或[局部自适应](#二维自适应动网格)。
+二维刚体运动可选择[固定背景](#二维固定背景动网格)或[局部自适应](#二维自适应动网格)。三维 [IBM](#三维-ibm-固定背景动网格) 和 [OverSet](#三维-overset-动网格) 也支持这两种更新方式。
 
 | 想完成的任务 | 命令 | 主要输出 |
 |---|---|---|
 | 从闭合轮廓生成二维四边形网格 | [`arbormesh2d`](#二维-ibm) | VTU、Tecplot DAT、中轴 VTP、诊断 CSV |
 | 组合二维近壁网格和四叉树背景 | [`arbormesh2d`](#二维-overset) | VTU、双向插值 CSV、Tecplot DAT |
 | 从 STL 或 VTU 物面生成三维六面体网格 | [`arbormesh3d`](#三维-ibm) | VTU、分区、切片、Tecplot DAT |
-| 在固定三维 IBM 背景上更新刚体运动 | [`arbormesh3d --motion`](#三维-ibm-固定背景动网格) | ParaView PVD 和逐帧 VTU |
+| 在三维 IBM 或 OverSet 背景上更新刚体运动 | [`arbormesh3d --motion`](#三维-ibm-固定背景动网格) | ParaView PVD、逐帧 VTU、可选供体表和 DMH |
 | 将近壁体网格与自适应背景网格组合 | [`arbormesh3d --near-wall … --near-wall-top …`](#三维静态-overset) | 组合 VTU、分块 VTU、Tecplot DAT |
 | 从 Tecplot 体数据提取等值面 | [`arbormesh_iso`](#提取等值面) | STL 或 VTU 三角面 |
 | 生成 Foundation 网格和求解点壁距 | [`arbormesh3d --dmh` 与 `arbormesh_dmh_dat`](#foundation-导出) | DMH、原生 DMH.DAT，需另备 SDK |
@@ -44,7 +44,7 @@ mkdir -p results
 
 ArborMesh 按 Morton 编码排列树的叶单元，在 GPU 上通过线性包围盒层次结构（LBVH）查询物面相交和距离。网格按几何、尺寸场和局部区域要求细分，再执行相邻单元 2:1 平衡。IBM 保留完整的相交单元，以这些 CUT 单元为屏障，从种子点识别流体连通域。层级交界处允许悬挂点。
 
-OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保留范围，逐块挖洞并复核近壁覆盖。导出 DMH 时，通过面采样和体单元逆映射搜索供体，建立重叠连接。
+OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保留范围，逐块挖洞并复核近壁覆盖。请求原生供体表或 DMH 时，通过面采样和体单元逆映射搜索供体，建立重叠连接。
 
 ## 通用网格参数
 
@@ -273,6 +273,26 @@ python3 examples/pitch3d.py pitch3d
 也可读取 Foundation JSON 的 `final_mesh_info.block_mesh_list` 或顶层 `block_mesh_list`。要求每块 `block_mesh_type=2`，`surface_mesh_list`、`volume_mesh_list`、`top_face_mesh_list` 各含一条带 `file_path` 的记录。计算域、网格参数、种子点和输出路径由命令行提供。
 
 背景加密会比较背景单元最短边与相交近壁单元包围盒最短边的一半。重叠区额外挖洞时，只有确认整个背景单元都被有效 HEX8 或 TET4 的并集覆盖才移除。证据不足时保留。粗细网格的挖洞边界错位时，局部修复可能沿 Top 向外扩展。组合网格的切片和等值面请用 ParaView 处理。
+
+## 三维 OverSet 动网格
+
+沿用显式物面、近壁体网格和 Top。下例准备一套封闭有限翼测试输入，绕展向轴俯仰，按空间位置局部拆分和合并背景网格。省略 `--adaptive-motion` 即为固定背景。
+
+```bash
+python3 examples/overset_pitch3d.py wing
+./build/arbormesh3d --overset-block wing/wall.vtu wing/volume.vtu wing/top.vtu \
+  --motion wing/poses.txt --pivot .25 0 0 --axis 0 0 1 \
+  --domain -1 -1 -1 2 1 1 --root .5 .5 .5 --seed -.9 -.9 -.9 \
+  --level 6 --cut-layers 2 --adaptive-motion --export-every 8 \
+  --donors --out wing/frames
+```
+
+- **仅生成网格**时去掉 `--donors`，省去供体搜索和表格输出。打开 `wing/frames/motion.pvd`，按 `overset_state` 着色。
+- **需要连接**时保留 `--donors`，每步计算并验证双向供体，只在保存帧写出 `frame_N_donors.csv`。编号对应本帧组合 VTU。每帧的活动单元数都可能变化。
+- **额外写 DMH**时追加 `--dmh-out wing/native`。DMH 独立组装，按所选帧导出。若某帧因供体超限而无法导出，程序停止追加 DMH，继续写完原生 VTU 序列并在最后报告失败。
+- 近壁块支持线性 HEX8 和 TET4，多个块共用一套刚体运动。文件格式、角度、旋转中心和采样间隔同三维 IBM。需要一个始终处于公共外流场的种子点。动网格以 `--level` 为壁面与 Top 的目标层级，暂不叠加静态额外层级、尺寸场、局部区域或壁距。壁面与 Top 仍同格时需提高层级。
+
+参见[设备接口、缓存校验与翼型对照](docs/overset-motion-3d.md)。
 
 ## 提取等值面
 

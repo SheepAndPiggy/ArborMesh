@@ -1,4 +1,5 @@
 #include "ExportDmh.hpp"
+#include "FoundationAddon.hpp"
 
 #include "OcTreeData.hpp"
 #include "OcTreeVtuWriter.hpp"
@@ -354,5 +355,5 @@ void overset::exportFoundation(const std::filesystem::path& directory,
 }
 
 // The CLI loads this matched-build adapter only on explicit request.
-extern "C" auto arborIbmWriterV1() { return &foundation::exportDmh; }
-extern "C" auto arborOversetWriterV1() { return &overset::exportFoundation; }
+extern "C" foundation::IbmWriter arborIbmWriterV1() { return &foundation::exportDmh; }
+extern "C" foundation::OversetWriter arborOversetWriterV1() { return &overset::exportFoundation; }

@@ -1,3 +1,6 @@
+#include <math_constants.h>
+#include "MotionDonors.cuh"
+#include "Receivers.cuh"
 #include "Overset.hpp"
 #include "OctreeNeighbors.cuh"
 #include "Probe.cuh"
@@ -87,15 +90,7 @@ __device__ double length(Vec3d v) {
     return sqrt(dot(v, v));
 }
 
-struct Cell {
-    const Vec3d* points;
-    const uint32_t* ids;
-    int count;
-    uint32_t block;
-
-    __host__ __device__ bool tet() const { return count == 4 || count == 10; }
-    __host__ __device__ Vec3d operator[](int i) const { return points[ids[i]]; }
-};
+using Cell = DeviceNearCell;
 
 __host__ __device__ int2 tetEdge(int e) {
     constexpr int2 edges[] = {{0,1}, {1,2}, {2,0}, {0,3}, {1,3}, {2,3}};
@@ -326,7 +321,13 @@ struct Hit {
     std::uint16_t holeBit = 0; // background sample facing a removed quadrant
 };
 
-__device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver) {
+struct Hint {
+    unsigned node;
+    float clearance;
+};
+
+__device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
+                           Hint* hint = nullptr, float movement = 0, unsigned* reused = nullptr) {
     const double xyz[] = {p.x, p.y, p.z};
     uint32_t best = kMissing;
     double error = kRelaxed;
@@ -334,15 +335,35 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver) {
     int top = 0;
     stack[top++] = 0;
     const int base = s.bvh.triangleCount - 1;
+    // A cached sole candidate is still unique if no excluded subtree
+    // could have moved as far as this fixed receiver sample. Recheck the
+    // actual current box and inverse map even when the certificate holds.
+    if (hint && hint->clearance > movement &&
+        surface::boxDistanceSq(s.bvh.boxes[hint->node],xyz) == 0) {
+        const auto id = s.sortedIds[hint->node-base];
+        const double e = inverseError(s.cells[id],p);
+        if (e < kRelaxed) {
+            hint->clearance = __fsub_rd(hint->clearance,movement);
+            atomicAdd(reused,1u);
+            return {s.backgroundCount+id,e < kStrict};
+        }
+    }
+    double clearance = CUDART_INF;
+    int sole = -1;
     while (top) {
         const int node = stack[--top];
-        if (surface::boxDistanceSq(s.bvh.boxes[node], xyz) > 0.0) continue;
+        const auto d2 = surface::boxDistanceSq(s.bvh.boxes[node], xyz);
+        if (d2 > 0.0) {
+            if (hint) clearance = fmin(clearance,d2);
+            continue;
+        }
         if (node < base) {
             stack[top++] = s.bvh.left[node];
             stack[top++] = s.bvh.right[node];
             continue;
         }
         const auto index = s.sortedIds[node - base];
+        if (hint) sole = sole == -1 ? node : -2;
         const auto cell = s.cells[index];
         if (s.backgroundCount + index == receiver) continue;
         const double e = inverseError(cell, p);
@@ -357,10 +378,13 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver) {
             best = id;
         }
     }
+    if (hint) *hint = sole >= 0 && best != kMissing
+        ? Hint{unsigned(sole),__double2float_rd(0.999*sqrt(clearance))} : Hint{};
     return {best, error < kStrict};
 }
 
-__device__ Hit sampleDonor(const Search& s, Face face, int i) {
+__device__ Hit sampleDonor(const Search& s, Face face, int i, Hint* hint = nullptr,
+                           float movement = 0, unsigned* reused = nullptr) {
     const auto& grid = s.tree.grid;
     if (face.cell < s.backgroundCount) {
         const auto leaf = s.leaves[face.cell];
@@ -389,7 +413,7 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i) {
         const Vec3d p = lo + 0.5 * Vec3d{(1.0 + q.x) * (hi.x - lo.x),
                                          (1.0 + q.y) * (hi.y - lo.y),
                                          (1.0 + q.z) * (hi.z - lo.z)};
-        auto hit = volumeDonor(s, p, kMissing);
+        auto hit = volumeDonor(s, p, kMissing,hint,movement,reused);
         // A sample on a quadrant boundary can find a donor belonging only
         // to the adjacent quadrant. Keep the link but require interior evidence.
         if (sample.x != 0 && sample.y != 0) hit.holeBit = 1u << quadrant;
@@ -414,7 +438,14 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i) {
         u[d] = t >= grid.unitCount[d] ? grid.unitCount[d] - 1 : static_cast<uint32_t>(t);
     }
     const auto code = morton::encode(u[0], u[1], u[2]);
+    if (hint && hint->node < s.tree.count && s.compact[hint->node] != kMissing &&
+        s.tree.codes[hint->node] <= code &&
+        code <= octree::lastDescendant(grid,s.tree.codes[hint->node],s.tree.levels[hint->node])) {
+        atomicAdd(reused,1u);
+        return {s.compact[hint->node],true};
+    }
     const auto leaf = octree::findLeaf(s.tree.codes, s.tree.count, code);
+    if (hint) hint->node = leaf;
     if (s.compact[leaf] != kMissing) return {s.compact[leaf], true};
     return volumeDonor(s, {xyz[0], xyz[1], xyz[2]}, face.cell);
 }
@@ -549,3 +580,5 @@ std::vector<Connection> findDonors(const octree::OcTreeData& tree, const Backgro
 }
 
 } // namespace overset
+
+#include "Incremental.cuh"

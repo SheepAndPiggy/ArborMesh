@@ -1,3 +1,4 @@
+#include "Rigid.cuh"
 #include "FixedMotion3D.hpp"
 #include "OctreeNeighbors.cuh"
 #include "Refit.cuh"
@@ -12,48 +13,7 @@ using mesh::Vec3d;
 constexpr unsigned threads = 128;
 unsigned blocks(std::size_t n) { return (n+threads-1)/threads; }
 
-bool finite(Vec3d p) {
-    return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z);
-}
-
-struct Rigid {
-    Vec3d pivot, translation;
-    double r[3][3];
-
-    __host__ __device__ double row(int j, double x, double y, double z) const {
-        return fma(r[j][0],x,fma(r[j][1],y,fma(r[j][2],z,0.0)));
-    }
-
-    __host__ __device__ Vec3d operator()(Vec3d p) const {
-        const double x = p.x-pivot.x, y = p.y-pivot.y, z = p.z-pivot.z;
-        return {pivot.x + row(0,x,y,z) + translation.x,
-                pivot.y + row(1,x,y,z) + translation.y,
-                pivot.z + row(2,x,y,z) + translation.z};
-    }
-};
-
-Rigid rotation(const Pose3D& p) {
-    const double length = std::hypot(p.axis.x,p.axis.y,p.axis.z);
-    if (!(length > 0) || !std::isfinite(length) || !finite(p.pivot) ||
-        !finite(p.translation) || !std::isfinite(p.radians)) {
-        throw std::invalid_argument("invalid 3D rigid pose or rotation axis");
-    }
-    const double x = p.axis.x/length, y = p.axis.y/length, z = p.axis.z/length;
-    const double c = std::cos(p.radians), s = std::sin(p.radians), t = 1-c;
-    // Avoid cancellation around a distant pivot on translation-only frames.
-    return {p.radians == 0 ? Vec3d{} : p.pivot, p.translation, {
-        {c+t*x*x, t*x*y-s*z, t*x*z+s*y},
-        {t*y*x+s*z, c+t*y*y, t*y*z-s*x},
-        {t*z*x-s*y, t*z*y+s*x, c+t*z*z}}};
-}
-
-__global__ void indexParents(surface::LbvhView bvh, int* parents) {
-    const int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i < bvh.triangleCount-1) {
-        parents[bvh.left[i]] = i;
-        parents[bvh.right[i]] = i;
-    }
-}
+using namespace rigid;
 
 __global__ void indexFaces(OcTreeDeviceView tree, unsigned* cache) {
     const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -65,23 +25,6 @@ __global__ void indexFaces(OcTreeDeviceView tree, unsigned* cache) {
         unsigned j = i;
         faceNeighbor(tree.grid, tree.codes, tree.count, u, h, f/2, f%2, j);
         cache[std::size_t(f)*tree.count+i] = j;
-    }
-}
-
-__global__ void moveWall(surface::LbvhView reference, Rigid pose, Domain limits,
-                         surface::TriangleD* posed, unsigned* invalid) {
-    const int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i >= reference.triangleCount) return;
-    for (int j = 0; j < 3; ++j) {
-        const auto v = reference.triangles[i].v[j];
-        const auto q = pose({v[0],v[1],v[2]});
-        if (!(q.x >= limits.min.x && q.y >= limits.min.y && q.z >= limits.min.z &&
-              q.x <= limits.max.x && q.y <= limits.max.y && q.z <= limits.max.z)) {
-            atomicOr(invalid, 1u);
-        }
-        posed[i].v[j][0] = q.x;
-        posed[i].v[j][1] = q.y;
-        posed[i].v[j][2] = q.z;
     }
 }
 
@@ -129,8 +72,8 @@ refine::RefineRegion motionRegion(const MotionGrid3D& cfg, const GridGeometry& g
     const auto& [lo,hi] = cfg.domain;
     if (!finite(a) || !finite(b) || a.x > b.x || a.y > b.y || a.z > b.z ||
         a.x <= lo.x || a.y <= lo.y || a.z <= lo.z || b.x >= hi.x || b.y >= hi.y || b.z >= hi.z ||
-        !cfg.level || cfg.level > grid.unitLevel || grid.overset) {
-        throw std::invalid_argument("invalid level or motion envelope outside IBM domain");
+        !cfg.level || cfg.level > grid.unitLevel) {
+        throw std::invalid_argument("invalid level or motion envelope outside domain");
     }
     // Include the closed CUT cells and a guard layer for edge balance.
     const double pad = std::ldexp(double(cfg.layers)+1, 1-int(cfg.level));

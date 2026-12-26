@@ -1,4 +1,5 @@
 #include "Overset.hpp"
+#include "OversetMotion3D.hpp"
 #ifdef ARBORMESH_FOUNDATION_EXPORT
 #include "dmx_mesh_api.h"
 #include "ExportDmh.hpp"
@@ -179,6 +180,43 @@ void verifyRepair() {
     check(receivers.size() == 6*26*26 + 4*54, "lost receiver faces during repair");
 }
 #endif
+
+void movingBlocks() {
+    auto left = shell(-1.1), right = shell(1.1);
+    // Split the right shell along a consistent body diagonal.
+    const auto hex = right.volume;
+    right.volume = {};
+    right.volume.points = hex.points;
+    constexpr int ring[] = {1,2,3,7,4,5,1};
+    for (auto start = 0u; start < hex.connectivity.size(); start += 8) {
+        for (int j = 0; j < 6; ++j) {
+            for (int corner : {0,ring[j],ring[j+1],6})
+                right.volume.connectivity.push_back(hex.connectivity[start+corner]);
+            right.volume.types.push_back(10);
+            right.volume.offsets.push_back(right.volume.connectivity.size());
+        }
+    }
+    const octree::MotionGrid3D cfg{{{-3,-2,-2},{3,2,2}},{1,1,1},{-2.8,1.8,1.8},
+                                  4,{{-2.5,-1.6,-1.6},{2.5,1.6,1.6}},1};
+    for (bool adaptive : {false,true}) {
+        overset::Motion3D motion(cfg,{left,right},adaptive);
+        const octree::Pose3D jump{{},{0,0,1},.13,{.22,.08,.1}};
+        motion.updateDevice({});
+        motion.updateDevice(jump,false);
+        for (const auto& pose : {jump,octree::Pose3D{},octree::Pose3D{}}) {
+            const auto view = motion.updateDevice(pose);
+            const auto actual = motion.downloadConnections();
+            const auto cold = overset::connectivity(motion.tree(),motion.downloadBackground(),motion.downloadBlocks());
+            check(view.nearCount == 182 && actual.size() == cold.size(),"mixed moving block count");
+            for (std::size_t j = 0; j < cold.size(); ++j) {
+                check(actual[j].receiver.cell == cold[j].receiver.cell &&
+                      actual[j].receiver.side == cold[j].receiver.side && actual[j].donor == cold[j].donor,
+                      "mixed moving block link");
+            }
+        }
+        check(motion.deviceView().reusedSamples > 0,"repeated pose lost all donors");
+    }
+}
 
 void verifyWarpedTop() {
     // The diagonal is at z=0.95 but the bilinear face crosses the
@@ -378,6 +416,7 @@ int main() {
         verifyRegion();
         verifyDonorClearance();
         verifyWarpedTop();
+        movingBlocks();
         verifyPartialFaces();
         verifyNarrowOverlap();
         verify({shell(-1.25), shell(1.25)});

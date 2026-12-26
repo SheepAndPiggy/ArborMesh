@@ -1,3 +1,6 @@
+#include "MotionDonors.cuh"
+#include "../Rigid.cuh"
+#include "../Refit.cuh"
 #include "Overset.hpp"
 #include "Coverage.cuh"
 #include "Probe.cuh"
@@ -280,19 +283,21 @@ void appendVolume(std::vector<BoxD>& bounds, const Volume& v) {
 enum State : Byte { Solid, Cut, Residual, Outer, Top, Embedded };
 
 __global__ void indexLeaves(OcTreeDeviceView tree, Surfaces surfaces, Hit* hits,
-                            unsigned* neighbors, Byte* blocked, unsigned* conflict) {
+                            unsigned* neighbors, Byte* blocked, unsigned* conflict, Byte* fixedFlags) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
     Hit hit;
-    if (tree.flags[i] & octree::LeafSurface) {
+    if (fixedFlags || (tree.flags[i] & octree::LeafSurface)) {
         hit = contacts(surfaces, octree::cellBox(tree.grid, tree.codes[i], tree.levels[i]));
         if (hit.coincident || hit.multipleWalls) atomicMin(conflict, i);
     }
+    if (fixedFlags) fixedFlags[i] = hit.wall || hit.top ? octree::LeafSurface : octree::LeafNone;
     hits[i] = hit;
     blocked[i] = hit.wall != 0;
     unsigned u[3];
     morton::decode(tree.codes[i], u[0], u[1], u[2]);
     const auto size = octree::cellUnits(tree.grid, tree.levels[i]);
+    if (!neighbors) return;
     for (int face = 0; face < 6; ++face) {
         unsigned j = i;
         octree::faceNeighbor(tree.grid, tree.codes, tree.count, u, size, face/2, face%2, j);
@@ -393,19 +398,35 @@ __global__ void packNeighbors(unsigned n, const unsigned* neighbors, unsigned co
     for (int f = 0; f < 6; ++f) packed[6ull*i+f] = neighbors[std::size_t(f)*n+active[i]];
 }
 
-Background partition(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
-                     const std::vector<mesh::Vec3d>& seeds, bool cacheDmhNeighbors,
-                     Volumes volumes, coverage::View elements, Timings& times) {
+struct Partition {
+    DeviceArray<Hit> hits;
+    DeviceArray<unsigned> neighbors, selected, invalid, indices, owners, active;
+    DeviceArray<Byte> barriers, state, embedded;
+
+    void compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
+                 const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
+                 coverage::View elements, Timings& times, bool fixed = false);
+    Background download(const octree::OcTreeData& tree, bool cacheDmhNeighbors) const;
+};
+
+void Partition::compute(octree::OcTreeData& tree, Surfaces surfaces, unsigned blockCount,
+                        const std::vector<mesh::Vec3d>& seeds, Volumes volumes,
+                        coverage::View elements, Timings& times, bool fixed) {
     StageClock clock;
     ++times.partitions;
     const auto n = tree.leafCount();
     const auto grid = gridSize(n);
-    DeviceArray<Hit> hits(n);
-    DeviceArray<unsigned> neighbors(6*n), selected(n), invalid(1), indices;
-    DeviceArray<Byte> barriers(n), state(n), embedded(n);
+    const bool cached = fixed && neighbors.size() == 6*n;
+    hits.resizeDiscard(n);
+    neighbors.resizeDiscard(6*n);
+    selected.resizeDiscard(n);
+    invalid.resizeDiscard(1);
+    barriers.resizeDiscard(n);
+    state.resizeDiscard(n);
+    embedded.resizeDiscard(n);
     invalid.fillBytes(0xff);
-    indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits.data(), neighbors.data(),
-                                   barriers.data(), invalid.data());
+    indexLeaves<<<grid, threads>>>(tree.deviceView(), surfaces, hits.data(), cached ? nullptr : neighbors.data(),
+                                   barriers.data(), invalid.data(), fixed ? tree.deviceFlags() : nullptr);
     gpu::check(cudaGetLastError(), "index OverSet leaves");
     const auto conflict = invalid.download()[0];
     if (conflict != UINT32_MAX) {
@@ -450,17 +471,22 @@ Background partition(octree::OcTreeData& tree, Surfaces surfaces, unsigned block
     gpu::check(cudaGetLastError(), "verify near-wall volume coverage");
     times.covered = invalid.download()[0];
     clock.record(times.coverage);
-    DeviceArray<unsigned> owners(n), active(n);
+    owners.resizeDiscard(n);
+    active.resizeDiscard(n);
     invalid.fillBytes(0);
     finish<<<grid, threads>>>(n, hits.data(), state.data(), embedded.data(), owners.data(), invalid.data());
     gpu::check(cudaGetLastError(), "finalize OverSet cells");
     if (!invalid.download()[0]) throw std::runtime_error("no Top reachable from fluid seeds");
-    hits.reset();
     const auto first = thrust::counting_iterator<unsigned>(0);
     const auto end = thrust::copy_if(thrust::device, first, first+n, state.data(), active.data(), Retained{});
     active.resizeDiscard(end-active.data());
     selected.resizeDiscard(active.size());
     thrust::gather(thrust::device, active.data(), end, owners.data(), selected.data());
+    clock.record(times.compact);
+}
+
+Background Partition::download(const octree::OcTreeData& tree, bool cacheDmhNeighbors) const {
+    const auto n = tree.leafCount();
     Background bg;
     if (cacheDmhNeighbors) {
         DeviceArray<unsigned> packed(active.size() * 6);
@@ -472,14 +498,12 @@ Background partition(octree::OcTreeData& tree, Surfaces surfaces, unsigned block
         gpu::check(cudaMemcpy(bg.faceNeighbors.data(), packed.data(), packed.size() * sizeof(unsigned),
                               cudaMemcpyDeviceToHost), "download OverSet neighbors");
     }
-    neighbors.reset();
     bg.leaves = active.download();
     bg.topBlock = selected.download();
     bg.embedded = thrust::count(thrust::device, state.data(), state.data()+n, Embedded);
     bg.cut = thrust::count(thrust::device, state.data(), state.data()+n, Cut);
     bg.solid = n - bg.cut - bg.embedded - bg.leaves.size();
     bg.mesh = octree::extractLeafMesh(tree, active.data(), active.size());
-    clock.record(times.compact);
     return bg;
 }
 
@@ -556,8 +580,16 @@ Background generate(octree::OcTreeData& tree, const std::vector<Block>& blocks,
     }
     // Mixed coarse faces are handled by interpolation at export. Hole
     // cutting no longer changes the balanced tree or restarts refinement.
-    return partition(tree, surfaces, blocks.size(), seeds, opt.cacheDmhNeighbors,
-                     cells, elements.view(), times);
+    Partition partition;
+    partition.compute(tree,surfaces,blocks.size(),seeds,cells,elements.view(),times);
+    StageClock output;
+    partition.hits.reset();
+    if (!opt.cacheDmhNeighbors) partition.neighbors.reset();
+    auto result = partition.download(tree,opt.cacheDmhNeighbors);
+    output.record(times.compact);
+    return result;
 }
 
 } // namespace overset
+
+#include "Motion.cuh"

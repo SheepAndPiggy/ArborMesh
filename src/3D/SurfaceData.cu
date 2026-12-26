@@ -407,6 +407,18 @@ void refitTriangles(LbvhView posed, const int* parents, int* arrivals, BoxF* box
     }
 }
 
+void refitBoxes(const BoxTree& tree, const BoxD* bounds, const int* parents, int* arrivals, BoxF* boxes) {
+    const auto bvh = tree.view();
+    const auto n = bvh.triangleCount;
+    gatherBoxes<<<blocksFor(n), kBlockSize>>>(bounds, tree.sortedIds(), n, boxes);
+    checkLaunch("gather moving volume boxes");
+    if (n > 1) {
+        gpu::check(cudaMemset(arrivals, 0, (n-1)*sizeof(int)), "reset volume arrivals");
+        refitInternalBoxes<<<blocksFor(n), kBlockSize>>>(parents,bvh.left,bvh.right,arrivals,n,boxes);
+        checkLaunch("refit moving volume boxes");
+    }
+}
+
 BoxTree::BoxTree(const std::vector<BoxD>& bounds) {
     if (bounds.empty() || bounds.size() > std::numeric_limits<int>::max() / 2) {
         throw std::invalid_argument("BoxTree: invalid number of volume cells");
