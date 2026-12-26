@@ -18,15 +18,15 @@ __global__ void trackBounds(surface::LbvhView volume, surface::BoxF* prior, bool
             delta = fmaxf(delta,fabsf(box.lo[a]-prior[i].lo[a]));
             delta = fmaxf(delta,fabsf(box.hi[a]-prior[i].hi[a]));
         }
-        // 1.74 exceeds sqrt(3) including float rounding. Internal boxes
-        // are extrema of leaf bounds, so the same displacement bound holds.
-        atomicMax(displacement,__float_as_uint(1.74f*delta));
+        // Leaf extrema also bound displacement of every internal box.
+        atomicMax(displacement,__float_as_uint(nextafterf(delta,CUDART_INF_F)));
     }
     prior[i] = box;
 }
 
 __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverKey* keys,
-                              const ReceiverKey* old, unsigned prior, unsigned* matches) {
+                              const ReceiverKey* old, unsigned prior, const Candidates* previous,
+                              Candidates* current, const unsigned* displacement) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= n) return;
     const auto f = faces[i];
@@ -40,25 +40,69 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
         if (p.code < key.code || (p.code == key.code && p.side < key.side)) lo = mid+1;
         else hi = mid;
     }
-    matches[i] = lo < prior && old[lo].code == key.code && old[lo].level == key.level &&
-                 old[lo].side == key.side ? lo : UINT32_MAX;
+    const float movement = __uint_as_float(*displacement);
+    if (lo < prior && old[lo].code == key.code && old[lo].level == key.level &&
+        old[lo].side == key.side && previous[lo].clearance > movement) {
+        current[i] = previous[lo];
+        current[i].clearance = __fsub_rd(previous[lo].clearance,movement);
+        current[i].reused = 1;
+        return;
+    }
+
+    // The 37 samples share a thin face slab. Keep a margin around it so
+    // a small motion can reuse this candidate set, even across cell edges.
+    auto slab = octree::cellBox(s.tree.grid,key.code,key.level);
+    constexpr int normal[] = {4,2,1,3,0,5};
+    const int direction = normal[f.side], a = direction/2;
+    const double h = slab.hi[a]-slab.lo[a];
+    const double plane = direction%2 ? slab.hi[a] : slab.lo[a];
+    slab.lo[a] = nextafter(plane-h*.001,-CUDART_INF);
+    slab.hi[a] = nextafter(plane+h*.001,CUDART_INF);
+    const int base = s.bvh.triangleCount-1;
+    int stack[surface::kLbvhStackSize], depth = 0;
+    stack[depth++] = 0;
+    Candidates list{};
+    list.clearance = CUDART_INF_F;
+    while (depth) {
+        const int node = stack[--depth];
+        const auto box = s.bvh.boxes[node];
+        double gap = 0;
+        for (int d=0; d<3; ++d) {
+            gap = fmax(gap,__dsub_rd(box.lo[d],slab.hi[d]));
+            gap = fmax(gap,__dsub_rd(slab.lo[d],box.hi[d]));
+        }
+        if (gap > h*.5) {
+            list.clearance = fminf(list.clearance,__double2float_rd(gap));
+        } else if (node < base) {
+            stack[depth++] = s.bvh.left[node];
+            stack[depth++] = s.bvh.right[node];
+        } else if (list.count == Candidates::capacity) {
+            // A crowded face uses the original unbounded per-sample search.
+            ++list.count;
+            list.clearance = 0;
+            break;
+        } else {
+            list.nodes[list.count++] = node;
+        }
+    }
+    current[i] = list;
 }
 
 __global__ void updateSamples(Search s, const Face* faces, unsigned count, unsigned background,
-                              const unsigned* matches, const Hint* old, unsigned prior,
-                              Hint* next, Hit* hits, unsigned* counters, const std::uint64_t* previous) {
+                              const Candidates* lists, const unsigned* old, unsigned prior,
+                              unsigned* next, Hit* hits, unsigned* counters, const std::uint64_t* previous) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     const auto f = i/kSamples, k = i%kSamples;
     if (f >= count) return;
-    const bool bg = f < background;
-    const unsigned oldFace = bg ? matches[f] : prior+f-background;
-    Hint hint = prior && oldFace != UINT32_MAX ? old[std::size_t(oldFace)*kSamples+k] : Hint{kMissing,0};
-    if (!bg && previous && hint.node != kMissing) hint.node = previous[hint.node];
-    const auto hit = sampleDonor(s,faces[f],k,&hint,__uint_as_float(counters[0]),counters+1);
-    if (bg && hit.id < s.backgroundCount) hint = {};
-    if (!bg && hit.id >= s.backgroundCount) hint = {kMissing,0};
-    next[i] = hint;
-    hits[i] = hit;
+    if (f < background) {
+        hits[i] = sampleDonor(s,faces[f],k,nullptr,lists+f,counters+1);
+        return;
+    }
+    const auto j = i-background*kSamples;
+    unsigned hint = prior ? old[j] : kMissing;
+    if (previous && hint != kMissing) hint = previous[hint];
+    hits[i] = sampleDonor(s,faces[f],k,&hint,nullptr,counters+1);
+    next[j] = hits[i].id >= s.backgroundCount ? kMissing : hint;
 }
 
 // One thread per receiver. Mirror the strict/relaxed and mixed quadrant
@@ -106,10 +150,11 @@ __global__ void emitLinks(const Face* faces, unsigned count, const std::uint64_t
 struct DonorCache {
     interface::Receivers receivers;
     gpu::DeviceArray<ReceiverKey> keys, nextKeys;
-    gpu::DeviceArray<Hint> hints, nextHints;
+    gpu::DeviceArray<unsigned> hints, nextHints;
+    gpu::DeviceArray<Candidates> lists, nextLists;
     gpu::DeviceArray<Hit> hits;
     gpu::DeviceArray<surface::BoxF> boxes;
-    gpu::DeviceArray<unsigned> matches, counters;
+    gpu::DeviceArray<unsigned> counters;
     gpu::DeviceArray<std::uint64_t> offsets;
     gpu::DeviceArray<Connection> links;
     unsigned prior = 0;
@@ -143,9 +188,9 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     if (r.faces.size() > (UINT32_MAX-128)/kSamples) throw std::length_error("too many motion donor samples");
     const unsigned count = r.faces.size(), samples = count*kSamples;
     const Search search{view.tree,view.active,r.compact.data(),view.backgroundCount,volume,ids,view.nearCells};
-    c.matches.resizeDiscard(r.background);
+    c.nextLists.resizeDiscard(r.background);
     c.nextKeys.resizeDiscard(r.background);
-    c.nextHints.resizeDiscard(samples);
+    c.nextHints.resizeDiscard(r.top.size()*kSamples);
     c.hits.resizeDiscard(samples);
     c.offsets.resizeDiscard(count+1);
     c.counters.fillBytes(0);
@@ -155,9 +200,9 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     trackBounds<<<(view.nearCount+127)/128,128>>>(volume,c.boxes.data(),prior != 0,c.counters.data());
     gpu::check(cudaGetLastError(),"bound donor motion");
     previousFaces<<<(r.background+127)/128,128>>>(search,r.faces.data(),r.background,c.nextKeys.data(),
-        c.keys.data(),prior,c.matches.data());
+        c.keys.data(),prior,c.lists.data(),c.nextLists.data(),c.counters.data());
     gpu::check(cudaGetLastError(),"match previous receiver faces");
-    updateSamples<<<(samples+127)/128,128>>>(search,r.faces.data(),count,r.background,c.matches.data(),
+    updateSamples<<<(samples+127)/128,128>>>(search,r.faces.data(),count,r.background,c.nextLists.data(),
         c.hints.data(),prior,c.nextHints.data(),c.hits.data(),c.counters.data(),previous);
     gpu::check(cudaGetLastError(),"incremental donor search");
     reduceFaces<<<(count+127)/128,128>>>(count,c.hits.data(),c.offsets.data(),c.counters.data()+2);
@@ -177,6 +222,7 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     emitLinks<<<(count+127)/128,128>>>(r.faces.data(),count,offsets,c.hits.data(),c.links.data());
     gpu::check(cudaGetLastError(),"pack moving donor links");
     c.keys.swap(c.nextKeys);
+    c.lists.swap(c.nextLists);
     c.hints.swap(c.nextHints);
     c.prior = r.background;
     view.links = c.links.data();

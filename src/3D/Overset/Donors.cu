@@ -321,13 +321,15 @@ struct Hit {
     std::uint16_t holeBit = 0; // background sample facing a removed quadrant
 };
 
-struct Hint {
-    unsigned node;
+struct Candidates {
+    static constexpr unsigned capacity = 16;
+    unsigned nodes[capacity], count;
     float clearance;
+    unsigned reused;
 };
 
 __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
-                           Hint* hint = nullptr, float movement = 0, unsigned* reused = nullptr) {
+                           const Candidates* list = nullptr) {
     const double xyz[] = {p.x, p.y, p.z};
     uint32_t best = kMissing;
     double error = kRelaxed;
@@ -335,35 +337,18 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
     int top = 0;
     stack[top++] = 0;
     const int base = s.bvh.triangleCount - 1;
-    // A cached sole candidate is still unique if no excluded subtree
-    // could have moved as far as this fixed receiver sample. Recheck the
-    // actual current box and inverse map even when the certificate holds.
-    if (hint && hint->clearance > movement &&
-        surface::boxDistanceSq(s.bvh.boxes[hint->node],xyz) == 0) {
-        const auto id = s.sortedIds[hint->node-base];
-        const double e = inverseError(s.cells[id],p);
-        if (e < kRelaxed) {
-            hint->clearance = __fsub_rd(hint->clearance,movement);
-            atomicAdd(reused,1u);
-            return {s.backgroundCount+id,e < kStrict};
-        }
-    }
-    double clearance = CUDART_INF;
-    int sole = -1;
+    const bool useList = list && list->count <= Candidates::capacity;
+    if (useList) top = list->count;
     while (top) {
-        const int node = stack[--top];
-        const auto d2 = surface::boxDistanceSq(s.bvh.boxes[node], xyz);
-        if (d2 > 0.0) {
-            if (hint) clearance = fmin(clearance,d2);
-            continue;
-        }
+        --top;
+        const int node = useList ? int(list->nodes[top]) : stack[top];
+        if (surface::boxDistanceSq(s.bvh.boxes[node],xyz) > 0.0) continue;
         if (node < base) {
             stack[top++] = s.bvh.left[node];
             stack[top++] = s.bvh.right[node];
             continue;
         }
         const auto index = s.sortedIds[node - base];
-        if (hint) sole = sole == -1 ? node : -2;
         const auto cell = s.cells[index];
         if (s.backgroundCount + index == receiver) continue;
         const double e = inverseError(cell, p);
@@ -378,13 +363,11 @@ __device__ Hit volumeDonor(const Search& s, Vec3d p, uint32_t receiver,
             best = id;
         }
     }
-    if (hint) *hint = sole >= 0 && best != kMissing
-        ? Hint{unsigned(sole),__double2float_rd(0.999*sqrt(clearance))} : Hint{};
     return {best, error < kStrict};
 }
 
-__device__ Hit sampleDonor(const Search& s, Face face, int i, Hint* hint = nullptr,
-                           float movement = 0, unsigned* reused = nullptr) {
+__device__ Hit sampleDonor(const Search& s, Face face, int i, unsigned* hint = nullptr,
+                           const Candidates* list = nullptr, unsigned* reused = nullptr) {
     const auto& grid = s.tree.grid;
     if (face.cell < s.backgroundCount) {
         const auto leaf = s.leaves[face.cell];
@@ -413,7 +396,8 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i, Hint* hint = nullp
         const Vec3d p = lo + 0.5 * Vec3d{(1.0 + q.x) * (hi.x - lo.x),
                                          (1.0 + q.y) * (hi.y - lo.y),
                                          (1.0 + q.z) * (hi.z - lo.z)};
-        auto hit = volumeDonor(s, p, kMissing,hint,movement,reused);
+        if (list && list->reused) atomicAdd(reused,1u);
+        auto hit = volumeDonor(s,p,kMissing,list);
         // A sample on a quadrant boundary can find a donor belonging only
         // to the adjacent quadrant. Keep the link but require interior evidence.
         if (sample.x != 0 && sample.y != 0) hit.holeBit = 1u << quadrant;
@@ -438,14 +422,14 @@ __device__ Hit sampleDonor(const Search& s, Face face, int i, Hint* hint = nullp
         u[d] = t >= grid.unitCount[d] ? grid.unitCount[d] - 1 : static_cast<uint32_t>(t);
     }
     const auto code = morton::encode(u[0], u[1], u[2]);
-    if (hint && hint->node < s.tree.count && s.compact[hint->node] != kMissing &&
-        s.tree.codes[hint->node] <= code &&
-        code <= octree::lastDescendant(grid,s.tree.codes[hint->node],s.tree.levels[hint->node])) {
+    if (hint && *hint < s.tree.count && s.compact[*hint] != kMissing &&
+        s.tree.codes[*hint] <= code &&
+        code <= octree::lastDescendant(grid,s.tree.codes[*hint],s.tree.levels[*hint])) {
         atomicAdd(reused,1u);
-        return {s.compact[hint->node],true};
+        return {s.compact[*hint],true};
     }
     const auto leaf = octree::findLeaf(s.tree.codes, s.tree.count, code);
-    if (hint) hint->node = leaf;
+    if (hint) *hint = leaf;
     if (s.compact[leaf] != kMissing) return {s.compact[leaf], true};
     return volumeDonor(s, {xyz[0], xyz[1], xyz[2]}, face.cell);
 }
