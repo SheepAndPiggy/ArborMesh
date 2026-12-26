@@ -132,6 +132,58 @@ void changingCompetitor() {
     }
 }
 
+void grazingWitness() {
+    mesh::Geometry panel, lip;
+    panel.positions={{-.3,-.3,0},{.3,-.3,0},{0,.6,0}};
+    lip.positions={{.6,-.5,0},{.6,.5,0},{.8,0,-.1}};
+    panel.triangles=lip.triangles={{0,1,2}};
+    MotionGrid3D cfg{{{-2,-2,-2},{2,2,2}},{1,1,1},{-1.8,-1.8,-1.8},5,
+                     {{-1,-1,-1},{1,1,1}},1,feature::SizeFieldOptions{20,4,1.5,45}};
+    IbmMotion3D motion(cfg,std::array{panel,lip},true);
+    // A tiny height makes the sphere far larger than the domain, even
+    // though the active chord is short. The same lip then crosses the plane.
+    for (const double z : {2.e-12,1.e-12,-1.e-12,0.,2.e-12}) {
+        lip.positions[0].z=lip.positions[1].z=z;
+        const std::array frame{VertexFrame3D{panel.positions},VertexFrame3D{lip.positions}};
+        motion.updateVertices(frame);
+        const auto view=motion.sizeField();
+        const feature::SizeField cold(view.bvh,view.hMin,view.hMax,*cfg.sizing);
+        double a[2], b[2];
+        gpu::check(cudaMemcpy(a,view.gapH,sizeof(a),cudaMemcpyDeviceToHost),"moving grazing gap");
+        gpu::check(cudaMemcpy(b,cold.view().gapH,sizeof(b),cudaMemcpyDeviceToHost),"reference grazing gap");
+        for (int i=0;i<2;++i) check(std::abs(a[i]-b[i])<1e-12,"grazing witness mismatch");
+        if (z>0) check(a[0]<.2,"grazing constraint discarded");
+    }
+}
+
+void layerRepair() {
+    mesh::Geometry original;
+    original.positions={{-.83,-.64,-.19},{.76,-.51,-.08},{.17,.72,-.14},{-.32,.28,.27}};
+    original.triangles={{0,2,1},{0,1,3},{1,2,3},{2,0,3}};
+    for (const unsigned layers : {0u,1u,2u,4u}) {
+        MotionGrid3D cfg{{{-2,-2,-2},{2,2,2}},{1,1,1},{-1.7,-1.7,-1.7},6,
+                         {{-1.5,-1.5,-1.5},{1.5,1.5,1.5}},layers,
+                         feature::SizeFieldOptions{20,4,layers==1 ? 1.5 : 2.6,45}};
+        IbmMotion3D motion(cfg,original,true);
+        for (double shift : {.04,.43,-.29,.04}) {
+            auto shape=original;
+            for (auto& p:shape.positions) { p.x+=shift; p.z*=1.+1.4*shift; }
+            const VertexFrame3D frame{shape.positions};
+            motion.updateVertices({&frame,1});
+            const surface::SurfaceData surface(shape);
+            const feature::SizeField field(surface,1./32,1,*cfg.sizing);
+            OcTreeData cold(cfg.domain,cfg.root);
+            do {
+                cold.refineToSizeField(surface,field,cfg.level);
+            } while (cold.refineCutLayers(surface,layers).splitCount);
+            cold.classifyZones(cfg.seed);
+            const auto a=motion.tree().download(), b=cold.download();
+            check(a.codes==b.codes && a.levels==b.levels && a.flags==b.flags && a.zones==b.zones,
+                  "incremental field or CUT layers differ from cold mesh");
+        }
+    }
+}
+
 void pitch(const mesh::Geometry& wall, unsigned level, unsigned steps) {
     std::vector<Pose3D> poses;
     for (unsigned i=0; i<=steps; ++i) {
@@ -187,6 +239,8 @@ int main(int argc, char** argv) {
     try {
         gapTest();
         changingCompetitor();
+        grazingWitness();
+        layerRepair();
         vertexInput();
         if (argc==4) {
             const auto level = std::stoul(argv[2]), steps = std::stoul(argv[3]);

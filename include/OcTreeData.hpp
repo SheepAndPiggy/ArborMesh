@@ -321,7 +321,7 @@ private:
                                     const struct LocalGraph* local);
     friend class IbmMotion3D;
     friend class AdaptiveLayout3D;
-    BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers);
+    BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, bool afterField = false);
     void buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset);
 
     // Splits every leaf with split[i] != 0 into its eight children, keeping
@@ -336,7 +336,7 @@ private:
     // Runs balance rounds from the leaves whose state is non-zero.
     BalanceStats propagateBalance(surface::LbvhView bvh = {},
                                   const feature::SizeFieldView* field = nullptr,
-                                  Level maxLevel = kBaseLevel);
+                                  Level maxLevel = kBaseLevel, bool pendingOnly = false);
 
     GridGeometry grid_;
 

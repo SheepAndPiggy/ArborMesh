@@ -23,9 +23,11 @@ struct SizeFieldView {
     __device__ double at(const double p[3]) const;
     __device__ bool requiresSplit(const double p[3], double edge) const;
     __device__ double onSurfaceInBox(const surface::BoxD& box, bool& cut) const;
+    __device__ bool requiresSurfaceSplit(const surface::BoxD& box, bool& cut, double edge) const;
 
 private:
     __device__ double queryPoint(const double p[3], double cutoff, bool decisionOnly) const;
+    __device__ double queryBox(const surface::BoxD& box, bool& cut, double stopBelow) const;
 #endif
 };
 

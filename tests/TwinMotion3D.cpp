@@ -52,6 +52,58 @@ void dump(const T* p, std::size_t count) {
     if (std::fwrite(host.data(),sizeof(T),count,stdout)!=count) throw std::runtime_error("frame output");
 }
 
+#ifndef TWIN_BASELINE
+// The control uses the same posed coordinates and reference ordering as
+// the original motion algorithm. A second run re-sorts in world space,
+// where equal-radius witnesses can be resolved in a different order.
+void auditTree(const octree::MotionGrid3D& grid, const octree::IbmMotion3D& motion,
+               const feature::SizeField& full, unsigned frame) {
+    const auto field=full.view();
+    octree::AdaptiveLayout3D fresh;
+    octree::OcTreeData base(grid.domain,grid.root);
+    fresh.fitField(base,field,grid.level,grid.layers);
+    base.classifyZones(grid.seed);
+    const auto a=motion.tree().download();
+    const auto matches=[&](const auto& b) {
+        return a.codes==b.codes && a.levels==b.levels && a.flags==b.flags && a.zones==b.zones;
+    };
+    if (!matches(base.download())) throw std::runtime_error("IBM base-grid mismatch at "+std::to_string(frame));
+
+    std::vector<surface::TriangleD> triangles(field.bvh.triangleCount);
+    gpu::check(cudaMemcpy(triangles.data(),field.bvh.triangles,triangles.size()*sizeof(triangles[0]),
+                          cudaMemcpyDeviceToHost),"read posed triangles");
+    mesh::Geometry merged;
+    for (const auto& t:triangles) {
+        const auto k=unsigned(merged.positions.size());
+        for (const auto& v:t.v) merged.positions.push_back({v[0],v[1],v[2]});
+        merged.triangles.push_back({k,k+1,k+2});
+    }
+    surface::SurfaceData geometry;
+    geometry.build(merged,{},false);
+    const feature::SizeField sorted(geometry,field.hMin,field.hMax,*grid.sizing);
+    const auto ids=geometry.sortedTriangleIds().download();
+    const auto original=full.medialBalls().download(), reordered=sorted.medialBalls().download();
+    std::size_t witnesses=0;
+    double radius=0, chord=0;
+    for (unsigned j=0;j<reordered.size();++j) {
+        const auto& x=original[2*ids[j/2]+j%2];
+        const auto& y=reordered[j];
+        if ((x.contact<0)!=(y.contact<0)) throw std::runtime_error("re-sorted contact validity");
+        if (x.contact<0) continue;
+        witnesses+=unsigned(x.contact)!=ids[y.contact];
+        radius=std::max(radius,std::abs(x.radius-y.radius));
+        chord=std::max(chord,std::abs(x.contactDistance-y.contactDistance));
+    }
+    octree::OcTreeData rebuilt(grid.domain,grid.root);
+    do {
+        rebuilt.refineToSizeField(geometry,sorted,grid.level);
+    } while (rebuilt.refineCutLayers(geometry,grid.layers).splitCount);
+    rebuilt.classifyZones(grid.seed);
+    std::cout<<','<<a.codes.size()<<','<<rebuilt.leafCount()<<','<<matches(rebuilt.download())
+             <<','<<witnesses<<','<<radius<<','<<chord;
+}
+#endif
+
 void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, bool sized, int repeats, bool flex) {
     std::ifstream input(dir/"poses.txt");
     double time;
@@ -112,7 +164,11 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
     if (ibm) im=std::make_unique<octree::IbmMotion3D>(grid,std::array{wall,wall},adaptive);
     else ov=std::make_unique<overset::Motion3D>(grid,std::vector{block,block},adaptive);
     if (repeats>0) std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves,iterations,residual\n";
-    if (repeats<0) std::cout<<"frame,rays,reused_self,previous_bounds,searched,max_gap_delta,max_curvature_delta\n";
+    if (repeats<0) {
+        std::cout<<"frame,rays,reused_self,previous_bounds,searched,max_gap_delta,max_curvature_delta";
+        if (ibm && adaptive) std::cout<<",leaves,resorted_leaves,resorted_equal,changed_witnesses,radius_delta,chord_delta";
+        std::cout<<'\n';
+    }
     for (int r=0; r<=std::max(0,repeats); ++r) {
         for (unsigned i=0;i<poses.size();++i) {
             const auto start=std::chrono::steady_clock::now();
@@ -153,8 +209,10 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, b
                 const double gap=compare(view.gapH,cold.gapH,n);
                 const double curve=compare(view.curvatureH,cold.curvatureH,3ull*n);
                 std::cout<<i<<','<<stats.rays<<','<<stats.reusedSelf<<','<<stats.previousBounds<<','
-                         <<stats.searched<<','<<std::setprecision(17)<<gap<<','<<curve<<'\n';
+                         <<stats.searched<<','<<std::setprecision(17)<<gap<<','<<curve;
                 if (gap>1e-10 || curve>1e-10) throw std::runtime_error("twin field mismatch");
+                if (ibm && adaptive) auditTree(grid,*im,full,i);
+                std::cout<<'\n';
                 if (flex && !ibm) {
                     const auto actual=ov->downloadConnections();
                     const auto expected=overset::connectivity(ov->tree(),ov->downloadBackground(),ov->downloadBlocks());

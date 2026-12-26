@@ -17,6 +17,11 @@ __global__ void queryAPlane(feature::SizeFieldView view, double* results) {
     results[5] = view.at(q);
     results[6] = view.requiresSplit(p, results[0] - 1e-8);
     results[7] = view.requiresSplit(p, results[0] + 1e-8);
+    const surface::BoxD patch{{0.2, 0.2, -0.1}, {0.4, 0.4, 0.1}};
+    results[8] = view.requiresSurfaceSplit(patch,cut,results[1]) || !cut;
+    results[9] = view.requiresSurfaceSplit(patch,cut,results[1]+1.e-8) && cut;
+    results[10] = view.requiresSurfaceSplit(patch,cut,.05) || !cut;
+    results[11] = view.requiresSurfaceSplit({{0.2,0.2,.1},{.4,.4,.2}},cut,1.) || cut;
 }
 void near(double a, double b) {
     if (std::abs(a - b) > 1e-10 || !std::isfinite(a)) {
@@ -31,6 +36,21 @@ __global__ void queryThinFace(double* result) {
     const surface::TriangleD tri = {{{-1e9, 0, 0}, {1e9, 0, 0}, {0, 1, 0}}};
     const double h[3] = {1, 1, 1}, p[3] = {0, 0.4, 0.01};
     *result = feature::detail::triangleEnvelope(tri, h, 0.1, p, 0.5);
+}
+
+__global__ void checkDecision(unsigned* errors) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    const double width=i%8==0 ? 1.e-10 : .07*(i%17+1);
+    const surface::TriangleD tri={{{-.7,0,0},{.9,0,0},{-.37,width,.25*width}}};
+    const double p[]={.07*(int(i%43)-20),.03*(int(i/43%41)-19),.02*(int(i/1763)-12)};
+    const double h[]={.01,.04*(i%12+1),.02*(i%8+1)};
+    const double gap=i%3==0 ? .002 : .3;
+    const double g=.1*(i%20+1);
+    const double exact=feature::detail::triangleEnvelope(tri,h,gap,p,g);
+    const double thresholds[]={exact,nextafter(exact,CUDART_INF),nextafter(exact,0.),.05,.5,1.};
+    for (double edge:thresholds)
+        if (feature::detail::triangleRequiresSplit(tri,h,gap,p,g,edge)!=(exact<edge))
+            atomicAdd(errors,1u);
 }
 
 // A tiny patch faces the interior of a much larger triangle. Its witness
@@ -115,6 +135,11 @@ void testSmoothContactsDoNotContribute() {
 } // namespace
 int main() {
     try {
+        gpu::DeviceArray<unsigned> errors(1);
+        errors.fillBytes(0);
+        checkDecision<<<256,256>>>(errors.data());
+        gpu::check(cudaGetLastError(),"compare triangle split decisions");
+        if (errors.download().front()) throw std::runtime_error("triangle decision disagrees with envelope");
         testSmoothContactsDoNotContribute();
         testMedialSizeAtBothContacts();
         testOffNormalContactSize();
@@ -135,7 +160,7 @@ int main() {
         view.curvatureH = corners.data();
         view.gapH = gap.data();
         view.nodeMin = minima.data();
-        gpu::DeviceArray<double> out(8);
+        gpu::DeviceArray<double> out(12);
         queryAPlane<<<1, 1>>>(view, out.data());
         auto values = out.download();
         near(values[0], 0.16 + 0.4 * std::sqrt(0.25 * 0.25 - 0.02));
@@ -148,6 +173,10 @@ int main() {
         }
         near(values[6], 0);
         near(values[7], 1);
+        near(values[8], 0);
+        near(values[9], 1);
+        near(values[10], 0);
+        near(values[11], 0);
         queryThinFace<<<1, 1>>>(out.data());
         near(out.download()[0], 0.105);
     } catch (const std::exception& e) {

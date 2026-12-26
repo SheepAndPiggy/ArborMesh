@@ -135,10 +135,10 @@ motion::Field::Field(surface::LbvhView reference, const std::vector<unsigned>& c
     if (first!=n) throw std::invalid_argument("missing sizing body range");
     if (!deforming) {
         refresh(reference,{});
-        bodies.upload(segments);
         intrinsic.resizeDiscard(2ull*n);
-        prepare(reference,bodies.data(),bodies.size(),owners,sorted,intrinsic.data());
     }
+    bodies.upload(segments);
+    prepare(reference,bodies.data(),bodies.size(),owners,sorted,intrinsic.data());
     witness.resizeDiscard(2ull*n);
     witness.fillBytes(0xff);
     gap.resizeDiscard(n);

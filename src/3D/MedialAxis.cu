@@ -225,7 +225,13 @@ __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, 
     int stack[surface::kLbvhStackSize];
     int top = 0;
     stack[top++] = root;
-    const bool seeded = moving && best.face>=0;
+    // At a grazing tangency the radius may exceed the entire geometry by
+    // many orders of magnitude. In that regime the centre-distance test
+    // loses discrimination. Keep the candidate but use anchor-plane bounds.
+    const auto& global=bvh.boxes[0];
+    const double extent=fmax(global.hi[0]-global.lo[0],
+                        fmax(global.hi[1]-global.lo[1],global.hi[2]-global.lo[2]));
+    const bool seeded = moving && best.face>=0 && best.radius<extent*1.e7;
     while (top > 0) {
         const int node = stack[--top];
         if (moving && (node==omit || outsideBall(bvh.boxes[node],frame,best.radius))) continue;
@@ -598,12 +604,12 @@ __global__ void movingKernel(surface::LbvhView bvh, const motion::Segment* bodie
         if (best.face==previous) atomicAdd(counts+1,1u);
     }
     unsigned visits=0;
-    if (reuse && count<=16) {
+    if (count<=16) {
         for (unsigned b=0;b<count;++b) {
             const auto& body=bodies[b];
-            if (body.root==cached.root) continue;
+            if (reuse && body.root==cached.root) continue;
             if (body.root<0) {
-                best=search<true>(bvh,face,frame,best,0,cached.root,&visits);
+                best=search<true>(bvh,face,frame,best,0,reuse ? cached.root : -1,&visits);
                 break;
             }
             const double lower=boxBound(body.box,frame);
@@ -647,6 +653,7 @@ void motion::prepare(surface::LbvhView reference, Segment* bodies, unsigned coun
                      const unsigned* sorted, Self* intrinsic) {
     initRoots<<<(count+127)/128,128>>>(reference,bodies,count);
     gpu::check(cudaGetLastError(),"resolve body subtrees");
+    if (!intrinsic) return;
     const dim3 grid((reference.triangleCount+127)/128,2);
     intrinsicKernel<<<grid,128>>>(reference,bodies,owners,sorted,intrinsic);
     gpu::check(cudaGetLastError(),"cache intrinsic contacts");

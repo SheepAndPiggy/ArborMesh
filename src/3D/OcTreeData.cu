@@ -79,9 +79,13 @@ __global__ void initializeCutLevels(OcTreeDeviceView tree, surface::LbvhView bvh
                                      std::uint8_t* flags, unsigned* targets) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
-    const bool cut = surface::boxIntersectsSurface(bvh, cellBox(tree.grid, tree.codes[i], tree.levels[i]));
-    flags[i] = static_cast<std::uint8_t>((flags[i] & ~LeafSurface) | (cut ? LeafSurface : 0));
-    targets[i] = cut ? tree.levels[i] : 0;
+    if (flags) {
+        const bool cut = surface::boxIntersectsSurface(bvh, cellBox(tree.grid, tree.codes[i], tree.levels[i]));
+        flags[i] = static_cast<std::uint8_t>((flags[i] & ~LeafSurface) | (cut ? LeafSurface : 0));
+        targets[i] = cut ? tree.levels[i] : 0;
+    } else {
+        targets[i] = tree.flags[i] & LeafSurface ? tree.levels[i] : 0;
+    }
 }
 
 __global__ void propagateCutLevels(OcTreeDeviceView tree, const unsigned* targets, unsigned* next) {
@@ -100,9 +104,12 @@ __global__ void propagateCutLevels(OcTreeDeviceView tree, const unsigned* target
     }
 }
 
-__global__ void markCutLevels(OcTreeDeviceView tree, const unsigned* targets, std::uint8_t* split) {
+__global__ void markCutLevels(OcTreeDeviceView tree, const unsigned* targets, std::uint8_t* split,
+                              std::uint8_t* fieldFront) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < tree.count) split[i] = tree.levels[i] < targets[i];
+    if (i >= tree.count) return;
+    split[i] = tree.levels[i] < targets[i];
+    if (fieldFront) fieldFront[i] = tree.flags[i] & LeafPending;
 }
 
 // Tests the front leaves against the surface; marks surface leaves and
@@ -136,7 +143,7 @@ __device__ bool fieldSplit(feature::SizeFieldView field, const GridGeometry& gri
                            MortonCode code, Level level, bool testSurface, bool& cut) {
     const auto box = cellBox(grid,code,level);
     const auto edge = longestEdge(grid,code,level);
-    if (testSurface && edge > field.onSurfaceInBox(box,cut)) return true;
+    if (testSurface && field.requiresSurfaceSplit(box,cut,edge)) return true;
     if (cut) {
         for (unsigned c = 0; c < 8; ++c) {
             const double p[3] = {c & 1 ? box.hi[0] : box.lo[0],
@@ -175,24 +182,56 @@ __global__ void applySizeFieldFront(
                                          (cut ? LeafSurface : 0));
 }
 
-// Every internal node has one leftmost descendant. Evaluate it exactly
-// once, marking a collapse if its current size constraint permits it.
-__global__ void markCollapses(OcTreeDeviceView old, feature::SizeFieldView field, unsigned* mask) {
-    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i >= old.count) return;
+// IBM applies edge balance to a CUT parent even when its children no
+// longer touch that edge. Keeping a deep branch would skip that transient
+// constraint and make the mesh depend on frame history. Replay current
+// CUT roots in level order. Keep incremental coarsening on all other roots.
+__device__ unsigned rootIndex(const GridGeometry& grid, MortonCode code) {
+    unsigned x,y,z;
+    morton::decode(code >> (3*(grid.unitLevel-kBaseLevel)),x,y,z);
+    return x+grid.rootCount[0]*(y+grid.rootCount[1]*z);
+}
+
+__device__ bool startsRoot(const GridGeometry& grid, MortonCode code) {
+    const auto bits=3*(grid.unitLevel-kBaseLevel);
+    return !(code & ((1ull<<bits)-1));
+}
+
+__global__ void replayRoots(OcTreeDeviceView old, surface::LbvhView bvh, std::uint8_t* replay) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=old.count) return;
+    const auto code=old.codes[i];
+    if (!startsRoot(old.grid,code)) return;
+    replay[rootIndex(old.grid,code)] = old.levels[i]>kBaseLevel &&
+        surface::boxIntersectsSurface(bvh,cellBox(old.grid,code,kBaseLevel));
+}
+
+// Evaluate each internal node at its leftmost descendant.
+__global__ void markCollapses(OcTreeDeviceView old, feature::SizeFieldView field,
+                              const std::uint8_t* replay, unsigned* mask) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=old.count) return;
+    if (replay[rootIndex(old.grid,old.codes[i])]) return;
     unsigned bits = 0;
     for (int k = old.levels[i]-1; k >= kBaseLevel; --k) {
         if (old.codes[i] & (7ull << (3*(old.grid.unitLevel-k-1)))) break;
+        // Only non-CUT roots reach this loop. Their children cannot
+        // intersect either, so the centre alone decides the field split.
         bool cut = false;
-        if (!fieldSplit(field,old.grid,old.codes[i],k,true,cut)) bits |= 1u<<k;
+        if (!fieldSplit(field,old.grid,old.codes[i],k,false,cut)) bits |= 1u<<k;
     }
     mask[i] = bits;
 }
 
-__global__ void survivingLevels(OcTreeDeviceView old, const unsigned* mask, Level* levels) {
+__global__ void survivingLevels(OcTreeDeviceView old, const unsigned* mask,
+                                const std::uint8_t* replay, Level* levels) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= old.count) return;
     const auto code = old.codes[i];
+    if (replay[rootIndex(old.grid,code)]) {
+        levels[i] = startsRoot(old.grid,code) ? kBaseLevel : 0;
+        return;
+    }
     auto level = old.levels[i];
     for (int k = level-1; k >= kBaseLevel; --k) {
         const auto shift = 3*(old.grid.unitLevel-k);
@@ -203,12 +242,18 @@ __global__ void survivingLevels(OcTreeDeviceView old, const unsigned* mask, Leve
     levels[i] = level;
 }
 
-__global__ void compactLayout(const unsigned* indices, unsigned count, const MortonCode* codes,
-                              const Level* levels, MortonCode* out, Level* depth) {
+__global__ void compactLayout(const unsigned* indices, unsigned count, OcTreeDeviceView old,
+                              const Level* levels,
+                              MortonCode* out, Level* depth, std::uint8_t* flags) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= count) return;
-    out[i] = codes[indices[i]];
-    depth[i] = levels[indices[i]];
+    const auto j=indices[i];
+    out[i] = old.codes[j];
+    depth[i] = levels[j];
+    // A root needs full classification. Elsewhere only surviving old
+    // leaves need centre tests. A collapsed parent already passed one.
+    flags[i] = levels[j]==kBaseLevel ? (LeafPending|LeafSurface) :
+               (levels[j]==old.levels[j] ? LeafPending : LeafNone);
 }
 
 // Ordinary 2:1 violations start at level 3; CUT violations can start at 2.
@@ -283,7 +328,7 @@ __global__ void balanceFront(
     if (t >= frontCount) {
         return;
     }
-    const std::uint32_t i = front[t];
+    const std::uint32_t i = front ? front[t] : t;
     const Level level = levels[i];
     std::uint32_t u[3];
     morton::decode(codes[i], u[0], u[1], u[2]);
@@ -330,7 +375,7 @@ __global__ void balanceFront(
             }
         }
     }
-    keep[i] = revisit ? 1 : 0;
+    if (keep) keep[i] = revisit ? 1 : 0;
 }
 
 __global__ void scatterSplit(
@@ -775,36 +820,42 @@ void AdaptiveLayout3D::fitField(OcTreeData& tree, const feature::SizeFieldView& 
         below_.resizeDiscard(old.count);
         tree.keep_.resizeDiscard(old.count);
         tree.front_.resizeDiscard(old.count);
-        markCollapses<<<blocksFor(old.count),kBlockSize>>>(old,field,below_.data());
-        checkLaunch("check size-field parent requirements");
-        survivingLevels<<<blocksFor(old.count),kBlockSize>>>(old,below_.data(),tree.keep_.data());
-        checkLaunch("mark size-field collapses");
+        const auto* roots=old.grid.rootCount;
+        tree.nextFlags_.resizeDiscard(roots[0]*roots[1]*roots[2]);
+        auto* replay=tree.nextFlags_.data();
+        replayRoots<<<blocksFor(old.count),kBlockSize>>>(old,field.bvh,replay);
+        checkLaunch("classify moving CUT roots");
         auto first = thrust::counting_iterator<unsigned>(0);
         auto* ids = tree.front_.data();
+        markCollapses<<<blocksFor(old.count),kBlockSize>>>(old,field,replay,below_.data());
+        checkLaunch("check size-field parent requirements");
+        survivingLevels<<<blocksFor(old.count),kBlockSize>>>(old,below_.data(),replay,tree.keep_.data());
+        checkLaunch("mark size-field collapses");
         const auto n = thrust::copy_if(thrust::device,first,first+old.count,tree.keep_.data(),ids,IsNonZero{})-ids;
         tree.nextCodes_.resizeDiscard(n);
         tree.nextLevels_.resizeDiscard(n);
-        compactLayout<<<blocksFor(n),kBlockSize>>>(ids,n,old.codes,tree.keep_.data(),
-                                                    tree.nextCodes_.data(),tree.nextLevels_.data());
+        tree.flags_.resizeDiscard(n);
+        compactLayout<<<blocksFor(n),kBlockSize>>>(ids,n,old,tree.keep_.data(),
+            tree.nextCodes_.data(),tree.nextLevels_.data(),tree.flags_.data());
         checkLaunch("compact size-field layout");
         tree.codes_.swap(tree.nextCodes_);
         tree.levels_.swap(tree.nextLevels_);
-        tree.flags_.resizeDiscard(n);
-        tree.flags_.fillBytes(0);
         tree.state_.resizeDiscard(n);
     }
     // OverSet starts from its protected wall/Top layout. Only add the
     // physical wall field outside the interface band. IBM rechecks layers
     // after field-driven refinement, just like the static path.
-    for (;;) {
-        tree.state_.fillBytes(1);
-        tree.propagateBalance(field.bvh,&field,level);
-        tree.clearFlags(LeafFresh|LeafPending);
-        if (tree.grid_.overset || !layers) break;
-        const auto n = tree.leafCount();
-        tree.refineLayerView(field.bvh,layers);
-        if (tree.leafCount()==n) break;
+    tree.state_.fillBytes(1);
+    tree.propagateBalance(field.bvh,&field,level,!tree.grid_.overset);
+    if (!tree.grid_.overset && layers) {
+        // Each field pass clears Pending as it checks a leaf. Layer repair
+        // classifies its new children exactly, but only those children may
+        // still need a field split. No other leaf changed within the frame.
+        while (tree.refineLayerView(field.bvh,layers,true).splitCount) {
+            if (!tree.propagateBalance(field.bvh,&field,level,true).splitCount) break;
+        }
     }
+    tree.clearFlags(LeafFresh|LeafPending);
 }
 
 BalanceStats OcTreeData::balance() {
@@ -825,7 +876,7 @@ BalanceStats OcTreeData::refineCutLayers(const surface::SurfaceData& surface, un
     return refineLayerView(surface.view(),layers);
 }
 
-BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers) {
+BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers, bool afterField) {
     BalanceStats stats;
     stats.leafCount = leafCount();
     if (layers == 0 || leafCount() == 0) return stats;
@@ -835,7 +886,10 @@ BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers)
         const auto n = leafCount();
         targets.resizeDiscard(n);
         next.resizeDiscard(n);
-        initializeCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), bvh, flags_.data(), targets.data());
+        // A field pass already classified every leaf against this exact BVH.
+        // scatterSplit below then maintains those flags through layer splits.
+        initializeCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), bvh,
+            afterField ? nullptr : flags_.data(), targets.data());
         checkLaunch("initializeCutLevels");
         for (std::size_t layer = 0; layer < std::min<std::size_t>(layers, n); ++layer) {
             gpu::check(cudaMemcpy(next.data(), targets.data(), n * sizeof(unsigned), cudaMemcpyDeviceToDevice),
@@ -845,24 +899,23 @@ BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers)
             targets.swap(next);
         }
         split_.resizeDiscard(n);
-        markCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), targets.data(), split_.data());
+        markCutLevels<<<blocksFor(n), kBlockSize>>>(deviceView(), targets.data(), split_.data(),
+                                                   afterField ? state_.data() : nullptr);
         checkLaunch("markCutLevels");
         // Reuse the existing balance kernel with every leaf active, after
         // exact CUT classification has completed on the default stream.
-        state_.fillBytes(1);
-        const auto frontCount = collectFront();
-        keep_.resizeDiscard(n);
-        keep_.fillBytes(0);
-        balanceFront<<<blocksFor(frontCount), kBlockSize>>>(grid_, front_.data(), frontCount,
-            codes_.data(), levels_.data(), flags_.data(), n, split_.data(), keep_.data());
+        balanceFront<<<blocksFor(n), kBlockSize>>>(grid_, nullptr, n,
+            codes_.data(), levels_.data(), flags_.data(), n, split_.data(), nullptr);
         checkLaunch("CUT layer balance");
         ++stats.rounds;
         const auto splits = splitMarked(split_.data(), nullptr, bvh);
         if (splits == 0) break;
         stats.splitCount += splits;
     }
-    state_.fillBytes(0);
-    clearFlags(LeafFresh | LeafPending);
+    if (!afterField) {
+        state_.fillBytes(0);
+        clearFlags(LeafFresh | LeafPending);
+    }
     stats.leafCount = leafCount();
     gpu::check(cudaDeviceSynchronize(), "OcTreeData::refineCutLayers");
     return stats;
@@ -881,7 +934,8 @@ BalanceStats OcTreeData::balanceFrom(std::uint8_t flagMask, const surface::Surfa
 }
 
 BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh,
-                                          const feature::SizeFieldView* field, Level maxLevel) {
+                                          const feature::SizeFieldView* field, Level maxLevel,
+                                          bool pendingOnly) {
     BalanceStats stats;
     while (true) {
         const std::size_t frontCount = collectFront();
@@ -895,7 +949,7 @@ BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh,
             // Finish classification before balance reads neighboring flags.
             applySizeFieldFront<<<blocksFor(frontCount), kBlockSize>>>(
                 *field, deviceView(), front_.data(), static_cast<std::uint32_t>(frontCount),
-                maxLevel, stats.rounds == 0, flags_.data(), split_.data());
+                maxLevel, !pendingOnly && stats.rounds == 0, flags_.data(), split_.data());
             checkLaunch("applySizeFieldFront");
         }
         keep_.resizeDiscard(count);

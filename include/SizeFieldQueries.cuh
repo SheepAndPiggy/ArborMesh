@@ -1,6 +1,7 @@
 #pragma once
 
 #include <math_constants.h>
+#include <cfloat>
 
 namespace feature::detail {
 
@@ -44,8 +45,10 @@ __device__ inline double edgeEnvelope(const double* a, const double* b, double h
     return ha + (hb - ha) * (t / len) + g * sqrt(dot3(d, d));
 }
 
-__device__ inline double triangleEnvelope(const surface::TriangleD& tri, const double* h, double gap,
-                                          const double* p, double g) {
+// Keep the same FP contraction choices for sampling and for the last
+// ulp of a split decision, including at an exactly equal threshold.
+static __device__ __noinline__ double triangleEnvelope(const surface::TriangleD& tri,
+        const double* h, double gap, const double* p, double g) {
     // For collapsed triangles the segment envelopes cover the whole face.
     const auto edges = [&](bool varying) {
         double best = CUDART_INF;
@@ -101,6 +104,33 @@ __device__ inline double triangleEnvelope(const surface::TriangleD& tri, const d
         }
     }
     return fmax(minH, best);
+}
+
+// The closest point supplies an upper bound even when the minimum of
+// the graded field is elsewhere. A separating plane through the query
+// gives a lower bound by linearity at all three corners. Only decisive
+// bounds bypass the full interpolant, including on very skinny faces.
+__device__ inline bool triangleRequiresSplit(const surface::TriangleD& tri, const double* h,
+                                             double gap, const double* p, double g, double edge) {
+    double q[3], d[3];
+    surface::closestPointOnTriangle(tri,p,q);
+    double scale=0;
+    for (int k=0;k<3;++k) {
+        d[k]=p[k]-q[k];
+        scale+=fabs(p[k])+fabs(tri.v[0][k])+fabs(tri.v[1][k])+fabs(tri.v[2][k]);
+    }
+    const double radius=sqrt(dot3(d,d));
+    const double margin=1024*DBL_EPSILON*(g*scale+edge);
+    const double upper=fmin(gap,fmax(h[0],fmax(h[1],h[2])));
+    if (upper+g*radius < edge-margin) return true;
+    bool separated=radius>0;
+    for (int i=0;i<3;++i) {
+        double v[3];
+        for (int k=0;k<3;++k) v[k]=p[k]-tri.v[i][k];
+        separated &= g*dot3(d,v) > radius*((edge-fmin(gap,h[i]))+margin);
+    }
+    if (separated) return false;
+    return triangleEnvelope(tri,h,gap,p,g)<edge;
 }
 
 struct SizedPoint {
@@ -180,16 +210,20 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
     stack[top++] = 0;
     while (top && best > hMin) {
         const int node = stack[--top];
-        if (lower(node) >= best) {
+        // In decision mode we exit on the first improvement, so the
+        // lower bound already checked when pushing a child is still valid.
+        if ((!decisionOnly || node == 0) && lower(node) >= best) {
             continue;
         }
         const int t = node - (bvh.triangleCount - 1);
         if (t >= 0) {
+            if (decisionOnly) {
+                if (detail::triangleRequiresSplit(bvh.triangles[t],curvatureH+3ull*t,gapH[t],p,gradient,cutoff))
+                    return hMin;
+                continue;
+            }
             best = fmin(best, detail::triangleEnvelope(bvh.triangles[t], curvatureH + 3ull * t, gapH[t],
                                                        p, gradient));
-            if (decisionOnly && best < cutoff) {
-                break;
-            }
         } else {
             const int l = bvh.left[node], r = bvh.right[node];
             const double ll = lower(l), rr = lower(r);
@@ -214,6 +248,16 @@ __device__ inline double SizeFieldView::queryPoint(const double p[3], double cut
 }
 
 __device__ inline double SizeFieldView::onSurfaceInBox(const surface::BoxD& box, bool& cut) const {
+    return queryBox(box, cut, 0.);
+}
+
+__device__ inline bool SizeFieldView::requiresSurfaceSplit(const surface::BoxD& box, bool& cut,
+                                                            double edge) const {
+    return queryBox(box, cut, edge) < edge;
+}
+
+__device__ inline double SizeFieldView::queryBox(const surface::BoxD& box, bool& cut,
+                                                double stopBelow) const {
     double best = hMax;
     cut = false;
     int stack[surface::kLbvhStackSize];
@@ -222,7 +266,8 @@ __device__ inline double SizeFieldView::onSurfaceInBox(const surface::BoxD& box,
     const auto query = surface::toBoxF(box);
     while (top) {
         const int node = stack[--top];
-        if (!surface::overlaps(query, bvh.boxes[node]) || (cut && nodeMin[node] >= best)) {
+        if (!surface::overlaps(query, bvh.boxes[node]) ||
+            (cut && nodeMin[node] >= (stopBelow > 0. ? stopBelow : best))) {
             continue;
         }
         const int t = node - (bvh.triangleCount - 1);
@@ -236,16 +281,19 @@ __device__ inline double SizeFieldView::onSurfaceInBox(const surface::BoxD& box,
             continue;
         }
         cut = true;
+        // Still need the intersection flag even if this face cannot
+        // refine. Clip only when the threshold straddles the vertex sizes.
+        if (nodeMin[node] >= stopBelow && stopBelow > 0.) continue;
         const double* h = curvatureH + 3ull * t;
+        if (gapH[t] < stopBelow || fmax(h[0], fmax(h[1],h[2])) < stopBelow)
+            return hMin;
         const double lower = fmin(h[0], fmin(h[1], h[2]));
         if (gapH[t] <= lower || (h[0] == h[1] && h[0] == h[2])) {
             best = fmin(best, fmin(gapH[t], lower));
         } else {
             best = fmin(best, detail::clippedMinimum(tri, h, box, gapH[t]));
         }
-        if (best <= hMin) {
-            return hMin;
-        }
+        if (best <= hMin || best < stopBelow) return hMin;
     }
     return best;
 }
