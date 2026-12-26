@@ -11,8 +11,13 @@ struct Row {
     unsigned point, begin, end;
     double diagonal;
 };
+inline constexpr unsigned historyLimit=4;
+struct Mode {
+    mesh::Vec3d rhs, solution;
+};
 struct Solve {
-    double initial, rho, alpha, beta;
+    double initial, start, rho, alpha, beta;
+    double coefficient[historyLimit];
     unsigned iterations, state;
 };
 
@@ -27,6 +32,9 @@ public:
     std::size_t freePoints() const { return rows_.size(); }
 
 private:
+    Solve run(const mesh::Vec3d* reference, const mesh::Vec3d* wall);
+    unsigned rank_=0, capacity_=0;
+    gpu::DeviceArray<Mode> history_;
     gpu::DeviceArray<Pin> pins_, aliases_;
     gpu::DeviceArray<Row> rows_;
     gpu::DeviceArray<unsigned> column_, invalid_;

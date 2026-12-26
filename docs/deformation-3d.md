@@ -68,6 +68,14 @@ C++ 调用 `overset::Motion3D::updateVertices(frames,connect)`。输入与 IBM �
 
 程序只在首次变形时建立参考边图。壁面为给定位移，Top 位移为零，内部点 i 的三分量位移满足 `sum_j w_ij (u_i - u_j) = 0`，权重为参考边长平方的倒数。一条边只计一次。GPU 使用对角预条件共轭梯度，结束时从最终坐标增量重新计算残差。相对残差采用对角逆加权的二范数，允许上限为 1e-9。若迭代超过 8192 次、系统退化或无法确认单元有效，会报告错误。可读取 `MotionView::displacementIterations` 和 `displacementResidual`。该过程仅传播网格位移。
 
+参考边图固定时，方程的系数矩阵不随姿态改变。程序在 GPU 上最多保留四组独立的右端项与位移解，额外存储上限为 64 MiB。每帧对右端项做两次加权正交投影，只迭代求剩余分量。即使预测完全命中，仍会重新代入原方程验收。投影失败时清空历史并从零重算。历史空间不足时仍可处理任意新位移，只是需要更多迭代。投影方法参考 [Austin、Chalmers 与 Warburton 对重复求解的研究](https://faculty.nps.edu/aaustin/pubs/ACW2021.pdf)。
+
 每步重新生成近壁体的包围盒，验证单元并更新 LBVH。四面体验证有向体积。六面体先用三组有向边的行列式给出充分条件，无法确定时在参考立方体上计算三元二次张量积 Bernstein 系数界，即行列式在三个方向上的次数分别不超过 2。使用 27 点采样和张量换基，最多细分三层。位置不确定或接近奇异时保守拒绝。即便不请求供体或 DMH，这些检查也会执行。正雅可比只保证局部映射，不排除互相穿透和全局自交。
+
+对以上 OverSet 示例，可用 NumPy 独立检查保存帧的壁面位置、Top、内部点离散方程与六面体 27 点雅可比。传入 `--baseline 另一输出目录` 可同时逐帧对比顶点、单元属性和供体记录。
+
+```bash
+python3 -B tests/check_flexible_wings.py flex-ov flex-ov/frames
+```
 
 方法参考 [Johnen、Weill 与 Remacle 的 HEX8 有效性检验](https://arxiv.org/abs/1706.01613)和 [OpenFOAM 的网格位移扩散说明](https://doc.openfoam.com/2312/tools/pre-processing/mesh/generation/snappyhexmesh/layers/)。本实现使用参考边图和直接的 27 点换基。

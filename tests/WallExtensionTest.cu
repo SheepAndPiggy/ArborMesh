@@ -124,6 +124,28 @@ void test() {
         const octree::VertexFrame3D original{ref.wall.geometry.positions};
         motion.updateVertices({&original,1},false);
         verify(ref,motion.downloadBlocks().front());
+        // More independent RHSs than the cache can hold. A projection
+        // miss must use PCG and match an independently initialized solve.
+        for (unsigned i=0;i<7;++i) {
+            auto p=ref.wall.geometry.positions;
+            p[i].x+=.03;
+            p[(i+1)%8].z-=.02;
+            const octree::VertexFrame3D frame{p};
+            const auto result=motion.updateVertices({&frame,1},false);
+            if (i>=4) check(result.displacementIterations>0,"uncertified extrapolation");
+            auto solved=motion.downloadBlocks().front();
+            verify(ref,solved);
+            overset::Motion3D fresh(cfg,{ref},adaptive);
+            fresh.updateVertices({&frame,1},false);
+            auto independent=fresh.downloadBlocks().front();
+            for (std::size_t j=0;j<solved.volume.points.size();++j)
+                check(length(solved.volume.points[j]-independent.volume.points[j])<1.e-9,
+                      "history-dependent displacement");
+            if (!i) {
+                const auto repeated=fresh.updateVertices({&frame,1},false);
+                check(!repeated.displacementIterations,"repeated system not recycled");
+            }
+        }
         motion.updateDevice({});
         verify(ref,motion.downloadBlocks().front());
     }

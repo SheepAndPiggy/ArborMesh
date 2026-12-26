@@ -139,5 +139,11 @@ Extension::Extension(const std::vector<Block>& blocks) {
     product_.resizeDiscard(rows.size());
     invalid_.resizeDiscard(1);
     solve_.resizeDiscard(1);
+    // Bound the extra storage even for very large blocks.
+    if (!rows.empty()) {
+        constexpr std::size_t budget=64ull<<20;
+        capacity_=std::min<std::size_t>(historyLimit,budget/(rows.size()*sizeof(Mode)));
+        history_.resizeDiscard(capacity_*rows.size());
+    }
 }
 } // namespace overset::extension
