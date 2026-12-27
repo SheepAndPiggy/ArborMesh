@@ -14,9 +14,11 @@ using A=PeriodicAxes;
 void check(bool ok,const char* text) {if (!ok) throw std::runtime_error(text);}
 
 struct Row {
-    unsigned id[4],side[4],quadrant[4],coarse,count,kind;
+    // Explicit last word keeps the device-to-host record free of padding.
+    unsigned id[4],side[4],quadrant[4],coarse,count,kind,reserved;
     double shift;
 };
+static_assert(sizeof(Row)==16*sizeof(unsigned)+sizeof(double));
 __global__ void adjacency(DeviceMesh3D grid,Row* out) {
     const unsigned i=blockDim.x*blockIdx.x+threadIdx.x;
     if (i>=grid.cellCount()) return;
@@ -72,6 +74,14 @@ unsigned verify(const OcTreeData& tree) {
     gpu::check(cudaGetLastError(),"read periodic neighbors");
     const auto rows=result.download();
     constexpr int sides[]={4,2,1,3,0,5};
+    PeriodicPairs3D table;
+    const auto pairs=table.build(tree.deviceView());
+    std::vector<PeriodicPair3D> data(pairs.size());
+    if (!data.empty()) gpu::check(cudaMemcpy(data.data(),pairs.data(),pairs.size_bytes(),cudaMemcpyDeviceToHost),
+                                  "check periodic pairs");
+    const OcTreeDeviceView host{d.codes.data(),d.levels.data(),nullptr,nullptr,unsigned(n),g};
+    long double area[3]={};
+    std::size_t cursor=0;
     unsigned coarseFine=0;
     for (unsigned i=0;i<n;++i) for (int dir=0;dir<6;++dir) {
         const auto& row=rows[6*i+sides[dir]];
@@ -87,6 +97,24 @@ unsigned verify(const OcTreeData& tree) {
         const double shift=seam ? (dir%2 ? 1 : -1)*(g.upper[a]-g.origin[a]) : 0.;
         check(row.kind==unsigned(seam ? Boundary::Periodic : Boundary::Interior) && shift==row.shift,
               "wrong face type or shift");
+        if (seam && !(dir%2)) {
+            for (unsigned q=0;q<row.count;++q) {
+                const auto pair=data.at(cursor++);
+                check(pair.low==i && pair.high==row.id[q] && pair.lowSide()==unsigned(sides[dir]) &&
+                      pair.highSide()==row.side[q] && pair.axis==a && pair.period(g)==-shift,
+                      "compact periodic link");
+                check(pair.lowPart==(row.count==4 ? q : PeriodicPair3D::whole) &&
+                      pair.highPart==(d.levels[pair.high]<d.levels[i] ? row.coarse : PeriodicPair3D::whole),
+                      "compact periodic quadrant");
+                auto patch=pair.patch(host);
+                check(patch.lo[a]==g.origin[a] && patch.lo[a]==patch.hi[a],"wrong patch plane");
+                const auto high=cellBox(g,d.codes[pair.high],d.levels[pair.high]);
+                const auto low=cellBox(g,d.codes[i],d.levels[i]);
+                for (int k:{b,c}) check(patch.lo[k]==std::max(low.lo[k],high.lo[k]) &&
+                                         patch.hi[k]==std::min(low.hi[k],high.hi[k]),"wrong patch extent");
+                area[a]+=(patch.hi[b]-patch.lo[b])*(patch.hi[c]-patch.lo[c]);
+            }
+        }
         if (seam && row.count==4) ++coarseFine;
         for (int y=0;y<h;++y) for (int x=0;x<h;++x) {
             p[b]=corners[i][b]+x;
@@ -103,12 +131,18 @@ unsigned verify(const OcTreeData& tree) {
             check(row.coarse==opposite,"wrong subface on coarse neighbor");
         }
     }
+    check(cursor==data.size(),"duplicate periodic link");
+    for (int a=0;a<3;++a) {
+        const int b=(a+1)%3,c=(a+2)%3;
+        const double expected=g.isPeriodic(a) ? (g.upper[b]-g.origin[b])*(g.upper[c]-g.origin[c]) : 0.;
+        check(std::abs(area[a]-expected)<1.e-12,"periodic area mismatch");
+    }
     return coarseFine;
 }
 
 void probeAndBalance() {
     const Domain domain{{-1,-2,.125},{2.5,1.25,1.125}};
-    for (int mask=0;mask<8;++mask) for (bool over:{false,true}) {
+    for (int mask=0;mask<8;++mask) for (bool over:{false,true}) for (bool high:{false,true}) {
         OcTreeData t;
         if (over) t.buildOversetGrid(domain,{1,1,1},A(mask));
         else t.buildBaseGrid(domain,{1,1,1},A(mask));
@@ -117,9 +151,15 @@ void probeAndBalance() {
         for (int l=1;l<5;++l) {
             gpu::DeviceArray<std::uint8_t> mark;
             std::vector<std::uint8_t> h(t.leafCount(),0);
-            h.front()=1;
+            h.at(high ? h.size()-1 : 0)=1;
             mark.upload(h);
             t.splitLeaves(mark.data());
+        }
+        if (mask) {
+            PeriodicPairs3D pairs;
+            bool rejected=false;
+            try {pairs.build(t.deviceView());} catch (const std::invalid_argument&) {rejected=true;}
+            check(rejected && pairs.pairs().empty(),"unbalanced seam accepted");
         }
         t.balance();
         const auto pairs=verify(t);
