@@ -180,3 +180,32 @@ void setBands(octree::Refinement3D& requests) {
 - 设备端先用中心距离和单元半对角线筛选，再检查层次树上的盒间距离下界。对无法排除的候选计算相交和顶点、边对的欧氏距离。仅新拆分的子单元需要继续检查。距离带不会把未相交的单元标记为 CUT。
 - `bandShortfalls()` 返回 GPU 上各条带未满足的叶数。`stats().unmetBandLeaves` 对重叠带上的同一叶只计一次。超过层级、预算不足或仅诊断时要检查这些值。某个叶宽要求已经达到，不表示任意物理采样模板都有效。
 - [独立测试](../tests/DistanceBand3DTest.cu)比较立方体解析距离和斜面约束极小值，并检查运动、粗化、按物体筛选和预算回退。
+
+## 随物面变形的材料点
+
+一次最近查询可以把参考采样位置投影到三角面。用这组结果绑定材料点，后续帧沿用面号与重心权重，无需重做最近查询。固定空间的探针仍需重新查询。
+
+```cpp
+#include <ArborMesh3D.hpp>
+
+void bind(surface::SurfaceMap3D& map, octree::IbmMotion3D& motion,
+          std::span<const surface::SurfaceSample3D> hits) {
+    map.bind(motion.surfaceView(), hits);
+}
+
+void follow(surface::SurfaceMap3D& map, octree::IbmMotion3D& motion,
+            std::span<mesh::Vec3d> xyz, std::span<const mesh::Vec3d> nodeMotion,
+            std::span<mesh::Vec3d> siteMotion, std::span<const mesh::Vec3d> siteForce,
+            std::span<mesh::Vec3d> nodeForce, cudaStream_t stream) {
+    map.positions(motion.surfaceView(), xyz, stream);
+    map.gather(nodeMotion, siteMotion, stream);
+    map.transpose(siteForce, nodeForce, stream);
+}
+```
+
+- 绑定时使用同一帧生成的有效命中。绑定检查面号、物体号、顶点号和权重，对缺失点报告首个无效下标。失败后应重新绑定。权重和转置索引复制到设备，原查询结果可释放。`stencils()` 借出按点排列的三个原始顶点号及权重。
+- 保持同一物面所有者、顶点连接和面排列。每次运动后重新获取帧视图。重建物面、重排或需要改变附着关系时重新绑定。各物体顶点按输入顺序拼接，点位置是当初的**投影足点**随形变更新后的世界坐标。
+- `gather` 实施固定权重插值 G，`transpose` 实施 Gᵀ，按稳定的点顺序对各顶点求和。支持双精度标量与 Vec3d 设备数组。输入和输出不重叠，输出覆盖写入，无贡献顶点置零。绑定后这些操作与 `positions` 均按指定流排队，无每帧主机读回或分配。
+- 应用自行计算物理量。若要分配载荷，应先将压力、应力和积分权重换算成各点的合力。总力与关于相同原点的力矩按材料点位置计算，固定权重下满足虚功对偶关系。转置不包含重新选面、移动足点或权重变化的导数。
+
+[材料点回归](../tests/SurfaceMap3DTest.cu)覆盖独立运动、变形、跨流排序、标量和矢量映射及无效输入。
