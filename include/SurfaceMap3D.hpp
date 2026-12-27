@@ -25,7 +25,7 @@ public:
     void positions(TriangleView3D frame,std::span<mesh::Vec3d> sites,cudaStream_t stream=nullptr) const;
 
     // G maps vertex data to material sites. G^T sums weighted site data
-    // into the vertices in stable site order, including zero for unused vertices.
+    // into vertices with a fixed reduction order and zero for unused vertices.
     void gather(std::span<const double> vertices,std::span<double> sites,cudaStream_t stream=nullptr) const;
     void gather(std::span<const mesh::Vec3d> vertices,std::span<mesh::Vec3d> sites,
                 cudaStream_t stream=nullptr) const;

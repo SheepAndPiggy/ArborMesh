@@ -130,9 +130,48 @@ void transfer() {
     reject([&]{ map.bind(frame,view(hits)); });
     require(map.stencils().empty(),"failed bind kept a stale attachment");
 }
+
+void rowLengths() {
+    const mesh::Geometry panel{{{0,0,0},{1,0,0},{0,1,0},{1,1,0}},{{0,1,2},{1,3,2}}};
+    MotionGrid3D cfg{{{-2,-2,-2},{2,2,2}},{1,1,1},{},4,{{-1,-1,-1},{1.5,1.5,1}},0};
+    cfg.classifyZones=false;
+    IbmMotion3D motion(cfg,panel,true);
+    const Pose3D pose{};
+    const auto frame=motion.poseBodies({&pose,1});
+    SurfaceMap3D map;
+    for (unsigned n:{1u,63u,64u,65u,16384u,3u}) {
+        // First row has n entries, the last has 1. The two shared
+        // vertices get n+1. Rebind the same map across the threshold.
+        std::vector<V> points(n+1,{.25,.25,0});
+        points.back()={.75,.75,0};
+        std::vector<double> loads(n+1);
+        long double total=0;
+        for (unsigned i=0;i<n;++i) {
+            loads[i]=(i%3==0 ? 1. : -.5)/(i+1);
+            total+=loads[i];
+        }
+        loads.back()=2;
+        gpu::DeviceArray<V> input;
+        gpu::DeviceArray<SurfaceSample3D> hits(points.size());
+        gpu::DeviceArray<double> source,target(4);
+        input.upload(points);
+        source.upload(loads);
+        querySurface(frame,view(input),view(hits));
+        map.bind(frame,view(hits));
+        map.transpose(view(source),view(target));
+        const auto first=target.download();
+        const long double expect[]={.5L*total,.25L*total+.5L,.25L*total+.5L,1.L};
+        for (unsigned i=0;i<4;++i)
+            require(std::abs(first[i]-expect[i])<2e-14L,"long or short row sum");
+        target.fillBytes(0xff);
+        map.transpose(view(source),view(target));
+        require(target.download()==first,"transpose reduction not repeatable");
+    }
+}
 }
 int main() try {
     transfer();
+    rowLengths();
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';
     return 1;
