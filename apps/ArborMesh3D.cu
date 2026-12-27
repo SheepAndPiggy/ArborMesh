@@ -50,6 +50,7 @@
 #include "VertexSequence.hpp"
 #include "SurfaceNormals3D.hpp"
 #include "SurfaceSampling3D.hpp"
+#include "TopologyOutput3D.hpp"
 
 #include <cuda_runtime.h>
 
@@ -146,6 +147,8 @@ struct Options {
     bool independent = false, globalAxis = false;
     std::vector<std::pair<std::string,bool>> extraWalls;
     bool adaptive = false;
+    octree::PeriodicAxes periodic=octree::PeriodicAxes::None;
+    bool leafMap=false;
     mesh::Vec3d pivot, axis{0,0,1};
     unsigned exportEvery = 1;
     std::string surfacePath;
@@ -184,6 +187,11 @@ struct Options {
     bool dmh = false;
     std::string dmhOut;
     std::optional<double> iso;
+
+    std::filesystem::path pairPath() const {
+        if (dmh || foundationVtu) return std::filesystem::path(out)/"periodic.csv";
+        return out+"_periodic.csv";
+    }
 };
 
 [[noreturn]] void usage(const char* program, int status = 2) {
@@ -204,6 +212,8 @@ struct Options {
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
         "          [--stable-contacts]  resolve equal radii by input face index (requires --feature-size)\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
+        "          [--periodic xyz]  select x, y, z or a combination; write periodic patch CSV\n"
+        "          [--leaf-map]  write old/new background relationships between saved motion frames\n"
         "          IBM only, static or moving (fixed motion reports coverage only):\n"
         "          [--distance-band inside outside L] [--body-band bodyId inside outside L]\n"
         "          [--sample-points file]  x y z [level [maxEdge]] per row, world coordinates\n"
@@ -286,6 +296,18 @@ Options parse(int argc, char** argv) {
             if (!o.deform.empty()) throw std::invalid_argument("select one deformation manifest");
             o.deform=argv[++i];
             if (o.deform.empty()) throw std::invalid_argument("empty --deform path");
+        } else if (key == "--periodic") {
+            need(1);
+            const std::string axes=argv[++i];
+            if (axes.empty()) throw std::invalid_argument("empty --periodic axis list");
+            for (char axis:axes) {
+                if (axis<'x' || axis>'z' || (unsigned(o.periodic)&(1u<<(axis-'x'))))
+                    throw std::invalid_argument("--periodic expects distinct axes x, y, z");
+                o.periodic=o.periodic|octree::PeriodicAxes(1u<<(axis-'x'));
+            }
+        } else if (key == "--leaf-map") {
+            o.leafMap=true;
+            motionOptions=true;
         } else if (key == "--adaptive-motion") {
             o.adaptive = true;
             motionOptions = true;
@@ -626,6 +648,14 @@ Options parse(int argc, char** argv) {
     if (o.iso && !o.wallDistance) {
         throw std::invalid_argument("--iso needs --wall-distance");
     }
+    if (o.periodic!=octree::PeriodicAxes::None && !o.moving()) {
+        namespace fs=std::filesystem;
+        if (fs::exists(fs::symlink_status(o.pairPath())))
+            throw std::invalid_argument("periodic pair CSV already exists: "+o.pairPath().string());
+        if (!o.dmhOut.empty() && fs::weakly_canonical(fs::absolute(o.dmhOut))==
+                                fs::weakly_canonical(fs::absolute(o.pairPath())))
+            throw std::invalid_argument("--dmh-out conflicts with periodic pair CSV");
+    }
     return o;
 }
 
@@ -739,6 +769,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         if (!blocks.empty()) include(blocks[i].top.geometry,track);
     }
     octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),envelope,o.cutLayers};
+    grid.periodic=o.periodic;
     if (o.featureSizing) grid.sizing = o.sizing;
     std::vector<DeviceBasis> modes;
     gpu::DeviceArray<double> weights;
@@ -768,6 +799,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     if (o.surfaceFrames) surfaces.emplace(dir/"surface.pvd");
     if (!o.samplePoints.empty()) probes.emplace(dir/"samples.pvd");
     double updates = 0, exports = 0, dmhTime = 0, reads = 0, diagnostics = 0;
+    motion_io::TopologyOutput3D topology;
+    double topologyTime=0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
     unsigned maxIterations=0;
@@ -838,6 +871,14 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         }
         pvd.add(times[i],file);
         exports += lap(mark);
+        if (o.periodic!=octree::PeriodicAxes::None || o.leafMap) {
+            const auto tree=ibm ? ibm->deviceView() : overlap->deviceView().tree;
+            if (o.periodic!=octree::PeriodicAxes::None)
+                topology.periodic(dir/(stem+"_periodic.csv"),tree,bg.leaves,!o.adaptive);
+            if (o.leafMap)
+                topology.transition(dir/(stem+"_map.csv"),i,tree,bg.leaves,!o.adaptive);
+            topologyTime+=lap(mark);
+        }
         if (o.feedback() || surfaces) {
             const auto wall=ibm->surfaceView(o.needNormals());
             if (o.feedback()) {
@@ -894,6 +935,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         std::to_string(times.size())+" frames, "+std::to_string(cells)+" cells in last frame");
     if (samples) std::cout << "  reused donor samples: " << reused << " / " << samples << '\n';
     row("motion VTU and diagnostics", exports);
+    if (o.periodic!=octree::PeriodicAxes::None || o.leafMap)
+        row("topology tables and CSV",topologyTime);
     if (o.feedback() || surfaces) row("coverage and VTP exports", diagnostics);
     if (!o.dmhOut.empty()) row("motion DMH exports", dmhTime);
     if (!dmhFailure.empty()) throw std::runtime_error(dmhFailure);
@@ -926,7 +969,7 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
         std::to_string(nearCells) + " near-wall cells");
     if (o.moving()) return runMotion(o,domain,rootSize,{},std::move(blocks));
     octree::OcTreeData tree;
-    tree.buildOversetGrid(domain, rootSize);
+    tree.buildOversetGrid(domain, rootSize, o.periodic);
     const auto& grid = tree.grid();
     if (unsigned(o.level) > grid.unitLevel) throw std::invalid_argument("level exceeds Morton depth");
     row("base grid", lap(mark));
@@ -987,6 +1030,11 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
         row("  Foundation VTU files", times.vtu);
     }
 #endif
+    if (o.periodic!=octree::PeriodicAxes::None) {
+        auto begin=Clock::now();
+        const auto count=motion_io::TopologyOutput3D{}.periodic(o.pairPath(),tree.deviceView(),bg.leaves);
+        row("periodic pairs and CSV",lap(begin),std::to_string(count)+" patches");
+    }
     if (o.full) overset::writeVtu(o.out + ".vtu", bg, blocks);
     if (o.donors) {
         auto begin = Clock::now();
@@ -1018,6 +1066,8 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") usage(argv[0], 0);
         const Options o = parse(argc, argv);
+        if (o.periodic!=octree::PeriodicAxes::None && (o.dmh || o.foundationVtu || !o.dmhOut.empty()))
+            std::cout<<"  Periodic partners are in the CSV. Foundation files retain separate domain patches.\n";
         const Clock::time_point start = Clock::now();
         Clock::time_point mark = start;
         const octree::Domain domain{
@@ -1044,7 +1094,7 @@ int main(int argc, char** argv) {
         const surface::SurfaceData surfaceData(surfaceMesh);
         const double tLbvh = lap(mark);
 
-        octree::OcTreeData tree(domain, rootSize);
+        octree::OcTreeData tree(domain, rootSize, o.periodic);
         const double tBase = lap(mark);
         const std::size_t roots = tree.leafCount();
 
@@ -1144,6 +1194,10 @@ int main(int argc, char** argv) {
         std::size_t totalBytes = 0;
         gpu::check(cudaMemGetInfo(&freeBytes, &totalBytes), "cudaMemGetInfo");
 
+        if (o.periodic!=octree::PeriodicAxes::None) {
+            const auto count=motion_io::TopologyOutput3D{}.periodic(o.pairPath(),tree.deviceView());
+            row("periodic pairs and CSV",lap(mark),std::to_string(count)+" patches");
+        }
         octree::VtuWriteStats full;
         double tFull = 0.0;
         if (o.full) {
