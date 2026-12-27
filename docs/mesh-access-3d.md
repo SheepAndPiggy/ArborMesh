@@ -128,3 +128,9 @@ void advance(octree::IbmMotion3D& motion, octree::Refinement3D& requests,
 | orientation | Unknown 未检查，Open 有开放边，Closed 每条边有两个反向半边，Inconsistent 存在异常边 |
 
 Closed 仅证明上述边配对，不保证朝外、无自交或物体间无重叠。若需要内外符号，输入应是无自交、封闭且朝外的物面。开放片可进行距离、局部侧向及线段查询。外部已经维护姿态和排序时，也可为每个固定的 faces 与 inputIds 数组建立一个 `surface::NormalCache3D`，调用 `orient(frame)`。输入拓扑和排序映射须保持不变，revision 设置为零时强制重算。见[连接与变形回归](../tests/SurfaceFrame3DTest.cu)。
+
+### 仅判断遮挡
+
+`surface::anySegmentHit(frame, a, b, tMin)` 与检查 `firstSegmentHit(...).triangle >= 0` 使用相同区间与共享特征规则。只要发现一个有效交点就停止。可直接传 `surface::anySegmentHit(bvh, a, b, tMin, parents)`。最后一个参数非空时沿父索引回溯，无需维护遍历栈；为空时使用有界栈。不应通过此接口决定穿越顺序。需要跳过第一个交点时用 `firstSegmentHit` 取命中参数并再次查询。
+
+两种查询都对包围盒做向外舍入的区间筛选。若已能证明下界以后的整段都在平面同侧，就无需精确计算起点自交。剩余情况仍检查双精度几何，包括近掠、共享边和顶点。`visibility_bench wing.vtu` 在四组各 141,161 条射线上逐条比较两种查询，再用 CUDA 事件计时。输入使用 `examples/pitch3d.py` 生成的参考翼，内部按 0.4 缩放。该微基准使用按三角面排序的采样云，只覆盖几何查询。

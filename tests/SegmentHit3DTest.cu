@@ -23,6 +23,9 @@ __global__ void intersect(surface::TriangleView3D wall,const Segment* segments,u
     const auto raw=surface::firstSegmentHit(wall.bvh,a,b,s.lower);
     if ((raw.triangle<0)!=(hits[i].triangle<0) || raw.t!=hits[i].t ||
         raw.inputId!=unsigned(raw.triangle)) hits[i].t=-1;
+    const auto any=surface::anySegmentHit(wall,a,b,s.lower);
+    const auto stack=surface::anySegmentHit(wall.bvh,a,b,s.lower);
+    if (any!=stack || any!=(raw.triangle>=0)) hits[i].t=-1;
 }
 
 void verify(surface::TriangleView3D view,const std::vector<Segment>& lines) {
@@ -56,6 +59,10 @@ void plates() {
         {{.5,.5,-1},{.5,.5,1},.5,2,.75},
         {{.5,.5,-1},{.5,.5,1},left,0,.5},
         {{.5,.5,-1},{.5,.5,1},.75},
+        {{.5,.5,-1},{.5,.5,1},std::nextafter(.75,0.),2,.75},
+        {{-.0,-.0,.5},{.0,.0,-.5},0,0,.5},
+        {{.0,.0,-.5},{-.0,-.0,.5},0,0,.5},
+        {{.5,1.,.5},{.5,1.,-.5},0,0,.5},
         {{0,0,-1},{0,0,0},0,0,1},         // shared vertex at the end
         {{1,1,0},{1,1,1},0,2,.5},         // start contact excluded
         {{.8,.2,1},{.8,.2,-1},0,2,.25},
