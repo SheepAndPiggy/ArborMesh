@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DeviceMesh3D.hpp"
+#include "SurfaceQueries3D.cuh"
 
 namespace octree {
 

@@ -46,3 +46,19 @@ void firstFrame(const mesh::Geometry& reference, const mesh::Vec3d* devicePoints
 ## 相切和浮点边界
 
 三角形与盒子的相交测试直接使用盒子端点。普通投影用双精度误差界筛选，临界投影使用浮点展开恢复符号。这样可区分贴边与间隔一个浮点单位的真实缝隙。设计参考 [Shewchuk 的自适应几何谓词](https://www.cs.cmu.edu/~quake/robust.html)。测试覆盖精确相切、两种绕序、斜边和斜面的最小间隔。使用正常 IEEE 双精度配置，避免启用会破坏误差补偿的重关联和快速数学选项。
+
+## 有限线段的可见性
+
+在 CUDA 核函数内读取当前姿态，检查两个世界坐标点之间是否有物面。无需法向、区域标签或额外的加速结构。
+
+```cpp
+// wall 为 surface::TriangleView3D，a 和 b 为 double[3]。
+const auto hit = surface::firstSegmentHit(wall, a, b, tMin);
+if (hit.triangle >= 0) {
+    // 交点 a + hit.t * (b - a)，原始输入面号 hit.inputId
+}
+```
+
+也可直接传 `surface::firstSegmentHit(bvh, a, b, tMin, inputIds)`。缺省下界为 0。命中参数位于 `(max(0,tMin), 1]`，下界按**参数**传入。需要跳过物理长度 δ 时用 δ 除以线段长度。参数为双精度，比较的是返回的浮点值。上界命中有效，不能用 t=1 判断未命中。
+
+对两侧均测试，三角形包含共享边和顶点。完全共面、退化面、零长线段、非有限端点与非有限下界不产生横穿。近乎平行时复核有向体积并按需补偿交点参数。参数相同时取较小 inputId。未提供映射时 inputId 等于排序面号。无命中返回 triangle=-1、inputId=UINT32_MAX。此接口不决定法向、边界条件或可微性。见[线段回归](../tests/SegmentHit3DTest.cu)。

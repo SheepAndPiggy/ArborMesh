@@ -133,6 +133,7 @@ if(BUILD_TESTING)
     endif()
     foreach(test_name
         mesh_access3d_test:tests/MeshAccess3DTest.cu
+        segment_hit3d_test:tests/SegmentHit3DTest.cu
         wall_extension_test:tests/WallExtensionTest.cu
         overset_test:tests/OversetTest.cu
         overset_coverage_test:tests/OversetCoverageTest.cu

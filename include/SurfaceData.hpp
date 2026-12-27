@@ -213,6 +213,11 @@ template<int N> struct Sum {
         product(fma(a,b,-p),c); product(p,c);
     }
     SURFACE_HD int sign() const { return !n ? 0 : x[n-1]>0 ? 1 : -1; }
+    SURFACE_HD double value() const {
+        double a=0;
+        for (int i=0;i<n;++i) a+=x[i];
+        return a;
+    }
 };
 
 #ifdef __CUDACC__
@@ -220,7 +225,8 @@ template<int N> struct Sum {
 #else
 #define SURFACE_RARE inline
 #endif
-SURFACE_RARE int edgeSign(double x,double y,double u,double v,double a,double b) {
+SURFACE_RARE int edgeSign(double x,double y,double u,double v,double a,double b,
+                          double* value=nullptr) {
     // A query can sit one representable step from zero. Shift the
     // binary exponent before forming the products to retain that step.
     const double scale=fmax(fmax(fabs(x),fabs(y)),fmax(fmax(fabs(u),fabs(v)),fmax(fabs(a),fabs(b))));
@@ -230,10 +236,11 @@ SURFACE_RARE int edgeSign(double x,double y,double u,double v,double a,double b)
     s.product(x,v); s.product(-y,u);
     s.product(u,b); s.product(-v,a);
     s.product(a,y); s.product(-b,x);
+    if (value) *value=ldexp(s.value(),k==1. ? 0 : -360);
     return s.sign();
 }
 
-SURFACE_RARE int planeSign(const TriangleD& tri,const double* p) {
+SURFACE_RARE int planeSign(const TriangleD& tri,const double* p,double* value=nullptr) {
     // det(B-A,C-A,P-A), expanded in the original world coordinates
     // (24 products of three doubles, each occupies at most four terms).
     Sum<96> s;
@@ -251,6 +258,7 @@ SURFACE_RARE int planeSign(const TriangleD& tri,const double* p) {
             s.triple(-v*scale,b[l]*scale,c[k]*scale);
         }
     }
+    if (value) *value=ldexp(s.value(),scale==1. ? 0 : -540);
     return s.sign();
 }
 #undef SURFACE_RARE
