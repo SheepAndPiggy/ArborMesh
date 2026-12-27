@@ -23,21 +23,10 @@ public:
         }
     }
 
-    void publish(OcTreeDeviceView current,bool adaptive,const AdaptiveLayout3D& layout) {
-        if (previous_.count) {
-            if (!adaptive) view_=mesh3d::LeafMapView3D::identity(current.count);
-            else {
-                if (!saved_ && !layout.previousStarts())
-                    throw std::logic_error("old leaf storage is no longer available");
-                view_=index_.build(previous_,current);
-            }
-        }
-        published_=true;
-    }
+    void publish(OcTreeData& tree,bool adaptive,const AdaptiveLayout3D& layout);
 
     mesh3d::LeafMapView3D view() const {return view_;}
 private:
-    mesh3d::LeafMap3D index_;
     mesh3d::LeafMapView3D view_{};
     OcTreeDeviceView previous_{};
     gpu::DeviceArray<MortonCode> keys_;

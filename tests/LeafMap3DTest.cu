@@ -238,6 +238,9 @@ void tracked() {
             else motion.updateDevice(k==4 ? moved : Pose3D{});
             auto next=bounds(motion.tree());
             const auto map=motion.leafMap();
+            // Populating lazily cached views must not consume map storage.
+            motion.surfaceView(true);
+            require(motion.deviceMesh().hasAdjacency(),"missing neighbors");
             require((map.oldToNew==nullptr)==(path==0),"fixed background should not allocate index arrays");
             verify(map,last,next);
             last=std::move(next);

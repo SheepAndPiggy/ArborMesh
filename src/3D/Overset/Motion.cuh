@@ -306,7 +306,7 @@ struct Motion3D::State {
                          partition.fullFaces ? LocalGraph{} : graph,partition.owners,partition.scratch);
         }
         poses.assign(next.begin(),next.end());
-        if (transitions) transitions->publish(view.tree,adaptive,layout);
+        if (transitions) transitions->publish(tree,adaptive,layout);
         ready = true;
         return view;
     }

@@ -1,4 +1,5 @@
 #include "LeafMap3D.hpp"
+#include "MotionLeafMap.cuh"
 #include "OctreeNeighbors.cuh"
 
 #include <algorithm>
@@ -52,19 +53,20 @@ __global__ void complete(const MortonCode* a,const MortonCode* b,unsigned n,unsi
 void requireTree(OcTreeDeviceView tree) {
     if (!tree.count || !tree.codes) throw std::invalid_argument("leaf mapping needs a complete forest");
 }
-} // namespace
 
-LeafMapView3D LeafMap3D::build(OcTreeDeviceView before,OcTreeDeviceView after,cudaStream_t stream) {
+LeafMapView3D indexIntervals(OcTreeDeviceView before,OcTreeDeviceView after,
+                             gpu::DeviceArray<unsigned>& forward,gpu::DeviceArray<unsigned>& reverse,
+                             cudaStream_t stream) {
     requireTree(before);
     requireTree(after);
     if (before.grid!=after.grid)
         throw std::invalid_argument("leaf mapping requires identical background lattices");
     const auto n=before.count,m=after.count;
-    oldToNew_.resizeDiscard(std::size_t(n)+1);
-    newToOld_.resizeDiscard(std::size_t(m)+1);
+    forward.resizeDiscard(std::size_t(n)+1);
+    reverse.resizeDiscard(std::size_t(m)+1);
     const unsigned blocks=(std::max(n,m)-1)/threads+1;
-    auto* f=oldToNew_.data();
-    auto* r=newToOld_.data();
+    auto* f=forward.data();
+    auto* r=reverse.data();
     // Small arrays fit in cache. A separate bounds pass costs more than
     // it saves below the crossover measured on the moving-wing layouts.
     if (std::max(n,m)<(1u<<18)) {
@@ -75,7 +77,12 @@ LeafMapView3D LeafMap3D::build(OcTreeDeviceView before,OcTreeDeviceView after,cu
         complete<<<blocks,threads,0,stream>>>(before.codes,after.codes,n,m,f,r);
     }
     gpu::check(cudaGetLastError(),"index leaf intervals");
-    return {oldToNew_.data(),newToOld_.data(),n,m};
+    return {f,r,n,m};
+}
+} // namespace
+
+LeafMapView3D LeafMap3D::build(OcTreeDeviceView before,OcTreeDeviceView after,cudaStream_t stream) {
+    return indexIntervals(before,after,oldToNew_,newToOld_,stream);
 }
 
 void LeafMap3D::capture(OcTreeDeviceView before,cudaStream_t stream) {
@@ -94,3 +101,18 @@ LeafMapView3D LeafMap3D::advance(OcTreeDeviceView after,cudaStream_t stream) {
     return result;
 }
 } // namespace mesh3d
+
+void octree::MotionLeafMap::publish(OcTreeData& tree,bool adaptive,const AdaptiveLayout3D& layout) {
+    if (previous_.count) {
+        if (!adaptive) view_=mesh3d::LeafMapView3D::identity(tree.leafCount());
+        else {
+            if (!saved_ && !layout.previousStarts())
+                throw std::logic_error("old leaf storage is no longer available");
+            // Must run after the last use of the local graph and donor search.
+            // Both the old work queue and the union-find labels are scratch
+            // until the next update, which also ends the borrowed map's life.
+            view_=mesh3d::indexIntervals(previous_,tree.deviceView(),tree.labels_,tree.front_,nullptr);
+        }
+    }
+    published_=true;
+}

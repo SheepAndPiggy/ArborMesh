@@ -299,7 +299,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion*
                 tree_.deviceFlags(),invalid_.data(),limit ? cutBits_.data() : nullptr);
             gpu::check(cudaGetLastError(),"update fixed IBM surface flags");
         }
-        if (leafMap_) leafMap_->publish(tree_.deviceView(),adaptive_,layout_);
+        if (leafMap_) leafMap_->publish(tree_,adaptive_,layout_);
         frameReady_=true;
         return tree_.deviceView();
     }
@@ -339,7 +339,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion*
         gpu::check(cudaGetLastError(),"update IBM zones");
     }
     tree_.zonesValid_ = true;
-    if (leafMap_) leafMap_->publish(tree_.deviceView(),adaptive_,layout_);
+    if (leafMap_) leafMap_->publish(tree_,adaptive_,layout_);
     frameReady_=true;
     return tree_.deviceView();
 }

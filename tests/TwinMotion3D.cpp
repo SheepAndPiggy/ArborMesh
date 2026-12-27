@@ -325,7 +325,7 @@ int main(int argc,char** argv) {
         if ((kind!="ibm" && kind!="overset") || (mode!="fixed" && mode!="adaptive") ||
             level<1 || level>22 || std::stoi(argv[5])<0 || std::stoi(argv[5])>2 ||
             (audit ? !std::stoi(argv[5]) : (!check && repeats<0)) || (topologyOnly && (kind!="ibm" || audit)) ||
-            (indices && !check && repeats<=0))
+            (indices && audit))
             throw std::invalid_argument("invalid benchmark parameters");
         run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5]),repeats,flex,topologyOnly,
             periodic,indices,nearSeam,tracked);

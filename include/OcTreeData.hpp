@@ -355,6 +355,7 @@ public:
 
 private:
     friend class LocalPartition;
+    friend class MotionLeafMap;
     const std::uint32_t* labelGraph(const std::uint8_t* barriers, const std::uint32_t* cache,
                                     const struct LocalGraph* local);
     friend class IbmMotion3D;
