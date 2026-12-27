@@ -205,17 +205,22 @@ void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level lev
 
 void AdaptiveLayout3D::update(OcTreeData& tree,surface::LbvhView bvh,Level level,unsigned layers,
                               Refinement3D& requests) {
-    requests.check(tree.deviceView(),level);
+    update(tree,surface::TriangleView3D{bvh},level,layers,requests);
+}
+
+void AdaptiveLayout3D::update(OcTreeData& tree,surface::TriangleView3D wall,Level level,unsigned layers,
+                              Refinement3D& requests) {
+    requests.check(tree.deviceView(),level,wall);
     // A single key covers a whole old interval only up through its
     // first split. Larger jumps, wide CUT bands and hard leaf limits
     // use the transactional post-layout path.
-    if (requests.budget_ || requests.multiLevel_ || layers>2) {
-        updateImpl(tree,bvh,level,layers,nullptr);
+    if (requests.budget_ || requests.multiLevel_ || layers>2 || !requests.bands_.empty()) {
+        updateImpl(tree,wall.bvh,level,layers,nullptr);
         previous_=nullptr;
-        requests.refine(tree,level,{bvh},layers,nullptr);
+        requests.refine(tree,level,wall,layers,nullptr,true);
     } else {
-        updateImpl(tree,bvh,level,layers,&requests);
-        requests.evaluate(tree.deviceView(),level);
+        updateImpl(tree,wall.bvh,level,layers,&requests);
+        requests.evaluate(tree.deviceView(),level,wall);
     }
 }
 

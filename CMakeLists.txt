@@ -140,6 +140,7 @@ if(BUILD_TESTING)
         refinement3d_test:tests/Refinement3DTest.cu
         surface_frame3d_test:tests/SurfaceFrame3DTest.cu
         proximity3d_test:tests/Proximity3DTest.cu
+        distance_band3d_test:tests/DistanceBand3DTest.cu
         wall_extension_test:tests/WallExtensionTest.cu
         overset_test:tests/OversetTest.cu
         overset_coverage_test:tests/OversetCoverageTest.cu

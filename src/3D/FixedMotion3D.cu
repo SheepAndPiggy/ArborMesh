@@ -255,6 +255,8 @@ surface::LbvhView IbmMotion3D::stage(std::span<const Pose3D> poses,VertexMotion*
 OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion* vertices,
                                     Refinement3D* requests,const Vec3d* direct) {
     const auto bvh=stage(poses,vertices,direct);
+    const auto wall=requests && !requests->bands_.empty() ? surfaceView(requests->signedBands_)
+                                                         : surface::TriangleView3D{bvh};
     if (sizing_) currentField_=sizing_->update(config_,tree_.grid(),reference_,bvh,owners_.data(),
                                               poses,parents_.data(),arrivals_.data(),
                                               vertices ? std::span<const unsigned>(vertices->changed)
@@ -263,11 +265,11 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion*
         neighborsValid_=false;
         if (config_.sizing) {
             layout_.fitField(tree_,currentField_,config_.level,config_.layers);
-            if (requests) requests->refine(tree_,config_.level,{bvh},config_.layers,&currentField_);
+            if (requests) requests->refine(tree_,config_.level,wall,config_.layers,&currentField_);
         } else if (requests) {
-            layout_.update(tree_,bvh,config_.level,config_.layers,*requests);
+            layout_.update(tree_,wall,config_.level,config_.layers,*requests);
         } else layout_.update(tree_,bvh,config_.level,config_.layers);
-    } else if (requests) requests->assess(tree_.deviceView(),config_.level);
+    } else if (requests) requests->assess(tree_.deviceView(),config_.level,wall);
     if (!config_.classifyZones) {
         if (!adaptive_) {
             const auto limit=interfaces::workLimit(tree_.leafCount(),bvh.triangleCount);

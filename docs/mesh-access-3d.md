@@ -157,3 +157,26 @@ void sample(octree::IbmMotion3D& motion, std::span<const mesh::Vec3d> sites,
 - 静态几何可传 `surface::TriangleView3D{data.view(),data.sortedTriangleIds().data()}`。外部自建视图须保证 BVH 有效、面排列是完整置换、bodyIds 按原始面号索引。已知方向的动态外部层次树也可直接使用。
 
 [高精度穷举回归](../tests/Proximity3DTest.cu)检查移动、错误提示、距离截断、多物体、极细三角形和坐标尺度。[采样基准](../tests/ProximityBench3D.cu)使用 `proximity_bench wing.vtu 5 30`，每个初始背景叶放置 8 个固定采样点，再让物面运动和弯曲，每帧对照旧距离查询、完整特征查询和带提示查询。
+
+## 按世界距离加密
+
+`DistanceBand3D` 指定离三角物面的内、外两侧距离，作用于**与距离带相交的闭单元盒**。带宽使用输入几何的长度单位，不随根步长或层级的改变而重新换算。可以叠加多条、与几何尺寸场和采样点要求合并。
+
+```cpp
+#include <ArborMesh3D.hpp>
+#include <array>
+
+void setBands(octree::Refinement3D& requests) {
+    const std::array bands{
+        octree::DistanceBand3D{0.01, 0.04, 6},           // all bodies
+        octree::DistanceBand3D{0.02, 0.02, 0, 0.005, 1} // second body
+    };
+    requests.setBands(bands);
+}
+```
+
+- 字段顺序为 inside、outside、level、maxEdge、body。body 从零开始，默认全部物体。列表从主机复制一次，传空列表清除。只要单元与物面接触就满足距离为零的条件。外侧带若不需要额外内侧宽度，设 inside=0。
+- 对称带适用于开放片、零厚度中面和闭合物面。非对称带要求输入顶点连接闭合、绕序一致且法向朝外。运动对象自动按需计算法向。直接使用 `requests.apply`、`assess` 或 `layout.update` 时，请传递完整的 `surface::TriangleView3D`。单独传 `LbvhView` 时只有单物体对称带可用。
+- 设备端先用中心距离和单元半对角线筛选，再检查层次树上的盒间距离下界。对无法排除的候选计算相交和顶点、边对的欧氏距离。仅新拆分的子单元需要继续检查。距离带不会把未相交的单元标记为 CUT。
+- `bandShortfalls()` 返回 GPU 上各条带未满足的叶数。`stats().unmetBandLeaves` 对重叠带上的同一叶只计一次。超过层级、预算不足或仅诊断时要检查这些值。某个叶宽要求已经达到，不表示任意物理采样模板都有效。
+- [独立测试](../tests/DistanceBand3DTest.cu)比较立方体解析距离和斜面约束极小值，并检查运动、粗化、按物体筛选和预算回退。

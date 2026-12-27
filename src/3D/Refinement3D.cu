@@ -1,5 +1,6 @@
 #include "Refinement3D.hpp"
 #include "RefinementDevice.cuh"
+#include "DistanceBand3D.cuh"
 #include "OctreeNeighbors.cuh"
 #include "SizeField.hpp"
 #include <thrust/copy.h>
@@ -141,6 +142,26 @@ void visitRegions(OcTreeDeviceView tree,Level level,gpu::DeviceArray<LeafTarget3
         leafTargets<evaluate,1><<<blocks(n),threads>>>(tree,level,requests.data(),n,marks,unmet,budget);
     gpu::check(cudaGetLastError(),"visit old Morton intervals");
 }
+
+template<bool report>
+__global__ void markBands(OcTreeDeviceView t,Level limit,surface::TriangleView3D wall,
+                          const DistanceBand3D* bands,unsigned n,const std::uint8_t* front,
+                          unsigned* words,unsigned* misses,unsigned* total) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=t.count || (front && !front[i])) return;
+    const auto level=t.levels[i];
+    if (!report && level>=limit) return;
+    bool failed=false;
+    for (unsigned j=0;j<n;++j) {
+        const auto band=bands[j];
+        if (level>=targets::required(t.grid,band.level,band.maxEdge)) continue;
+        if (!targets::inBand(cellBox(t.grid,t.codes[i],level),wall,band)) continue;
+        if (!report) { mark(words,i); return; }
+        atomicAdd(misses+j,1u);
+        failed=true;
+    }
+    if (failed) atomicAdd(total,1u);
+}
 } // namespace
 
 void locatePoints(OcTreeDeviceView tree,std::span<const mesh::Vec3d> points,
@@ -161,6 +182,28 @@ void Refinement3D::setPoints(std::span<const PointTarget3D> points) {
         throw std::invalid_argument("invalid device point requests");
     points_=points;
     ready_=false;
+}
+
+void Refinement3D::setBands(std::span<const DistanceBand3D> bands) {
+    bool oriented=false;
+    unsigned bodies=0,level=0;
+    double edge=0;
+    if (bands.size()>UINT32_MAX) throw std::invalid_argument("too many distance bands");
+    for (const auto& b:bands) {
+        if (!(b.inside>=0 && b.outside>=0 && b.maxEdge>=0 && std::isfinite(b.inside) &&
+              std::isfinite(b.outside) && std::isfinite(b.maxEdge) && (b.level || b.maxEdge)))
+            throw std::invalid_argument("invalid band width or target resolution");
+        if (b.body!=UINT32_MAX) bodies=std::max(bodies,b.body+1);
+        oriented|=b.inside!=b.outside;
+        level=std::max(b.level,level);
+        if (b.maxEdge && (!edge || b.maxEdge<edge)) edge=b.maxEdge;
+    }
+    ready_=false;
+    bands_.upload(bands.data(),bands.size());
+    signedBands_=oriented;
+    requiredBodies_=bodies;
+    bandLevel_=level;
+    bandEdge_=edge;
 }
 
 void Refinement3D::clearLeafTargets() {
@@ -192,11 +235,20 @@ void Refinement3D::setLeafTargets(OcTreeDeviceView source,std::span<const Level>
     else thrust::copy_if(thrust::device,start,start+source.count,output,Enabled{});
 }
 
-void Refinement3D::check(OcTreeDeviceView t,Level maxLevel) {
+void Refinement3D::check(OcTreeDeviceView t,Level maxLevel,surface::TriangleView3D wall) {
     ready_=false;
     requireTree(t);
     if (!maxLevel || maxLevel>t.grid.unitLevel || t.grid.overset)
         throw std::invalid_argument("invalid IBM refinement level or layout");
+    if (!bands_.empty()) {
+        if (wall.bvh.triangleCount<=0 || !wall.bvh.triangles || !wall.bvh.boxes ||
+            (wall.bvh.triangleCount>1 && (!wall.bvh.left || !wall.bvh.right)) ||
+            requiredBodies_>wall.bodyCount || (requiredBodies_ && wall.bodyCount>1 && !wall.bodyIds))
+            throw std::invalid_argument("missing distance band surface or body");
+        if (signedBands_ && (wall.orientation!=surface::Orientation3D::Closed ||
+            !wall.bvh.normals || !wall.bvh.pseudoNormals))
+            throw std::invalid_argument("asymmetric bands require a closed oriented surface");
+    }
     if (!regions_.empty()) for (int i=0;i<3;++i)
         if (sourceGrid_.origin[i]!=t.grid.origin[i] || sourceGrid_.rootCount[i]!=t.grid.rootCount[i] ||
             sourceGrid_.rootSize[i]!=t.grid.rootSize[i] || sourceGrid_.unitLevel!=t.grid.unitLevel)
@@ -204,9 +256,10 @@ void Refinement3D::check(OcTreeDeviceView t,Level maxLevel) {
     summary_={t.count,t.count,0,0,budget_ && t.count>budget_};
 }
 
-void Refinement3D::evaluate(OcTreeDeviceView t,Level maxLevel) {
+void Refinement3D::evaluate(OcTreeDeviceView t,Level maxLevel,surface::TriangleView3D wall,
+                            bool bandsApplied) {
     results_.resizeDiscard(points_.size());
-    counts_.resizeDiscard(2);
+    counts_.resizeDiscard(3);
     counts_.fillBytes(0);
     if (!points_.empty()) {
         results_.fillBytes(0);
@@ -215,13 +268,26 @@ void Refinement3D::evaluate(OcTreeDeviceView t,Level maxLevel) {
         gpu::check(cudaGetLastError(),"check point targets");
     }
     visitRegions<true>(t,maxLevel,regions_,nullptr,counts_.data()+1,summary_.budgetExceeded);
+    shortfalls_.resizeDiscard(bands_.size());
+    if (!bands_.empty()) {
+        shortfalls_.fillBytes(0);
+        // A successful split pass already checked every newly exposed
+        // region. Balance can only add resolution. Recheck a frozen or
+        // capped layout and requests beyond the configured depth.
+        if (!bandsApplied || bandLevel_>maxLevel ||
+            (bandEdge_ && std::ldexp(t.grid.maxRootSize(),1-int(maxLevel))>bandEdge_)) {
+            markBands<true><<<blocks(t.count),threads>>>(t,maxLevel,wall,bands_.data(),bands_.size(),
+                nullptr,nullptr,shortfalls_.data(),counts_.data()+2);
+            gpu::check(cudaGetLastError(),"check physical distance bands");
+        }
+    }
     summary_.finalLeaves=t.count;
     ready_=true;
 }
 
-void Refinement3D::assess(OcTreeDeviceView t,Level maxLevel) {
-    check(t,maxLevel);
-    evaluate(t,maxLevel);
+void Refinement3D::assess(OcTreeDeviceView t,Level maxLevel,surface::TriangleView3D wall) {
+    check(t,maxLevel,wall);
+    evaluate(t,maxLevel,wall);
 }
 
 void Refinement3D::split(OcTreeData& tree,Level limit,surface::TriangleView3D wall,unsigned layers,
@@ -237,6 +303,11 @@ void Refinement3D::split(OcTreeData& tree,Level limit,surface::TriangleView3D wa
             gpu::check(cudaGetLastError(),"mark point requests");
         }
         visitRegions<false>(t,limit,regions_,marks_.data(),nullptr,false);
+        if (!bands_.empty()) {
+            markBands<false><<<blocks(t.count),threads>>>(t,limit,wall,bands_.data(),bands_.size(),
+                pass==1 ? nullptr : tree.state_.data(),marks_.data(),nullptr,nullptr);
+            gpu::check(cudaGetLastError(),"mark physical distance bands");
+        }
         if (!tree.splitMarked(reinterpret_cast<const std::uint8_t*>(marks_.data()),nullptr,
                               wall.bvh,budget_)) break;
     }
@@ -259,18 +330,21 @@ void Refinement3D::apply(OcTreeData& tree,Level limit,surface::TriangleView3D wa
 }
 
 void Refinement3D::refine(OcTreeData& tree,Level limit,surface::TriangleView3D wall,unsigned layers,
-                          const feature::SizeFieldView* field) {
+                          const feature::SizeFieldView* field,bool cutAtLimit) {
     const auto t=tree.deviceView();
-    check(t,limit);
+    check(t,limit,wall);
     if (wall.bvh.triangleCount && (!wall.bvh.triangles || !wall.bvh.boxes ||
         (wall.bvh.triangleCount>1 && (!wall.bvh.left || !wall.bvh.right))))
         throw std::invalid_argument("invalid refinement surface");
     if (!wall.bvh.triangleCount && thrust::count_if(thrust::device,t.flags,t.flags+t.count,IsCut{}))
         throw std::invalid_argument("CUT refinement requires the current triangle surface");
-    if (summary_.budgetExceeded || (points_.empty() && regions_.empty())) {
-        evaluate(t,limit);
+    if (summary_.budgetExceeded || (points_.empty() && regions_.empty() && bands_.empty())) {
+        evaluate(t,limit,wall);
         return;
     }
+    // All CUT cells of a uniform interface already have maximum depth.
+    // Further subdivision of clear leaves cannot remove their layers.
+    if (cutAtLimit) layers=0;
     if (!budget_) split(tree,limit,wall,layers,field);
     else {
         // Keep the original layout live until all 2:1 and CUT repairs fit.
@@ -298,7 +372,7 @@ void Refinement3D::refine(OcTreeData& tree,Level limit,surface::TriangleView3D w
             summary_.budgetExceeded=true;
         }
     }
-    evaluate(tree.deviceView(),limit);
+    evaluate(tree.deviceView(),limit,wall,!summary_.budgetExceeded);
 }
 
 std::span<const PointResult3D> Refinement3D::pointResults() const {
@@ -315,6 +389,11 @@ RefinementStats3D Refinement3D::stats() const {
     auto s=summary_;
     s.unmetPoints=counts[0];
     s.unmetLeaves=counts[1];
+    s.unmetBandLeaves=counts[2];
     return s;
+}
+std::span<const unsigned> Refinement3D::bandShortfalls() const {
+    if (!ready_) throw std::logic_error("evaluate refinement first");
+    return {shortfalls_.data(),shortfalls_.size()};
 }
 } // namespace octree

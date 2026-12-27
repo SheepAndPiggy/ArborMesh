@@ -12,6 +12,8 @@ public:
     void update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers);
     void update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers,
                 Refinement3D& requests);
+    void update(OcTreeData& tree, surface::TriangleView3D wall, Level level, unsigned layers,
+                Refinement3D& requests);
     // protectedInterfaces is valid only just after an OverSet update
     // with all wall and Top leaves already at the requested level.
     void fitField(OcTreeData& tree, const feature::SizeFieldView& field, Level level, unsigned layers,

@@ -19,6 +19,15 @@ struct PointTarget3D {
     double maxEdge=0;
 };
 
+// A closed shell in world units. Equal widths work on open surfaces.
+// A different width on each side requires a closed, outward-oriented wall.
+struct DistanceBand3D {
+    double inside=0, outside=0;
+    unsigned level=0;
+    double maxEdge=0;
+    unsigned body=UINT32_MAX; // all bodies
+};
+
 enum class TargetStatus : std::uint8_t {
     Met, Disabled, Outside, Invalid, LevelLimit, Budget, Coarse
 };
@@ -44,6 +53,7 @@ struct RefinementStats3D {
     unsigned initialLeaves=0, finalLeaves=0;
     unsigned unmetPoints=0, unmetLeaves=0;
     bool budgetExceeded=false;
+    unsigned unmetBandLeaves=0; // unique underresolved leaves
 };
 
 // Solver-neutral requests. Set on the host, evaluated entirely on device.
@@ -52,6 +62,8 @@ class Refinement3D {
 public:
     // Borrow a device array until replaced. Values may change between applies.
     void setPoints(std::span<const PointTarget3D> devicePoints);
+    // Small host list copied to the GPU once. Empty clears the bands.
+    void setBands(std::span<const DistanceBand3D> bands);
     // Snapshot an old layout's active constraints on device before the
     // producer advances. Either input can be empty. Both empty clears them.
     void setLeafTargets(OcTreeDeviceView source, std::span<const Level> deviceLevels,
@@ -65,25 +77,34 @@ public:
     // flags are present. Reclassify zones after any topology change.
     void apply(OcTreeData& tree, Level maxLevel, surface::TriangleView3D wall={}, unsigned layers=0);
     // Check feedback only, e.g. on a frozen background.
-    void assess(OcTreeDeviceView tree, Level maxLevel);
+    void assess(OcTreeDeviceView tree, Level maxLevel, surface::TriangleView3D wall={});
 
     // Device results are valid until inputs change or another apply/assess.
     std::span<const PointResult3D> pointResults() const;
     std::span<const LeafTarget3D> leafResults() const;
+    // Underresolved leaf counts per band, in input order.
+    std::span<const unsigned> bandShortfalls() const;
     RefinementStats3D stats() const; // optional download of diagnostic counts
 
 private:
     friend class IbmMotion3D;
     friend class AdaptiveLayout3D;
     void refine(OcTreeData& tree,Level maxLevel,surface::TriangleView3D wall,unsigned layers,
-                const feature::SizeFieldView* field);
-    void check(OcTreeDeviceView tree,Level maxLevel);
-    void evaluate(OcTreeDeviceView tree,Level maxLevel);
+                const feature::SizeFieldView* field,bool cutAtLimit=false);
+    void check(OcTreeDeviceView tree,Level maxLevel,surface::TriangleView3D wall);
+    void evaluate(OcTreeDeviceView tree,Level maxLevel,surface::TriangleView3D wall,
+                  bool bandsApplied=false);
     void split(OcTreeData& tree,Level maxLevel,surface::TriangleView3D wall,unsigned layers,
                const feature::SizeFieldView* field);
     std::span<const PointTarget3D> points_;
     gpu::DeviceArray<PointResult3D> results_;
     gpu::DeviceArray<LeafTarget3D> regions_;
+    gpu::DeviceArray<DistanceBand3D> bands_;
+    gpu::DeviceArray<unsigned> shortfalls_;
+    bool signedBands_=false;
+    unsigned requiredBodies_=0;
+    unsigned bandLevel_=0;
+    double bandEdge_=0;
     GridGeometry sourceGrid_{};
     gpu::DeviceArray<unsigned> marks_,counts_;
     OcTreeData trial_;
