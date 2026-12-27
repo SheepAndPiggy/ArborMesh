@@ -2,6 +2,8 @@
 
 只需链接 CMake 目标 `arbormesh`，使用公开目录 `include`。示例和回归见 [MeshAccess3DTest.cu](../tests/MeshAccess3DTest.cu)。既有 `FixedMotion3D`、`AdaptiveMotion3D` 和 OverSet 接口继续可用。使用这些接口无需安装 DMH SDK。
 
+头文件与静态库请使用相同版本，升级后重新编译调用方。实测结果、使用限制和复现步骤见[三维网格接入验证](mesh-access-validation-3d.md)。
+
 ## 更新和借用
 
 ```cpp
