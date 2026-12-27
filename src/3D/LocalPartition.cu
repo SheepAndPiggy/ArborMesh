@@ -69,7 +69,7 @@ bool windows(std::span<const BoxD> bounds, const MotionGrid3D& cfg, const GridGe
     for (unsigned j=0;j<boxes.count;++j) {
         bool inside=true;
         for (int k=0;k<3;++k) {
-            const double u=unitCoordinate(grid,k,seed[k]);
+            const double u=unitCoordinate(grid,k,wrapCoordinate(grid,k,seed[k]));
             inside &= u>=boxes.data[j].lo[k] && u<=boxes.data[j].hi[k];
         }
         if (inside) return false;

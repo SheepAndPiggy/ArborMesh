@@ -110,7 +110,7 @@ struct Motion3D::State {
     State(const octree::MotionGrid3D& cfg, std::vector<Block> input, bool localLayout)
         : grid(cfg), blocks(std::move(input)), adaptive(localLayout) {
         if (blocks.empty()) throw std::invalid_argument("missing moving blocks");
-        tree.buildOversetGrid(cfg.domain,cfg.root);
+        tree.buildOversetGrid(cfg.domain,cfg.root,cfg.periodic);
         tree.locateSeed(cfg.seed);
         const auto region = octree::motionRegion(cfg,tree.grid());
         const auto& root = tree.grid().rootSize;

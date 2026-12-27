@@ -42,7 +42,9 @@ struct Table {
     }
     __device__ void add(unsigned k, unsigned x, unsigned y, unsigned z, unsigned sub = 0) const {
         const auto h = cellUnits(grid,k);
-        if (x >= grid.unitCount[0]/h || y >= grid.unitCount[1]/h || z >= grid.unitCount[2]/h) return;
+        if (!grid.wrapIndex(x,grid.unitCount[0]/h,0) ||
+            !grid.wrapIndex(y,grid.unitCount[1]/h,1) ||
+            !grid.wrapIndex(z,grid.unitCount[2]/h,2)) return;
         const auto key = marker(k) | morton::encode(x,y,z);
         unsigned s = hash(key);
         for (unsigned j = 0; j < 128; ++j) {

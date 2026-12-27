@@ -8,7 +8,7 @@
 
 namespace mesh3d {
 inline constexpr unsigned missing = UINT32_MAX;
-enum class Boundary : unsigned char { Interior, Domain, Wall, Top, Hole, Mixed, Unavailable };
+enum class Boundary : unsigned char { Interior, Domain, Wall, Top, Hole, Mixed, Unavailable, Periodic };
 
 struct FaceNeighbors {
     Boundary boundary = Boundary::Interior;
@@ -17,6 +17,11 @@ struct FaceNeighbors {
     // first axis in the low bit. A whole-face neighbor has quadrant 0.
     overset::Face cells[4]{};
     unsigned char quadrant[4]{};
+    // If the neighbor is coarser, this face covers its indicated quadrant.
+    unsigned char coarseQuadrant = 0;
+    // Add to the neighbor along the coordinate axis. Nonzero even for
+    // a periodic hole or a self-pair.
+    double shift = 0.;
 };
 
 struct DonorRow {
@@ -131,20 +136,27 @@ struct DeviceMesh3D {
         const unsigned i=leafId(cell), dir=directions[side], axis=dir/2;
         const auto& tree=view.tree;
         const auto first=neighbors[std::size_t(dir)*tree.count+i];
-        if (first==i) {
+        const auto h=octree::cellUnits(tree.grid,tree.levels[i]);
+        unsigned u[3];
+        if (tree.grid.isPeriodic(axis) || tree.levels[first]!=tree.levels[i])
+            morton::decode(tree.codes[i],u[0],u[1],u[2]);
+        if (tree.grid.isPeriodic(axis) && (dir%2 ? u[axis]+h==tree.grid.unitCount[axis] : !u[axis])) {
+            out.boundary=Boundary::Periodic;
+            const auto period=tree.grid.upper[axis]-tree.grid.origin[axis];
+            out.shift=dir%2 ? period : -period;
+        } else if (first==i) {
             out.boundary=Boundary::Domain;
             return out;
         }
         const unsigned parts=tree.levels[first]>tree.levels[i] ? 4 : 1;
-        const auto h=octree::cellUnits(tree.grid,tree.levels[i]);
+        if (tree.levels[first]<tree.levels[i]) out.coarseQuadrant=octree::faceQuadrant(u,h,axis);
         for (unsigned q=0; q<parts; ++q) {
             unsigned j=first;
             if (q) {
-                unsigned u[3];
-                morton::decode(tree.codes[i],u[0],u[1],u[2]);
-                if (q&1) u[axis==0 ? 1 : 0]+=h/2;
-                if (q&2) u[axis==2 ? 1 : 2]+=h/2;
-                octree::faceNeighbor(tree.grid,tree.codes,tree.count,u,h,axis,dir%2,j);
+                unsigned probe[3]={u[0],u[1],u[2]};
+                if (q&1) probe[axis==0 ? 1 : 0]+=h/2;
+                if (q&2) probe[axis==2 ? 1 : 2]+=h/2;
+                octree::faceNeighbor(tree.grid,tree.codes,tree.count,probe,h,axis,dir%2,j);
             }
             const auto id=cellId(j);
             if (id==missing) continue;

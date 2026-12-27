@@ -381,7 +381,8 @@ __global__ void balanceFront(
             unsigned p[3]={u[0],u[1],u[2]};
             p[a]=u[a]&size ? u[a]+size : u[a]-1;
             p[b]=u[b]&size ? u[b]+size : u[b]-1;
-            if (p[a]>=grid.unitCount[a] || p[b]>=grid.unitCount[b]) continue;
+            if (!grid.wrapIndex(p[a],grid.unitCount[a],a) ||
+                !grid.wrapIndex(p[b],grid.unitCount[b],b)) continue;
             const auto j=findLeaf(codes,count,morton::encode(p[0],p[1],p[2]));
             if (levels[j]<level) {
                 if (!(flags[j]&LeafSurface)) split[j]=1;
@@ -580,19 +581,20 @@ std::uint32_t ceilLog2(std::uint32_t value) {
 
 }  // namespace
 
-OcTreeData::OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize) {
-    buildBaseGrid(domain, baseSize);
+OcTreeData::OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize, PeriodicAxes axes) {
+    buildBaseGrid(domain, baseSize, axes);
 }
 
-void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize) {
-    buildGrid(domain, baseSize, false);
+void OcTreeData::buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize, PeriodicAxes axes) {
+    buildGrid(domain, baseSize, false, axes);
 }
 
-void OcTreeData::buildOversetGrid(const Domain& domain, const mesh::Vec3d& baseSize) {
-    buildGrid(domain, baseSize, true);
+void OcTreeData::buildOversetGrid(const Domain& domain, const mesh::Vec3d& baseSize, PeriodicAxes axes) {
+    buildGrid(domain, baseSize, true, axes);
 }
 
-void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset) {
+void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset, PeriodicAxes axes) {
+    if (unsigned(axes)>7) throw std::invalid_argument("invalid periodic axes");
     const double lo[3] = {domain.min.x, domain.min.y, domain.min.z};
     const double hi[3] = {domain.max.x, domain.max.y, domain.max.z};
     const double size[3] = {baseSize.x, baseSize.y, baseSize.z};
@@ -600,6 +602,7 @@ void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bo
 
     GridGeometry grid;
     grid.overset = overset;
+    grid.periodic = axes;
     std::uint32_t maxCount = 1;
     std::uint64_t rootTotal = 1;
     for (int a = 0; a < 3; ++a) {
@@ -627,8 +630,11 @@ void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bo
             const double dx = count == 1 ? extent : size[a];
             const double remainder = std::abs(ratio - count) <= tol ? 0.0 : extent - count * dx;
             grid.rootSize[a] = dx;
-            grid.firstRootSize[a] = dx + (remainder < 0.0 ? remainder : 0.5 * remainder);
-            grid.lastRootSize[a] = dx + 0.5 * std::max(0.0, remainder);
+            // Share a short final spacing between both ends on a periodic
+            // axis. Paired faces must see equal normal spacings at equal depth.
+            const bool shortFirst=remainder<0. && !grid.isPeriodic(a);
+            grid.firstRootSize[a] = dx + (shortFirst ? remainder : 0.5 * remainder);
+            grid.lastRootSize[a] = dx + (shortFirst ? 0. : 0.5 * remainder);
         }
         maxCount = grid.rootCount[a] > maxCount ? grid.rootCount[a] : maxCount;
         rootTotal *= grid.rootCount[a];

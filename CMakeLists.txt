@@ -143,6 +143,7 @@ if(BUILD_TESTING)
     endif()
     foreach(test_name
         mesh_access3d_test:tests/MeshAccess3DTest.cu
+        periodic3d_test:tests/Periodic3DTest.cu
         segment_hit3d_test:tests/SegmentHit3DTest.cu
         refinement3d_test:tests/Refinement3DTest.cu
         surface_frame3d_test:tests/SurfaceFrame3DTest.cu

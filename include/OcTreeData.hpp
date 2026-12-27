@@ -50,6 +50,13 @@ struct Domain {
 // split adds one level.
 inline constexpr Level kBaseLevel = 1;
 
+// Translational identification of opposite background faces.
+enum class PeriodicAxes : std::uint8_t { None=0, X=1, Y=2, Z=4, All=7 };
+
+OCTREE_HD constexpr PeriodicAxes operator|(PeriodicAxes a,PeriodicAxes b) {
+    return PeriodicAxes(unsigned(a)|unsigned(b));
+}
+
 // Integer layout of the anisotropic octree forest.
 //
 // A level-L cell spans 2^(unitLevel - L) integer units on every axis.
@@ -62,6 +69,7 @@ struct GridGeometry {
     std::uint32_t unitCount[3] = {1, 1, 1};  // rootCount * unitsPerRoot
     std::uint32_t unitLevel = 1;              // deepest representable level
     bool overset = false;
+    PeriodicAxes periodic = PeriodicAxes::None;
     double firstRootSize[3] = {};
     double lastRootSize[3] = {};
     double upper[3] = {};
@@ -69,6 +77,20 @@ struct GridGeometry {
     // In particular the upper boundary cannot be reconstructed from a
     // rounded root size when the two domain endpoints have different scales.
     bool operator==(const GridGeometry&) const = default;
+
+    OCTREE_HD bool isPeriodic(unsigned axis) const {
+        return (unsigned(periodic)&(1u<<axis))!=0;
+    }
+
+    // Probes and split requests can cross one end by exactly one lattice cell.
+    OCTREE_HD bool wrapIndex(unsigned& x,unsigned count,unsigned axis) const {
+        if (x<count) return true;
+        if (!isPeriodic(axis)) return false;
+        if (x==UINT32_MAX) x=count-1;
+        else if (x==count) x=0;
+        else return false;
+        return true;
+    }
 
     OCTREE_HD double maxRootSize() const {
         double longest = 0.0;
@@ -80,6 +102,16 @@ struct GridGeometry {
         return longest;
     }
 };
+
+// Canonical background coordinate for point lookup. A periodic axis uses
+// [lo,hi); physical axes, vertex coordinates and rigid poses are untouched.
+OCTREE_HD double wrapCoordinate(const GridGeometry& grid,int axis,double x) {
+    const double lo=grid.origin[axis],hi=grid.upper[axis];
+    if (!grid.isPeriodic(axis) || (x>=lo && x<hi)) return x;
+    const double delta=fmod(x>=hi ? x-hi : x-lo,hi-lo);
+    const double result=delta<0. ? hi+delta : lo+delta;
+    return result==hi ? nextafter(hi,lo) : result;
+}
 
 // Integer units spanned by a base (level-1) cell along each axis.
 OCTREE_HD std::uint32_t unitsPerRoot(const GridGeometry& grid) {
@@ -226,7 +258,7 @@ struct ZoneStats {
 class OcTreeData {
 public:
     OcTreeData() = default;
-    OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize);
+    OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize, PeriodicAxes axes=PeriodicAxes::None);
 
     OcTreeData(const OcTreeData&) = delete;
     OcTreeData& operator=(const OcTreeData&) = delete;
@@ -237,11 +269,11 @@ public:
     // is floor(extent / baseSize), at least 1, and the cells split the
     // extent evenly (Foundation convertDx), so they may be slightly larger
     // than the requested size.
-    void buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize);
+    void buildBaseGrid(const Domain& domain, const mesh::Vec3d& baseSize, PeriodicAxes axes=PeriodicAxes::None);
 
     // OverSet retains the requested interior spacing and absorbs the
     // remainder at the domain boundaries. Balance uses face neighbors only.
-    void buildOversetGrid(const Domain& domain, const mesh::Vec3d& baseSize);
+    void buildOversetGrid(const Domain& domain, const mesh::Vec3d& baseSize, PeriodicAxes axes=PeriodicAxes::None);
 
     // Repeatedly finds leaves that intersect the surface and splits those
     // below targetLevel (>= kBaseLevel), until every intersecting leaf has
@@ -331,7 +363,7 @@ private:
     struct LeafLimit {};
     BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit = 0,
                                  unsigned limit = 0);
-    void buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset);
+    void buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset, PeriodicAxes axes);
 
     // Splits every leaf with split[i] != 0 into its eight children, keeping
     // Morton order. In local balance, bvh re-tests children of CUT leaves

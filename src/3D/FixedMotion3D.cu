@@ -116,7 +116,10 @@ refine::RefineRegion motionRegion(const MotionGrid3D& cfg, const GridGeometry& g
     }
     // Include the closed CUT cells and a guard layer for edge balance.
     const double pad = std::ldexp(double(cfg.layers)+1, 1-int(cfg.level));
-    const Vec3d h{pad*grid.rootSize[0], pad*grid.rootSize[1], pad*grid.rootSize[2]};
+    const auto extent=[&](int k) {
+        return pad*(grid.isPeriodic(k) ? std::max(grid.rootSize[k],grid.firstRootSize[k]) : grid.rootSize[k]);
+    };
+    const Vec3d h{extent(0),extent(1),extent(2)};
     return refine::RefineRegion::box({{a.x-h.x,a.y-h.y,a.z-h.z},{b.x+h.x,b.y+h.y,b.z+h.z}},
                                       cfg.level, refine::RefineMode::Volume);
 }
@@ -125,7 +128,7 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall, bo
     : IbmMotion3D(cfg, std::span<const mesh::Geometry>(&wall,1), adaptive) {}
 
 IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry> bodies, bool adaptive)
-    : config_(cfg), adaptive_(adaptive), tree_(cfg.domain, cfg.root), bodies_(bodies.size()) {
+    : config_(cfg), adaptive_(adaptive), tree_(cfg.domain, cfg.root, cfg.periodic), bodies_(bodies.size()) {
     const auto region = motionRegion(cfg, tree_.grid());
     if (!bodies_ || (cfg.classifyZones && !finite(cfg.seed)))
         throw std::invalid_argument("missing wall or invalid seed");

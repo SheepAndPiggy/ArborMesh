@@ -52,6 +52,22 @@ struct MotionSizing {
 inline std::vector<refine::RefineRegion> fixedRegions(const MotionGrid3D& cfg,
         const GridGeometry& grid, const refine::RefineRegion& band) {
     std::vector<refine::RefineRegion> regions{band};
+    // The padded CUT envelope can straddle a periodic seam even though
+    // the physical surface stays inside. Include corner images as well.
+    for (int a=0;a<3;++a) if (grid.isPeriodic(a)) {
+        const auto n=regions.size();
+        for (std::size_t i=0;i<n;++i) {
+            auto box=regions[i].bounds();
+            const bool low=box.lo[a]<=grid.origin[a], high=box.hi[a]>=grid.upper[a];
+            if (low==high) continue;
+            const double shift=(low ? 1. : -1.)*(grid.upper[a]-grid.origin[a]);
+            box.lo[a]+=shift;
+            box.hi[a]+=shift;
+            regions.push_back(refine::RefineRegion::box(
+                {{box.lo[0],box.lo[1],box.lo[2]},{box.hi[0],box.hi[1],box.hi[2]}},
+                cfg.level,refine::RefineMode::Volume));
+        }
+    }
     if (!cfg.sizing) return regions;
     const auto gradient = cfg.sizing->gradation-1;
     if (!(gradient > 0 && std::isfinite(gradient))) throw std::invalid_argument("invalid motion gradation");

@@ -49,6 +49,7 @@ struct MotionGrid3D {
     // IBM only. A topology-only update keeps exact CUT flags and does
     // not require an exterior seed or allocate connected components.
     bool classifyZones = true;
+    PeriodicAxes periodic = PeriodicAxes::None;
 };
 
 void transform(mesh::Geometry& geometry, const Pose3D& pose);
