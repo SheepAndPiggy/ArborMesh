@@ -147,6 +147,7 @@ void sample(octree::IbmMotion3D& motion, std::span<const mesh::Vec3d> sites,
     surface::QueryOptions3D options;
     options.maxDistance = 0.1;  // world units
     options.tieDistance = 1.e-12;
+    options.refineSharedEdges = true;  // optional, default false
     surface::querySurface(motion.surfaceView(true), sites, results, options, hints);
 }
 ```
@@ -161,6 +162,17 @@ void sample(octree::IbmMotion3D& motion, std::span<const mesh::Vec3d> sites,
 查询将每个坐标夹在两个向外舍入的单精度端点之间，按盒间距离下界剪枝，候选比较使用双精度。极近时，足点舍入后可能与探针坐标相同。此时重新比较候选，通过原始坐标的有向体积及投影边判据区分贴面和微小间隙，并使用线性距离避免平方下溢。触发复核的阈值不改变物理查询半径。即使 `maxDistance=0`，薄壁另一侧的正距离也不能当作零。
 
 [高精度穷举回归](../tests/Proximity3DTest.cu)检查移动、错误提示、距离截断、多物体、极细三角形、斜面两侧的单个浮点间隔和坐标尺度。[采样基准](../tests/ProximityBench3D.cu)使用 `proximity_bench wing.vtu 5 30`，每个初始背景叶放置 8 个固定采样点，再让物面运动和弯曲，每帧对照旧距离查询、完整特征查询和带提示查询。
+
+### 共享边附近的可选投影复核
+
+**判断接触请先确认命中，再检查 `distance`。** 开放片上，探针可以与三角形共面但处于它的边界之外。此时最近点在边或顶点上，可能出现 `sign == 0` 且 `distance > 0`。缺少方向信息时侧别同样为零。需要严格接触查询时可将 `maxDistance` 设为 0。
+
+在近共面的两个三角形之间，面内足点与共享边足点到探针的距离平方可能舍入成同一个值。仅按面号决胜可能把一段光滑变化的足点固定在边上，影响重心插值的横向差分。
+
+- 对 `closestSurface`、`querySurface` 和 `SharedSites3D::query` 设置 `QueryOptions3D::refineSharedEdges=true`，并传 `motion.surfaceView(true)`。默认关闭。旧接口 `nearestSurfacePoint` 的行为不变。
+- 复核针对前两名候选。它们必须属于同一物体，具备双向邻接和当前姿态的单位几何法向，公共边两端坐标必须按相反方向对应。两个单位法向之差的欧氏范数上限为 1e-10。锐边、非流形边、独立薄片及缺少必要数据时均沿用普通查询。
+- 用有向投影面积检查候选面三个重心权重是否严格为正，并核对它相对共享边的改进是否超出舍入误差界。只有几何证据充分时才选用面内投影。真实等距仍按较小的原始面编号择优。复核成功后，按实际几何间隙与 `tieDistance` 判断该边是否仍是并列候选，并复查其他可能竞争的面。
+- 此选项不平滑真实折角，也不保证在多重接触或特征切换处可微。使用静态表面时可先通过 `NormalCache3D::orient` 建立对应的邻接和法向。升级后应同步重编使用该选项结构体的调用方。
 
 ## 重合位置只查一次
 
