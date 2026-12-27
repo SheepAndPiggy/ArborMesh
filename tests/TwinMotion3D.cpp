@@ -116,7 +116,8 @@ void auditTree(const octree::MotionGrid3D& grid, const octree::IbmMotion3D& moti
 }
 #endif
 
-void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, int sized, int repeats, bool flex) {
+void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, int sized, int repeats,
+         bool flex, bool topologyOnly) {
     std::ifstream input(dir/"poses.txt");
     double time;
     std::vector<Frame> poses;
@@ -175,6 +176,9 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
     if (sized) grid.sizing=feature::SizeFieldOptions{20,4,1.5,45};
 #ifndef TWIN_BASELINE
     if (sized==2) grid.sizing->stableContacts=true;
+    grid.classifyZones=!topologyOnly;
+#else
+    (void)topologyOnly;
 #endif
     std::unique_ptr<octree::IbmMotion3D> im;
     std::unique_ptr<overset::Motion3D> ov;
@@ -272,19 +276,25 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
 }
 int main(int argc,char** argv) {
     try {
-        const bool flex=argc==8 && std::string(argv[7])=="--flex";
-        if (argc!=7 && !flex) throw std::invalid_argument("twin DIR ibm|overset fixed|adaptive LEVEL SIZED REPEATS|--audit [--flex]");
+        if (argc<7) throw std::invalid_argument("twin DIR ibm|overset fixed|adaptive LEVEL SIZED REPEATS|--audit [--flex] [--topology-only]");
+        bool flex=false, topologyOnly=false;
+        for (int i=7;i<argc;++i) {
+            const std::string flag=argv[i];
+            if (flag=="--flex" && !flex) flex=true;
+            else if (flag=="--topology-only" && !topologyOnly) topologyOnly=true;
+            else throw std::invalid_argument("unknown or repeated option");
+        }
         const bool audit=std::string(argv[6])=="--audit";
         const auto level=std::stoi(argv[4]), repeats=audit ? -1 : std::stoi(argv[6]);
 #ifdef TWIN_BASELINE
-        if (audit || flex || std::stoi(argv[5])==2) throw std::invalid_argument("requires incremental build");
+        if (audit || flex || topologyOnly || std::stoi(argv[5])==2) throw std::invalid_argument("requires incremental build");
 #endif
         const std::string kind=argv[2], mode=argv[3];
         if ((kind!="ibm" && kind!="overset") || (mode!="fixed" && mode!="adaptive") ||
             level<1 || level>22 || std::stoi(argv[5])<0 || std::stoi(argv[5])>2 ||
-            (audit ? !std::stoi(argv[5]) : repeats<0))
+            (audit ? !std::stoi(argv[5]) : repeats<0) || (topologyOnly && (kind!="ibm" || audit)))
             throw std::invalid_argument("invalid benchmark parameters");
-        run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5]),repeats,flex);
+        run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5]),repeats,flex,topologyOnly);
         if (!allocations.empty() || !peak) throw std::runtime_error("unexpected device allocation accounting");
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';

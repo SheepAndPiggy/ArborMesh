@@ -417,6 +417,9 @@ std::vector<TriangleD> toTriangles(const mesh::Geometry& geometry) {
 
 void refitTriangles(LbvhView posed, const int* parents, int* arrivals, BoxF* boxes) {
     const auto n = posed.triangleCount;
+    if (n<=0 || !posed.triangles || !boxes ||
+        (n>1 && (!parents || !arrivals || !posed.left || !posed.right)))
+        throw std::invalid_argument("invalid triangle hierarchy or refit storage");
     computeLeafBoxes<<<blocksFor(n), kBlockSize>>>(posed.triangles, n, boxes);
     checkLaunch("compute posed triangle boxes");
     if (n > 1) {
@@ -556,8 +559,8 @@ LbvhView SurfaceData::view() const noexcept {
     result.left = left_.data();
     result.right = right_.data();
     result.triangles = triangles_.data();
-    result.normals = normals_.data();
-    result.pseudoNormals = pseudoNormals_.data();
+    result.normals = normals_.empty() ? nullptr : normals_.data();
+    result.pseudoNormals = pseudoNormals_.empty() ? nullptr : pseudoNormals_.data();
     result.triangleCount = static_cast<std::int32_t>(triangleCount_);
     return result;
 }

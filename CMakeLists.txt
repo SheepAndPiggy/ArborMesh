@@ -132,6 +132,7 @@ if(BUILD_TESTING)
         add_test(NAME export_dmh_test COMMAND export_dmh_test)
     endif()
     foreach(test_name
+        mesh_access3d_test:tests/MeshAccess3DTest.cu
         wall_extension_test:tests/WallExtensionTest.cu
         overset_test:tests/OversetTest.cu
         overset_coverage_test:tests/OversetCoverageTest.cu

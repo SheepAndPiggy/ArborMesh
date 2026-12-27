@@ -44,6 +44,9 @@ struct MotionGrid3D {
     Domain envelope; // bounds of all posed walls, before padding
     unsigned layers = 0;
     std::optional<feature::SizeFieldOptions> sizing = std::nullopt;
+    // IBM only. A topology-only update keeps exact CUT flags and does
+    // not require an exterior seed or allocate connected components.
+    bool classifyZones = true;
 };
 
 void transform(mesh::Geometry& geometry, const Pose3D& pose);
@@ -60,6 +63,9 @@ public:
     OcTreeDeviceView updateVertices(std::span<const VertexFrame3D> frames);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     mesh3d::DeviceMesh3D deviceMesh() const;
+    // Posed triangles and boxes in the same order used by refinement.
+    // Borrowed until the next update attempt. No normals are computed.
+    surface::TriangleView3D surfaceView() const;
     const OcTreeData& tree() const;
     std::size_t partitionLeafCount() const;
     feature::SizeFieldView sizeField() const;
@@ -77,6 +83,7 @@ private:
     gpu::DeviceArray<int> parents_, arrivals_;
     mutable gpu::DeviceArray<unsigned> neighbors_;
     gpu::DeviceArray<unsigned> invalid_;
+    gpu::DeviceArray<unsigned> cutBits_;
     std::shared_ptr<LocalPartition> local_;
     mutable bool neighborsValid_ = false;
     gpu::DeviceArray<std::uint8_t> nextFlags_;
@@ -87,6 +94,8 @@ private:
     std::shared_ptr<MotionSizing> sizing_;
     std::shared_ptr<VertexMotion> vertices_;
     feature::SizeFieldView currentField_{};
+    std::uint64_t geometryRevision_ = 0;
+    bool frameReady_ = false, surfaceReady_ = false;
 };
 
 // Leaf IDs, levels and Morton codes stay fixed in this mode.

@@ -263,6 +263,8 @@ IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式�
 
 ## 三维大规模动网格分区
 
+只需要完整 IBM 背景和 CUT 时，C++ 调用方可设 `MotionGrid3D::classifyZones=false` 跳过连通分区。公开头 `ArborMesh3D.hpp` 提供当前物面、独立邻接和可跨帧持有的 GPU 快照。参见[三维接入与生命周期](docs/mesh-access-3d.md)。
+
 固定和自适应背景自动按当前物体位置划分局部窗口。当窗口分离时，OverSet 多块可共用一次剩余区域判定。没有可靠的外部连通性保证时自动回退到全域检查。无需更改命令。只读取设备数组时使用 `deviceView()`，需要完整邻接时再调用 `deviceMesh()`。参见[双翼 L5、L7、L8 耗时、显存与复现实验](docs/local-partition-3d.md)。
 
 三维尺寸查询、子单元生成及 OverSet 供体采样和壁面归属优化自动生效。参见[双翼独立运动与弯扭变形的 L5–L8 对照](docs/motion-hotspots-3d.md)，其中分别列出每步更新、全体单元中心尺寸查询、峰值显存和结果校验。

@@ -77,6 +77,22 @@ struct LbvhView {
     std::int32_t triangleCount = 0;
 };
 
+// Device arrays in fixed LBVH order. inputIds maps sorted triangles to
+// the original concatenated input, bodyIds maps input to zero-based body
+// (null for a single body). Normals are optional and belong to this pose.
+struct TriangleView3D {
+    LbvhView bvh{};
+    const unsigned* inputIds = nullptr;
+    const unsigned* bodyIds = nullptr;
+    const int* parents = nullptr;
+    std::uint64_t revision = 0;
+};
+
+// Refit without reordering. Device storage: 2*n-1 parents (root -1),
+// n-1 arrivals and 2*n-1 output boxes. Assign posed.boxes to the output
+// before querying. This operation does not compute surface normals.
+void refitTriangles(LbvhView posed, const int* parents, int* arrivals, BoxF* boxes);
+
 // Box-only LBVH for volume queries. Leaves reference input boxes by sortedIds().
 class BoxTree {
 public:
@@ -442,7 +458,7 @@ SURFACE_HD int closestPointOnTriangle(
 struct NearestResult {
     double distance = 0.0;
     double point[3] = {0.0, 0.0, 0.0};
-    int sign = 0;
+    int sign = 0; // also zero if the selected feature has no orientation
     std::int32_t triangle = -1;  // index in the Morton-sorted order
 };
 
@@ -487,10 +503,11 @@ __device__ inline NearestResult nearestSurfacePoint(const LbvhView& bvh, const d
             const double d2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
             if (d2 < best) {
                 const double* nrm = feature == FeatureFace
-                    ? bvh.normals[t].v
-                    : bvh.pseudoNormals[t].n[feature];
+                    ? (bvh.normals ? bvh.normals[t].v : nullptr)
+                    : (bvh.pseudoNormals ? bvh.pseudoNormals[t].n[feature] : nullptr);
                 best = d2;
-                bestDot = d[0] * nrm[0] + d[1] * nrm[1] + d[2] * nrm[2];
+                bestDot = nrm ? d[0] * nrm[0] + d[1] * nrm[1] + d[2] * nrm[2] : 0.;
+                result.sign = nrm ? 1 : 0;
                 result.triangle = t;
                 for (int k = 0; k < 3; ++k) result.point[k] = q[k];
             }
@@ -510,7 +527,8 @@ __device__ inline NearestResult nearestSurfacePoint(const LbvhView& bvh, const d
         }
     }
     result.distance = sqrt(best);
-    result.sign = best == 0.0 ? 0 : (bestDot >= 0.0 ? 1 : -1);
+    if (best == 0.0) result.sign=0;
+    else if (bestDot<0.) result.sign=-1;
     return result;
 }
 

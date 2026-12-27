@@ -8,7 +8,7 @@
 
 namespace mesh3d {
 inline constexpr unsigned missing = UINT32_MAX;
-enum class Boundary : unsigned char { Interior, Domain, Wall, Top, Hole, Mixed };
+enum class Boundary : unsigned char { Interior, Domain, Wall, Top, Hole, Mixed, Unavailable };
 
 struct FaceNeighbors {
     Boundary boundary = Boundary::Interior;
@@ -41,6 +41,8 @@ struct DeviceMesh3D {
     OCTREE_HD unsigned cellCount() const { return view.backgroundCount+view.nearCount; }
     OCTREE_HD bool hasSizing() const { return sizing.bvh.triangleCount != 0; }
     OCTREE_HD bool hasDonors() const { return view.linkOffsets != nullptr; }
+    OCTREE_HD bool hasRegions() const { return view.active || view.tree.zones; }
+    OCTREE_HD bool hasAdjacency() const { return neighbors && (!view.nearCount || nearFaces); }
 #ifdef __CUDACC__
     __device__ unsigned leafId(unsigned cell) const {
         if (cell >= view.backgroundCount) return missing;
@@ -67,8 +69,10 @@ struct DeviceMesh3D {
         if (cell>=view.backgroundCount) return 1+view.nearCells[cell-view.backgroundCount].block;
         return view.topBlock ? view.topBlock[cell] : 0;
     }
-    // IBM returns mesh::Zone. OverSet returns overset_state (1,2,3).
+    // IBM returns mesh::Zone or missing for an unclassified background.
+    // OverSet returns overset_state (1,2,3).
     __device__ unsigned region(unsigned cell) const {
+        if (cell>=cellCount() || !hasRegions()) return missing;
         if (!view.active) return view.tree.zones[cell];
         if (cell>=view.backgroundCount) return 3;
         return view.topBlock[cell] ? 2 : 1;
@@ -108,6 +112,11 @@ struct DeviceMesh3D {
     // Face order agrees with receiver CSV: z-, y-, x+, y+, x-, z+ on hexes.
     __device__ FaceNeighbors adjacent(unsigned cell,unsigned side) const {
         FaceNeighbors out;
+        if (cell>=cellCount() || side>=faceCount(cell) ||
+            (cell>=view.backgroundCount ? !nearFaces : !neighbors)) {
+            out.boundary=Boundary::Unavailable;
+            return out;
+        }
         if (cell>=view.backgroundCount) {
             const auto f = nearFaces[6ull*(cell-view.backgroundCount)+side];
             if (f.adjacent==missing) out.boundary = f.topIndex==missing ? Boundary::Wall : Boundary::Top;

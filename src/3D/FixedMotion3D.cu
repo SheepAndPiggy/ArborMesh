@@ -5,6 +5,7 @@
 #include "DeviceMesh3D.hpp"
 #include "OctreeNeighbors.cuh"
 #include "Refit.cuh"
+#include "InterfaceCells.cuh"
 
 #include <algorithm>
 #include <cmath>
@@ -18,10 +19,30 @@ unsigned blocks(std::size_t n) { return (n+threads-1)/threads; }
 
 using namespace rigid;
 
+// The fixed envelope is fine where the wall can be. Invert the search
+// on dense backgrounds. Any oversized range or nonuniform hit causes the
+// entire frame to fall back to the ordinary per-leaf test on device.
+__global__ void markFixedCuts(OcTreeDeviceView tree, surface::LbvhView bvh, Level level,
+                              unsigned limit, unsigned* bits, unsigned* fallback) {
+    const unsigned f=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+    if (f>=unsigned(bvh.triangleCount)) return;
+    const bool ok=interfaces::visitCells(tree.grid,level,bvh,f,limit,
+        [&](MortonCode code,unsigned,unsigned,unsigned) {
+            const auto i=findLeaf(tree.codes,tree.count,code);
+            if (tree.levels[i]!=level || tree.codes[i]!=code) atomicExch(fallback,1u);
+            else atomicOr(bits+i/32,1u<<(i%32));
+        });
+    if (!ok && !(threadIdx.x&31)) atomicExch(fallback,1u);
+}
+
 __global__ void updateCuts(OcTreeDeviceView tree, surface::LbvhView bvh, unsigned seed,
-                           std::uint8_t* flags, unsigned* invalid) {
+                           std::uint8_t* flags, unsigned* invalid,const unsigned* bits=nullptr) {
     const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
+    if (bits && !*invalid) {
+        flags[i]=(bits[i/32]>>(i%32))&1u;
+        return;
+    }
     const auto box = cellBox(tree.grid, tree.codes[i], tree.levels[i]);
     const bool cut = surface::boxIntersectsSurface(bvh, box);
     flags[i] = cut ? LeafSurface : LeafNone;
@@ -97,7 +118,8 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, const mesh::Geometry& wall, bo
 IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry> bodies, bool adaptive)
     : config_(cfg), adaptive_(adaptive), tree_(cfg.domain, cfg.root), bodies_(bodies.size()) {
     const auto region = motionRegion(cfg, tree_.grid());
-    if (!bodies_ || !finite(cfg.seed)) throw std::invalid_argument("missing wall or invalid seed");
+    if (!bodies_ || (cfg.classifyZones && !finite(cfg.seed)))
+        throw std::invalid_argument("missing wall or invalid seed");
     mesh::Geometry merged;
     local_ = std::make_shared<LocalPartition>();
     vertices_=std::make_shared<VertexMotion>();
@@ -106,7 +128,7 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
     for (unsigned i=0; i<bodies_; ++i) {
         const auto& wall = bodies[i];
         if (wall.triangles.empty()) throw std::invalid_argument("empty IBM body");
-        local_->addBody(wall);
+        if (cfg.classifyZones) local_->addBody(wall);
         vertices_->addBody(wall);
         if (sizing_) sizing_->counts.push_back(wall.triangles.size());
         if (bodies_ == 1) break;
@@ -124,7 +146,7 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
     // Region-only refinement starts from the unmarked base grid. The
     // reference pose need not itself be one of the requested frames.
     if (!adaptive_) refine::applyRefineRegions(tree_,reference_,fixedRegions(cfg,tree_.grid(),region));
-    seed_ = tree_.locateSeed(cfg.seed);
+    seed_ = cfg.classifyZones ? tree_.locateSeed(cfg.seed) : UINT32_MAX;
     if (!adaptive_) LocalPartition::finishSetup(tree_);
     invalid_.resizeDiscard(1);
     const auto count = reference_.triangleCount();
@@ -157,7 +179,11 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
     const auto move = prepare(poses,bodies_,motions_);
     // Preserve the last valid grid on early rigid pose rejection. A
     // vertex update starts overwriting the posed wall from here on.
-    if (vertices) tree_.zonesValid_=false;
+    surfaceReady_=false;
+    if (vertices) {
+        frameReady_=false;
+        tree_.zonesValid_=false;
+    }
     currentField_ = {};
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
@@ -171,6 +197,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
     const auto invalid=invalid_.download().front();
     if (invalid&1) throw std::invalid_argument("wall left motion envelope");
     if (invalid&2) throw std::invalid_argument("degenerate deformed IBM triangle");
+    frameReady_=false;
     tree_.zonesValid_=false;
     if (sizing_) currentField_=sizing_->update(config_,tree_.grid(),reference_,bvh,owners_.data(),
                                               poses,parents_.data(),arrivals_.data(),
@@ -181,6 +208,24 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
         if (config_.sizing) {
             layout_.fitField(tree_,currentField_,config_.level,config_.layers);
         } else layout_.update(tree_,bvh,config_.level,config_.layers);
+    }
+    if (!config_.classifyZones) {
+        if (!adaptive_) {
+            const auto limit=interfaces::workLimit(tree_.leafCount(),bvh.triangleCount);
+            if (limit) {
+                cutBits_.resizeDiscard((tree_.leafCount()+31)/32);
+                cutBits_.fillBytes(0);
+                markFixedCuts<<<blocks(32ull*bvh.triangleCount),threads>>>(
+                    tree_.deviceView(),bvh,config_.level,limit,cutBits_.data(),invalid_.data());
+                gpu::check(cudaGetLastError(),"mark fixed IBM cells");
+            }
+            updateCuts<<<blocks(tree_.leafCount()),threads>>>(tree_.deviceView(),bvh,seed_,
+                tree_.deviceFlags(),invalid_.data(),limit ? cutBits_.data() : nullptr);
+            gpu::check(cudaGetLastError(),"update fixed IBM surface flags");
+        }
+        frameReady_=surfaceReady_=true;
+        ++geometryRevision_;
+        return tree_.deviceView();
     }
     const auto graph=local_->build(tree_,config_,poses,!adaptive_,
         vertices ? std::span<const surface::BoxD>(vertices->bounds) : std::span<const surface::BoxD>{});
@@ -218,7 +263,17 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
         gpu::check(cudaGetLastError(),"update IBM zones");
     }
     tree_.zonesValid_ = true;
+    frameReady_=surfaceReady_=true;
+    ++geometryRevision_;
     return tree_.deviceView();
+}
+
+surface::TriangleView3D IbmMotion3D::surfaceView() const {
+    if (!surfaceReady_) throw std::logic_error("no valid posed IBM surface");
+    auto bvh=reference_.view();
+    bvh.triangles=posed_.data();
+    bvh.boxes=boxes_.data();
+    return {bvh,reference_.sortedTriangleIds().data(),owners_.data(),parents_.data(),geometryRevision_};
 }
 
 feature::SizeFieldView IbmMotion3D::sizeField() const {
@@ -247,11 +302,12 @@ mesh3d::DeviceMesh3D IbmMotion3D::deviceMesh() const {
 
 std::size_t IbmMotion3D::partitionLeafCount() const {
     const auto& active=tree();
+    if (!config_.classifyZones) return 0;
     return local_->graph.count ? local_->graph.count-1 : active.leafCount();
 }
 
 const OcTreeData& IbmMotion3D::tree() const {
-    if (!tree_.hasZones()) throw std::logic_error("call updateDevice before reading a 3D frame");
+    if (!frameReady_) throw std::logic_error("call updateDevice before reading a 3D frame");
     return tree_;
 }
 

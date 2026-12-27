@@ -14,6 +14,8 @@ parser.add_argument('--repeats', type=int, default=3)
 parser.add_argument('--sized', action='store_true')
 parser.add_argument('--stable-contacts', action='store_true')
 parser.add_argument('--flex', action='store_true')
+parser.add_argument('--topology-only', action='store_true', help='skip IBM zone classification')
+parser.add_argument('--layout-hash', action='store_true', help='exclude zone labels from IBM hashes')
 parser.add_argument('--kind', choices=['ibm', 'overset'])
 parser.add_argument('--mode', choices=['fixed', 'adaptive'])
 parser.add_argument('--only', choices=['time', 'verify'])
@@ -23,6 +25,10 @@ if args.repeats < 1:
 if args.stable_contacts and not args.sized:
     parser.error('--stable-contacts requires --sized')
 extra = ['--flex'] if args.flex else []
+if (args.topology_only or args.layout_hash) and args.kind != 'ibm':
+    parser.error('layout comparisons require --kind ibm')
+if args.topology_only:
+    extra.append('--topology-only')
 args.output.mkdir(exist_ok=True, parents=True)
 for level in args.levels:
     for kind in ([args.kind] if args.kind else ['ibm','overset']):
@@ -32,6 +38,8 @@ for level in args.levels:
                 stem += '-stable'
             if args.flex:
                 stem += '-flex'
+            if args.topology_only or args.layout_hash:
+                stem += '-layout'
             command = [args.binary.resolve(), args.inputs, kind, mode, str(level),
                        '2' if args.stable_contacts else str(int(args.sized))]
             print(stem,flush=True)
@@ -45,7 +53,8 @@ for level in args.levels:
                 for i in range(65):
                     header=job.stdout.read(24)
                     cells,active,links=struct.unpack('=QQQ',header)
-                    remaining=cells*(11 if kind=='ibm' else 10)+active*8+links*12
+                    labels=kind=='ibm' and not args.topology_only
+                    remaining=cells*(11 if labels and not args.layout_hash else 10)+active*8+links*12
                     digest=hashlib.sha256(header)
                     while remaining:
                         data=job.stdout.read(min(remaining,1<<20))
@@ -53,6 +62,8 @@ for level in args.levels:
                             raise RuntimeError('truncated device snapshot')
                         remaining-=len(data)
                         digest.update(data)
+                    if labels and args.layout_hash and len(job.stdout.read(cells))!=cells:
+                        raise RuntimeError('truncated zone labels')
                     print(i,digest.hexdigest(),file=out)
                 if job.stdout.read(1) or job.wait():
                     raise RuntimeError('unexpected device snapshot output')
