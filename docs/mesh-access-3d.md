@@ -209,3 +209,24 @@ void follow(surface::SurfaceMap3D& map, octree::IbmMotion3D& motion,
 - 应用自行计算物理量。若要分配载荷，应先将压力、应力和积分权重换算成各点的合力。总力与关于相同原点的力矩按材料点位置计算，固定权重下满足虚功对偶关系。转置不包含重新选面、移动足点或权重变化的导数。
 
 [材料点回归](../tests/SurfaceMap3DTest.cu)覆盖独立运动、变形、跨流排序、标量和矢量映射及无效输入。
+
+## 向 ParaView 输出物面和采样数据
+
+```cpp
+#include <ArborMesh3D.hpp>
+
+void save(surface::TriangleView3D frame,
+          std::span<const mesh::Vec3d> referenceOnHost,
+          std::span<const mesh::Vec3d> nodalVector,
+          std::span<const mesh::Vec3d> sites,
+          std::span<const surface::SurfaceSample3D> hits,
+          const octree::Refinement3D& requests) {
+    surface::writeSurfaceVtp("wall.vtp", frame, referenceOnHost, nodalVector);
+    surface::writeSamplesVtp("samples.vtp", sites, hits, requests.pointResults());
+}
+```
+
+两个函数都显式同步下载所需数据，按 VTK XML PolyData 的追加二进制格式写出，使用双精度坐标及 UInt64 块长度。调用前先完成非默认流上的写入。除主机上的参考坐标外，传入数组均位于设备。只在保存帧调用。读回数据不参与网格更新。
+
+- `writeSurfaceVtp` 前两个参数必需。原始连接中的未引用顶点不输出，`input_vertex_id` 保留拼接前后可追溯的全局编号。面数据有 `input_face_id`、`body_id`、按当前绕序计算的 `face_normal` 和 `area`。面号对应读取后拆三角的顺序。可选参考坐标生成 `displacement`，含刚体位移和形变。可选 `nodal_vector` 可传顶点速度或已分配的载荷，物理单位由调用方定义。
+- `writeSamplesVtp` 的前三个参数必需。位置为查询点，`closest_point` 为足点。输出原始样本序号、面号、物体号、特征、权重、法向、距离、侧别和并列标记。先检查 `valid`，缺失命中的距离为正无穷。传入同布局、同顺序的点反馈后，附带 `leaf`、`level`、`max_edge`、`requested_level` 和 `target_status`。域外采样点依然可以命中物面。
