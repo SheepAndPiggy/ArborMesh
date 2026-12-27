@@ -8,6 +8,7 @@ struct QueryOptions3D {
     double maxDistance=std::numeric_limits<double>::infinity();
     double tieDistance=0.; // absolute distance between nearest and competing hit
     unsigned body=UINT32_MAX; // all bodies
+    bool refineSharedEdges=false; // verify rounded edge/face ties on smooth indexed walls
 };
 
 struct SurfaceSample3D {
@@ -17,7 +18,7 @@ struct SurfaceSample3D {
     double weights[3]{};     // in the original face's corner order
     double distance=std::numeric_limits<double>::infinity();
     unsigned inputId=UINT32_MAX,bodyId=UINT32_MAX;
-    int triangle=-1, feature=-1, sign=0;
+    int triangle=-1, feature=-1, sign=0; // sign 0 can also mean tangent or unoriented
     int alternative=-1;       // sorted ID within tieDistance, -1 if unique
 };
 
@@ -279,14 +280,15 @@ struct Bounds {
 };
 
 template<bool linear=false>
-__device__ inline Closest search(TriangleView3D v,const double* p,QueryOptions3D options,int hint) {
+__device__ inline Closest search(TriangleView3D v,const double* p,QueryOptions3D options,int hint,
+                                 int exclude=-1) {
     Closest c;
     const auto bvh=v.bvh;
     if (bvh.triangleCount<=0 || !bvh.triangles || !bvh.boxes ||
         !isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]) ||
         !(options.maxDistance>=0.) || !(options.tieDistance>=0.) ||
         (options.body!=UINT32_MAX && options.body>=v.bodyCount)) return c;
-    if (unsigned(hint)<unsigned(bvh.triangleCount)) c.consider<linear>(v,p,hint,options.body);
+    if (hint!=exclude && unsigned(hint)<unsigned(bvh.triangleCount)) c.consider<linear>(v,p,hint,options.body);
     const Bounds bounds(p);
     auto cutoff=bounds.upper<linear>(c,options);
     int stack[kLbvhStackSize],top=1;
@@ -296,7 +298,7 @@ __device__ inline Closest search(TriangleView3D v,const double* p,QueryOptions3D
         if (bounds.lower(bvh.boxes[node])>cutoff) continue;
         const int t=node-(bvh.triangleCount-1);
         if (t>=0) {
-            if (t==hint) continue;
+            if (t==hint || t==exclude) continue;
             const auto old=c.best;
             c.consider<linear>(v,p,t,options.body);
             if (c.best<old) cutoff=bounds.upper<linear>(c,options);
@@ -349,6 +351,107 @@ __device__ inline void barycentric(const TriangleD& tri,const Closest& hit,doubl
     out[1]=fmin(1.-out[0],fmax(0.,out[1]/sum));
     out[2]=(1.-out[0])-out[1];
 }
+
+// Trailing part of the rounded difference d=a-b.
+__device__ inline double tail(double a,double b,double d) {
+    const double rest=__dsub_rn(a,d);
+    return __dadd_rn(__dsub_rn(a,__dadd_rn(d,rest)),__dsub_rn(rest,b));
+}
+
+// Twice the signed area opposite AB. With a unit geometric normal N,
+// N . ((B-A)x(P-A)) is unchanged by projecting P onto the triangle.
+// Its magnitude divided by |AB| is the in-plane distance to the edge.
+__device__ inline double projectedArea(const TriangleD& t,int edge,const double* p,
+                                       const double* n,double& error) {
+    const auto a=t.v[edge],b=t.v[(edge+1)%3];
+    double value=0,scale=0;
+    for (int k=0;k<3;++k) {
+        const int i=(k+1)%3,j=(k+2)%3;
+        const double u=__dsub_rn(b[i],a[i]),v=__dsub_rn(b[j],a[j]);
+        const double s=__dsub_rn(p[i],a[i]),r=__dsub_rn(p[j],a[j]);
+        const double du=tail(b[i],a[i],u),dv=tail(b[j],a[j],v);
+        const double ds=tail(p[i],a[i],s),dr=tail(p[j],a[j],r);
+        scale+=fabs(u*r)+fabs(v*s);
+        value+=n[k]*(diff(u,r,v,s)+(u*dr+du*r-v*ds-dv*s));
+    }
+    error=scale>=DBL_MIN ? 64*DBL_EPSILON*scale : DBL_MAX;
+    return value;
+}
+
+// Only compare a paired edge and its neighbor's genuine face interior.
+// If the projection onto the neighbor is inside, its distance is strictly
+// smaller than the distance to *any* point on the edge, even when the
+// rounded squared distances agree. Do not prioritize faces in general.
+static __device__ __noinline__ bool refineEdge(TriangleView3D v,const double* p,
+                                               QueryOptions3D options,Closest& hit,double* w) {
+    const int edge=hit.feature==FeatureFace ? hit.other : hit.first;
+    const int face=edge==hit.first ? hit.other : hit.first;
+    const auto a=input(v,edge),b=input(v,face);
+    if (!v.adjacent || !v.bvh.normals || (v.bodyCount>1 && !v.bodyIds) ||
+        a>=unsigned(v.bvh.triangleCount) || b>=unsigned(v.bvh.triangleCount) ||
+        owner(v,a)!=owner(v,b)) return false;
+    const auto na=v.bvh.normals[edge].v,nb=v.bvh.normals[face].v;
+    // Compare the normal difference directly. A dot product can round
+    // to one long before the difference reaches 1e-10.
+    if (!(distance2(na,nb)<=1.e-20 && fabs(norm2(nb)-1.)<=64*DBL_EPSILON)) return false;
+    const auto& left=v.bvh.triangles[edge];
+    const auto& right=v.bvh.triangles[face];
+    double q[3];
+    const int f=edge==hit.first ? hit.feature : closest(left,p,q);
+    const int j=f==FeatureEdgeAB ? 0 : f==FeatureEdgeBC ? 1 : f==FeatureEdgeAC ? 2 : -1;
+    if (j<0 || v.adjacent[3*a+j]!=int(b)) return false;
+    int e=0;
+    while (e<3 && v.adjacent[3*b+e]!=int(a)) ++e;
+    if (e==3) return false;
+    for (int k=0;k<3;++k)
+        if (left.v[j][k]!=right.v[(e+1)%3][k] || left.v[(j+1)%3][k]!=right.v[e][k]) return false;
+    double error;
+    const double prior=projectedArea(left,j,p,na,error);
+    if (!(prior<=error)) return false;
+    // At a shallow fold the old projection can be exactly on AB.
+    // Resolve only when the neighbor's lower bound on the improvement
+    // exceeds even the upper bound of the original triangle.
+    const double previous=fmax(0.,prior+error);
+    double area[3];
+    for (int i=0;i<3;++i) {
+        area[i]=projectedArea(right,i,p,nb,error);
+        if (!(area[i]>error+(i==e ? previous : 0.))) return false;
+    }
+    const double total=area[0]+area[1]+area[2];
+    if (!isfinite(total)) return false;
+
+    // Recover any independent competitor obscured by the rounded tie.
+    if (v.bvh.triangleCount>2) {
+        const auto rest=search(v,p,options,face,edge);
+        if (rest.first!=face) return false;
+        hit=rest;
+    } else {
+        hit.other=-1;
+        hit.second=DBL_MAX;
+    }
+    hit.first=face;
+    hit.feature=FeatureFace;
+    hit.faceSide=0;
+    double normalOffset=0.;
+    for (int k=0;k<3;++k) normalOffset+=(p[k]-right.v[0][k])*nb[k];
+    for (int k=0;k<3;++k) {
+        hit.point[k]=p[k]-normalOffset*nb[k];
+        w[(k+2)%3]=area[k]/total;
+    }
+    hit.best=normalOffset*normalOffset;
+    if (options.tieDistance>0.) {
+        // d_edge - d_face = lateral^2 / (d_edge + d_face).
+        const double edge2=distance2(right.v[e],right.v[(e+1)%3]);
+        const double lateral=area[e]/sqrt(edge2);
+        const double d=hypot(normalOffset,lateral);
+        const double gap=lateral*(lateral/(d+fabs(normalOffset)));
+        if (gap<=options.tieDistance && d<=options.maxDistance && d*d<hit.second) {
+            hit.other=edge;
+            hit.second=d*d;
+        }
+    }
+    return true;
+}
 } // namespace proximity_detail
 
 // Deterministic minimum by (distance, input triangle index).
@@ -364,6 +467,12 @@ __device__ inline SurfaceSample3D closestSurface(TriangleView3D v,const double p
     const bool linear=nearContact(hit.best,v.bvh.triangles[hit.first],p);
     if (linear) hit=search<true>(v,p,options,hit.first);
     if (hit.first<0) return result;
+    // A computed edge foot may have lost low bits to a large translation.
+    // Check every winning edge. For faces, only revisit potential ties.
+    const bool refined=options.refineSharedEdges && !linear && hit.other>=0 &&
+        hit.feature>=FeatureEdgeAB && (hit.feature!=FeatureFace ||
+            hit.second-hit.best<=64*DBL_EPSILON*(hit.second+norm2(p))) &&
+        refineEdge(v,p,options,hit,result.weights);
     const double distance=linear ? hit.best : sqrt(hit.best);
     if (distance>options.maxDistance) return result;
     result.triangle=hit.first;
@@ -378,7 +487,7 @@ __device__ inline SurfaceSample3D closestSurface(TriangleView3D v,const double p
     if (hit.other>=0 && (linear ? hit.second : sqrt(hit.second))<=
             fmin(options.maxDistance,result.distance+options.tieDistance))
         result.alternative=hit.other;
-    barycentric(v.bvh.triangles[hit.first],hit,result.weights);
+    if (!refined) barycentric(v.bvh.triangles[hit.first],hit,result.weights);
     return result;
 }
 #endif

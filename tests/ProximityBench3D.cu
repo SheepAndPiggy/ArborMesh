@@ -71,8 +71,16 @@ __global__ void compare(unsigned n,const NearestResult* legacy,const SurfaceSamp
 }
 
 int main(int argc,char** argv) try {
-    const bool shared=argc==5 && std::string(argv[4])=="--shared";
-    if (argc!=4 && !shared) throw std::invalid_argument("proximity_bench wing.vtu LEVEL STEPS [--shared]");
+    const char* usage="proximity_bench wing.vtu LEVEL STEPS [--shared] [--refine-shared-edges]";
+    if (argc<4) throw std::invalid_argument(usage);
+    bool shared=false;
+    QueryOptions3D options;
+    for (int i=4;i<argc;++i) {
+        const std::string flag=argv[i];
+        if (flag=="--shared" && !shared) shared=true;
+        else if (flag=="--refine-shared-edges" && !options.refineSharedEdges) options.refineSharedEdges=true;
+        else throw std::invalid_argument(usage);
+    }
     const int level=std::stoi(argv[2]),steps=std::stoi(argv[3]);
     if (level<3 || level>6 || steps<1) throw std::invalid_argument("invalid proximity benchmark");
     auto g=mesh::readVtu(argv[1]).geometry;
@@ -118,12 +126,12 @@ int main(int argc,char** argv) try {
         for (int j=0;j<3;++j) {
             const int k=shared ? (j==2 ? 2 : (i+j)%2) : (i+j)%3;
             gpu::check(cudaEventRecord(begin),"record begin");
-            if (shared && k==1) unique=sites.query(wall);
+            if (shared && k==1) unique=sites.query(wall,options);
             else if (shared && k==2)
                 expand<<<blocks(n),threads>>>(n,sites.indices().data(),unique.data(),cold.data());
             else if (k==0 && !shared) reference<<<blocks(n),threads>>>(wall.bvh,points.data(),n,old.data());
-            else if (k==1) querySurface(wall,{points.data(),n},{cold.data(),n});
-            else querySurface(wall,{points.data(),n},{warm.data(),n},{},{hints.data(),n});
+            else if (k==1) querySurface(wall,{points.data(),n},{cold.data(),n},options);
+            else querySurface(wall,{points.data(),n},{warm.data(),n},options,{hints.data(),n});
             gpu::check(cudaGetLastError(),"launch proximity query");
             gpu::check(cudaEventRecord(end),"record end");
             gpu::check(cudaEventSynchronize(end),"measure proximity query");

@@ -168,6 +168,145 @@ void thin() {
     }
 }
 
+void diagonal() {
+    mesh::Geometry g{{{-.25,-.25,0},{.25,-.25,0},{.25,.25,0},{-.25,.25,0}},{{0,1,2},{0,2,3}}};
+    SurfaceData data(g);
+    gpu::DeviceArray<mesh::Triangle> faces;
+    faces.upload(g.triangles);
+    TriangleView3D frame{data.view(),data.sortedTriangleIds().data()};
+    frame.faces=faces.data();
+    frame.vertexCount=4;
+    NormalCache3D normals;
+    frame=normals.orient(frame);
+    QueryOptions3D options;
+    options.refineSharedEdges=true;
+    constexpr double h=.0082;
+    double worst=0;
+    for (double step:{1.e-10,3.e-11,1.e-11,1.e-12}) {
+        Cloud cloud({{-.5*step,.5*step,h},{.5*step,-.5*step,h},{0,0,h}});
+        const auto a=cloud.sample(frame,options);
+        const auto warm=cloud.sample(frame,options);
+        const auto cold=cloud.sample(frame,options,false);
+        for (int i=0;i<3;++i) {
+            check(a[i].inputId==warm[i].inputId && a[i].triangle==cold[i].triangle &&
+                  warm[i].alternative==cold[i].alternative && a[i].distance==cold[i].distance,
+                  "geometric review depends on query hint");
+        }
+        check(a[0].inputId==1 && a[0].feature==FeatureFace,"rounded edge masked closer face");
+        check(a[1].inputId==0 && a[1].feature==FeatureFace,"wrong face across smooth diagonal");
+        check(a[2].inputId==0 && a[2].feature==FeatureEdgeAC && a[2].alternative>=0,
+              "exact tie lost original ID ordering");
+        check(a[0].alternative<0 && a[1].alternative<0,"false ambiguity on a smooth diagonal");
+        // The linear field y-x is zero on the shared edge. The derivative
+        // along (-1/2,1/2,0) is exactly one throughout this planar patch.
+        const double slope=(.5*a[0].weights[2]+.5*a[1].weights[1])/(2*step);
+        worst=std::max(worst,std::abs(slope-1));
+        check(std::abs(slope-1)<5.e-5,"transverse interpolation derivative");
+    }
+    constexpr double dx=1.e-10;
+    Cloud nearEdge({{-.5*dx,.5*dx,h},{.4,0,0}});
+    const auto raw=nearEdge.sample(frame);
+    check(raw[0].inputId==0 && raw[0].feature==FeatureEdgeAC && raw[0].alternative>=0,
+          "default query no longer uses rounded distance ties");
+    check(raw[1].sign==0 && raw[1].distance>0 && raw[1].feature==FeatureEdgeBC,
+          "a coplanar point outside an open wall is not contact");
+    auto missing=frame;
+    missing.adjacent=nullptr;
+    check(nearEdge.sample(missing,options)[0].inputId==0,"guessed adjacency");
+    // The two reported distances round to h. Their actual difference
+    // is dx^2 / (2*(hypot(h,dx/sqrt(2))+h)).
+    options.maxDistance=std::nextafter(h,0.);
+    check(nearEdge.sample(frame,options)[0].triangle<0,"failed radius limit");
+    options.maxDistance=1.;
+    options.tieDistance=dx*dx/(8*h);
+    check(nearEdge.sample(frame,options)[0].alternative==-1,"tie radius too small");
+    options.tieDistance=dx*dx/(2*h);
+    const auto close=nearEdge.sample(frame,options);
+    check(close[0].inputId==1 && close[0].alternative==raw[0].triangle,"near edge not reported");
+    std::cout<<"diagonal max transverse derivative error "<<worst<<'\n';
+}
+
+void neighborCases() {
+    constexpr double h=.0082,dx=1.e-10;
+    QueryOptions3D options;
+    options.refineSharedEdges=true;
+    auto run=[&](mesh::Geometry g,std::vector<unsigned> owners,auto verify) {
+        SurfaceData data(g);
+        gpu::DeviceArray<mesh::Triangle> faces;
+        gpu::DeviceArray<unsigned> bodies;
+        faces.upload(g.triangles);
+        bodies.upload(owners);
+        TriangleView3D frame{data.view(),data.sortedTriangleIds().data(),bodies.data()};
+        frame.bodyCount=owners.empty() ? 1 : 2;
+        frame.faces=faces.data();
+        frame.vertexCount=g.positions.size();
+        NormalCache3D normals;
+        verify(normals.orient(frame));
+    };
+    const mesh::Geometry square{{{-.25,-.25,0},{.25,-.25,0},{.25,.25,0},{-.25,.25,0}},{{0,1,2},{0,2,3}}};
+    for (unsigned j=0;j<3;++j) for (bool reverse:{false,true}) {
+        auto g=square;
+        for (auto& tri:g.triangles) {
+            for (unsigned k=0;k<j;++k) tri={tri.v1,tri.v2,tri.v0};
+            if (reverse) std::swap(tri.v1,tri.v2);
+        }
+        std::swap(g.triangles[0],g.triangles[1]);
+        run(g,{},[&](TriangleView3D v) {
+            Cloud s({{dx*.5,-dx*.5,-h},{0,0,-h}});
+            const auto a=s.sample(v,options);
+            check(a[0].inputId==1 && a[0].feature==FeatureFace && a[0].sign==(reverse ? 1 : -1),
+                  "wrong face or sign after permuting shared edges");
+            check(a[1].inputId==0 && a[1].alternative>=0,"true tie after permutation");
+        });
+    }
+    auto tilted=square;
+    tilted.positions[3].z=4.e-12;
+    run(tilted,{},[&](TriangleView3D v) {
+        Cloud s({{0,0,h},{0,0,-h}});
+        const auto a=s.sample(v,options);
+        const double slope=2*tilted.positions[3].z;
+        check(a[0].inputId==1 && a[0].feature==FeatureFace,"tilted neighbor missed");
+        near(a[0].point.y-a[0].point.x,2*slope*h/(1.+2*slope*slope),1.e-24);
+        check(a[1].inputId==0 && a[1].alternative>=0,"true shared-edge tie lost on reverse side");
+    });
+    // A translated oblique patch. Here the two rounded squared distances
+    // differ by over 100 ulps, in the wrong order. The expected weight
+    // is the exact ratio of signed projected areas for the input doubles.
+    const mesh::Geometry moved{{{15.96875,8.1875,-11.875},{15.8125,7.96875,-12.},
+                                {16.03125,7.8125,-12.125},{16.18750000000001,8.031249999999945,-11.999999999999917}},
+                               {{0,1,2},{0,2,3}}};
+    run(moved,{},[&](TriangleView3D v) {
+        Cloud s({{15.99925931274235,8.004444125370744,-12.006851359870527}});
+        const auto a=s.sample(v,options);
+        check(a[0].inputId==1 && a[0].feature==FeatureFace,"translated edge won over interior projection");
+        near(a[0].weights[2],1.5782193393669284e-9,1.e-15);
+    });
+    auto sharp=square;
+    sharp.positions[3].z=.25;
+    run(sharp,{},[&](TriangleView3D v) {
+        Cloud s({{.0001,-.0001,-h}});
+        const auto raw=s.sample(v),a=s.sample(v,options);
+        check(raw[0].triangle==a[0].triangle && raw[0].feature==a[0].feature &&
+              raw[0].distance==a[0].distance,"sharp edge changed");
+    });
+    run(square,{0,1},[&](TriangleView3D v) {
+        Cloud s({{-dx*.5,dx*.5,h}});
+        check(s.sample(v,options)[0].inputId==0,"review crossed body boundary");
+    });
+    auto duplicate=square;
+    for (int j:{0,2,3}) duplicate.positions.push_back(square.positions[j]);
+    duplicate.triangles.push_back({4,5,6});
+    run(duplicate,{0,0,1},[&](TriangleView3D v) {
+        Cloud s({{-dx*.5,dx*.5,h}});
+        const auto a=s.sample(v,options);
+        check(a[0].inputId==1 && a[0].alternative>=0 &&
+              read(v.inputIds,3)[a[0].alternative]==2,"lost independent equal competitor");
+        options.body=0;
+        const auto b=s.sample(v,options);
+        check(b[0].inputId==1 && b[0].alternative<0,"excluded body still competes");
+    });
+}
+
 void contact() {
     // Dyadic barycentric coordinates give exact face points. One ulp
     // either side can project back to the query itself after rounding.
@@ -254,6 +393,8 @@ void clouds() {
 int main() try {
     motion();
     thin();
+    diagonal();
+    neighborCases();
     contact();
     clouds();
     std::cout<<"exhaustive proximity, stale hints, body filters and sliver checks passed\n";

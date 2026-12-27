@@ -4,10 +4,12 @@
 
 namespace surface {
 namespace {
+template<bool refineEdges>
 __global__ void sample(TriangleView3D surface,const mesh::Vec3d* points,unsigned n,
                        SurfaceSample3D* out,QueryOptions3D options,int* hints) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
+    options.refineSharedEdges=refineEdges;
     const double p[]={points[i].x,points[i].y,points[i].z};
     const auto result=closestSurface(surface,p,options,hints ? hints[i] : -1);
     out[i]=result;
@@ -30,8 +32,12 @@ void querySurface(TriangleView3D surface,std::span<const mesh::Vec3d> points,
         (bvh.triangleCount>1 && (!bvh.left || !bvh.right)))
         throw std::invalid_argument("incomplete query hierarchy");
     if (points.empty()) return;
-    sample<<<(points.size()+127)/128,128,0,stream>>>(surface,points.data(),points.size(),
-        samples.data(),options,hints.empty() ? nullptr : hints.data());
+    const auto blocks=(points.size()+127)/128;
+    auto* hint=hints.empty() ? nullptr : hints.data();
+    if (options.refineSharedEdges)
+        sample<true><<<blocks,128,0,stream>>>(surface,points.data(),points.size(),samples.data(),options,hint);
+    else
+        sample<false><<<blocks,128,0,stream>>>(surface,points.data(),points.size(),samples.data(),options,hint);
     gpu::check(cudaGetLastError(),"sample posed surface");
 }
 } // namespace surface
