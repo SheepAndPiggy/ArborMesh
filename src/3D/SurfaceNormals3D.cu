@@ -85,28 +85,41 @@ __global__ void faceNormals(TriangleView3D view,NormalD* out) {
     out[i]=normal;
 }
 
-// Visit the incident faces in input order. Unlike a floating atomic scatter,
-// this is reproducible even if the BVH order changes.
-__global__ void vertexNormals(unsigned n,const unsigned* offsets,const unsigned* fans,
-                              const unsigned* inverse,const TriangleD* t,
-                              const NormalD* normals, NormalD* result) {
+// Evaluate each corner once, in parallel even at high-valence vertices.
+// Until gatherPseudo runs, the pseudo-normal output is scratch. Each
+// triangle has six triples, enough for three (normal, angle) records
+// packed in fan order. No extra allocation or floating atomics.
+__global__ void prepareFans(unsigned n,const unsigned* fans,const unsigned* inverse,
+                            const TriangleD* t,const NormalD* normals,PseudoNormalsD* work) {
+    const unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
+    if (j>=n) return;
+    const unsigned f=inverse[fans[j]/3], a=fans[j]%3;
+    double u[3],v[3],dot=0,area=0;
+    for (int k=0;k<3;++k) {
+        u[k]=t[f].v[(a+1)%3][k]-t[f].v[a][k];
+        v[k]=t[f].v[(a+2)%3][k]-t[f].v[a][k];
+        dot+=u[k]*v[k];
+    }
+    for (int k=0;k<3;++k) {
+        const double c=u[k]*v[(k+1)%3]-u[(k+1)%3]*v[k];
+        area+=c*c;
+    }
+    const double angle=atan2(sqrt(area),dot);
+    double* slot=work[j/3].n[2*(j%3)];
+    for (int k=0;k<3;++k) slot[k]=normals[f].v[k];
+    work[j/3].n[2*(j%3)+1][0]=angle;
+}
+
+// Repeat the exact input-order accumulation after parallel angle evaluation.
+__global__ void vertexNormals(unsigned n,const unsigned* offsets,const PseudoNormalsD* work,
+                              NormalD* result) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     NormalD x{};
     for (unsigned j=offsets[i];j<offsets[i+1];++j) {
-        const unsigned f=inverse[fans[j]/3], a=fans[j]%3;
-        double u[3],v[3],dot=0,area=0;
-        for (int k=0;k<3;++k) {
-            u[k]=t[f].v[(a+1)%3][k]-t[f].v[a][k];
-            v[k]=t[f].v[(a+2)%3][k]-t[f].v[a][k];
-            dot+=u[k]*v[k];
-        }
-        for (int k=0;k<3;++k) {
-            const double c=u[k]*v[(k+1)%3]-u[(k+1)%3]*v[k];
-            area+=c*c;
-        }
-        const double angle=atan2(sqrt(area),dot);
-        for (int k=0;k<3;++k) x.v[k]+=angle*normals[f].v[k];
+        const auto* normal=work[j/3].n[2*(j%3)];
+        const double angle=work[j/3].n[2*(j%3)+1][0];
+        for (int k=0;k<3;++k) x.v[k]+=angle*normal[k];
     }
     result[i]=x;
 }
@@ -178,8 +191,11 @@ TriangleView3D NormalCache3D::orient(TriangleView3D frame) {
     if (!revision_ || revision_!=frame.revision || pose_!=frame.bvh.triangles) {
         faceNormals<<<groups(n),threads>>>(frame,normals_.data());
         gpu::check(cudaGetLastError(),"update triangle normals");
-        vertexNormals<<<groups(frame.vertexCount),threads>>>(frame.vertexCount,offsets_.data(),fans_.data(),
-            inverse_.data(),frame.bvh.triangles,normals_.data(),vertex_.data());
+        prepareFans<<<groups(3ull*n),threads>>>(3u*n,fans_.data(),inverse_.data(),frame.bvh.triangles,
+                                                normals_.data(),pseudo_.data());
+        gpu::check(cudaGetLastError(),"compute corner angles");
+        vertexNormals<<<groups(frame.vertexCount),threads>>>(frame.vertexCount,offsets_.data(),
+                                                             pseudo_.data(),vertex_.data());
         gpu::check(cudaGetLastError(),"update angle-weighted vertex normals");
         gatherPseudo<<<groups(n),threads>>>(frame,adjacent_.data(),inverse_.data(),normals_.data(),
                                              vertex_.data(),pseudo_.data());

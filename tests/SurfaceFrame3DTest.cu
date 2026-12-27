@@ -2,6 +2,7 @@
 #include <array>
 #include <cmath>
 #include <iostream>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -159,12 +160,36 @@ void sheet() {
     check(v.orientation==surface::Orientation3D::Inconsistent &&
           copy(v.adjacent,6)==std::vector<int>(6,-2),"same winding not flagged");
 }
+
+void fan() {
+    constexpr unsigned n=1024;
+    mesh::Geometry g;
+    g.positions.push_back({});
+    for (unsigned i=0;i<n;++i) {
+        const double theta=2.*std::acos(-1.)*i/n;
+        g.positions.push_back({.4*std::cos(theta),.4*std::sin(theta),0.});
+        g.triangles.push_back({0,i+1,(i+1)%n+1});
+    }
+    AdaptiveMotion3D motion(config(),g);
+    Pose3D pose{};
+    auto v=motion.poseBodies({&pose,1});
+    auto first=copy(v.bvh.pseudoNormals,n);
+    for (const auto& q:first)
+        check(std::abs(q.n[0][2]-2.*std::acos(-1.))<1.e-12,"high-valence fan angle sum");
+    pose.radians=.5;
+    motion.poseBodies({&pose,1});
+    pose.radians=0.;
+    v=motion.poseBodies({&pose,1});
+    auto again=copy(v.bvh.pseudoNormals,n);
+    check(!std::memcmp(first.data(),again.data(),n*sizeof(first[0])),"fan normal order changed");
+}
 }
 
 int main() try {
     geometrySteps();
     multiple();
     sheet();
+    fan();
     std::cout<<"shared geometry matches cold normals, indexed connectivity and motion\n";
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';
