@@ -153,10 +153,12 @@ void sample(octree::IbmMotion3D& motion, std::span<const mesh::Vec3d> sites,
 
 - 默认搜索所有物体，`options.body` 可指定从零开始的物体编号。`maxDistance` 是包含等号的距离上限，默认不截断。无命中或非有限查询点返回 triangle=-1、inputId=UINT32_MAX、distance=正无穷。有限半径下的无命中不提供内外结论。
 - `triangle` 为本帧排序面号，`inputId`、`bodyId` 为原始面号和所属物体。缺少映射时排序号就是原始面号。最小距离平方相等时取较小的原始面号。`alternative` 为有效半径内另一个距离差不超过 tieDistance 的排序面号，无并列为 −1。并列可能来自同一个几何特征的多片三角形。改变容差不改变胜出面。
-- `feature` 使用 TriangleFeature，`weights` 顺序为 A、B、C，`point` 是当前世界坐标足点。`normal` 为单位特征伪法向，`faceNormal` 为面法向。缺少法向时相应向量为零。`distance` 非负，`sign` 为法向侧 +1、另一侧 −1，面上或未提供方向时为 0。仅封闭、一致朝外实体可将侧向解释为内外。开放片与并列点的物理处理由应用决定。
+- `feature` 使用 TriangleFeature，`weights` 顺序为 A、B、C，`point` 是当前世界坐标足点。`normal` 为单位特征伪法向，`faceNormal` 为面法向。缺少法向时相应向量为零。`distance` 非负，`sign` 为法向侧 +1、另一侧 −1，面上、切向或未提供方向时为 0。仅封闭、一致朝外实体可将侧向解释为内外。开放片与并列点的物理处理由应用决定。
 - 静态几何可传 `surface::TriangleView3D{data.view(),data.sortedTriangleIds().data()}`。外部自建视图须保证 BVH 有效、面排列是完整置换、bodyIds 按原始面号索引。已知方向的动态外部层次树也可直接使用。
 
-[高精度穷举回归](../tests/Proximity3DTest.cu)检查移动、错误提示、距离截断、多物体、极细三角形和坐标尺度。[采样基准](../tests/ProximityBench3D.cu)使用 `proximity_bench wing.vtu 5 30`，每个初始背景叶放置 8 个固定采样点，再让物面运动和弯曲，每帧对照旧距离查询、完整特征查询和带提示查询。
+查询将每个坐标夹在两个向外舍入的单精度端点之间，按盒间距离下界剪枝，候选比较使用双精度。极近时，足点舍入后可能与探针坐标相同。此时重新比较候选，通过原始坐标的有向体积及投影边判据区分贴面和微小间隙，并使用线性距离避免平方下溢。触发复核的阈值不改变物理查询半径。即使 `maxDistance=0`，薄壁另一侧的正距离也不能当作零。
+
+[高精度穷举回归](../tests/Proximity3DTest.cu)检查移动、错误提示、距离截断、多物体、极细三角形、斜面两侧的单个浮点间隔和坐标尺度。[采样基准](../tests/ProximityBench3D.cu)使用 `proximity_bench wing.vtu 5 30`，每个初始背景叶放置 8 个固定采样点，再让物面运动和弯曲，每帧对照旧距离查询、完整特征查询和带提示查询。
 
 ## 按世界距离加密
 

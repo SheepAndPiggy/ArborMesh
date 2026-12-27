@@ -168,6 +168,52 @@ void thin() {
     }
 }
 
+void contact() {
+    // Dyadic barycentric coordinates give exact face points. One ulp
+    // either side can project back to the query itself after rounding.
+    mesh::Geometry g{{{2,1,-1},{-3,4,2},{1,-3,5}},{{0,1,2}}};
+    SurfaceData surface(g);
+    TriangleView3D frame{surface.view(),surface.sortedTriangleIds().data()};
+    std::vector<P> points;
+    for (int i=1;i<64;++i) for (int j=1;j<64-i;++j) {
+        const int k=64-i-j;
+        P q{(2*i-3*j+k)/64.,(i+4*j-3*k)/64.,(-i+2*j+5*k)/64.};
+        if (q.z==0) continue;
+        points.push_back(q);
+        points.push_back({q.x,q.y,std::nextafter(q.z,INFINITY)});
+        points.push_back({q.x,q.y,std::nextafter(q.z,-INFINITY)});
+    }
+    Cloud cloud(points);
+    const auto hit=cloud.sample(frame,{0.});
+    const auto nearest=cloud.sample(frame);
+    const auto n=cross(wide(g.positions[1])-wide(g.positions[0]),wide(g.positions[2])-wide(g.positions[0]));
+    for (unsigned i=0;i<points.size();++i) {
+        const int side=i%3==1 ? 1 : i%3==2 ? -1 : 0;
+        check((hit[i].triangle==0)==(side==0),"zero-radius probe confused near and exact contact");
+        check(nearest[i].sign==side,"wrong side one ulp from the wall");
+        const double d=std::abs((points[i].z-points[i-i%3].z)*n[2])/std::sqrt(dot(n,n));
+        near(nearest[i].distance,d,4*DBL_EPSILON*d);
+    }
+    mesh::Geometry flat{{{0,0,0},{1,0,0},{0,1,0}},{{0,1,2}}};
+    SurfaceData sheet(flat);
+    TriangleView3D view{sheet.view(),sheet.sortedTriangleIds().data()};
+    const double gap=std::nextafter(0.,1.);
+    Cloud tiny({{.25,.25,gap},{.25,.25,-gap},{.25,-gap,0},{-gap,0,0}});
+    for (auto sample:tiny.sample(view,{0.})) check(sample.triangle<0,"squared distance underflow");
+    for (auto sample:tiny.sample(view)) check(sample.distance==gap,"lost subnormal separation");
+    // The first sheet is one representable step behind the exact contact.
+    // Both squared distances round to zero and both float boxes contain it.
+    flat.positions.insert(flat.positions.end(),{{0,0,gap},{1,0,gap},{0,1,gap}});
+    flat.triangles.push_back({3,4,5});
+    SurfaceData pair(flat);
+    TriangleView3D sheets{pair.view(),pair.sortedTriangleIds().data()};
+    Cloud site({{.25,.25,gap}});
+    const auto winner=site.sample(sheets)[0];
+    check(winner.inputId==1 && !winner.distance && winner.alternative==-1,"rounded tie selected wrong sheet");
+    check(site.sample(sheets,{gap,gap})[0].alternative>=0,"lost near-contact competitor");
+    check(site.sample(sheets,{0.,gap})[0].alternative==-1,"radius admitted an off-wall candidate");
+}
+
 void clouds() {
     // Large translations make all float boxes almost identical. Extreme
     // scales also exercise underflow/overflow of float squared distances.
@@ -208,6 +254,7 @@ void clouds() {
 int main() try {
     motion();
     thin();
+    contact();
     clouds();
     std::cout<<"exhaustive proximity, stale hints, body filters and sliver checks passed\n";
 } catch (const std::exception& e) {

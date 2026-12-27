@@ -129,19 +129,116 @@ __device__ inline mesh::Vec3d unit(const double* v) {
     return {v[0]/length,v[1]/length,v[2]/length};
 }
 
+// Near a sheet the projected point may round to p, even on opposite
+// sides of it. Only in that small neighborhood, repeat the candidate
+// comparison with linear distances and the original (unrounded) operands.
+__device__ inline bool nearContact(double d2,const TriangleD& tri,const double* p) {
+    return d2<=1.e-24*(norm2(p)+norm2(tri.v[0])+norm2(tri.v[1])+norm2(tri.v[2])) || d2<DBL_MIN;
+}
+
+__device__ inline double length3(double x,double y,double z) {
+    const double scale=fmax(fabs(x),fmax(fabs(y),fabs(z)));
+    if (!scale) return 0.;
+    x/=scale; y/=scale; z/=scale;
+    return scale*sqrt(x*x+y*y+z*z);
+}
+
+__device__ inline double contactDistance(const TriangleD& tri,const double* p,double* q,
+                                         int& feature,int& faceSide,const NormalD* oriented) {
+    if (feature<=FeatureVertexC) return length3(p[0]-q[0],p[1]-q[1],p[2]-q[2]);
+    double n[3],volume;
+    normal(tri,n);
+    const auto length=length3(n[0],n[1],n[2]);
+    const int plane=length>0. ? overlap_detail::planeSign(tri,p,&volume) : 0;
+    if (!plane && length>0.) {
+        // Confirm membership before accepting zero. Projection on the
+        // dominant coordinate plane also identifies exact shared edges.
+        const int axis=dominant(n),a=(axis+1)%3,b=(axis+2)%3;
+        int s[3];
+        for (int j=0;j<3;++j) {
+            const auto u=tri.v[j],v=tri.v[(j+1)%3];
+            s[j]=overlap_detail::orient(u[a],u[b],v[a],v[b],p[a],p[b]);
+        }
+        if (s[0]*s[1]>=0 && s[1]*s[2]>=0 && s[2]*s[0]>=0) {
+            if (!s[0] && !s[2]) feature=FeatureVertexA;
+            else if (!s[0] && !s[1]) feature=FeatureVertexB;
+            else if (!s[1] && !s[2]) feature=FeatureVertexC;
+            else if (!s[0]) feature=FeatureEdgeAB;
+            else if (!s[1]) feature=FeatureEdgeBC;
+            else if (!s[2]) feature=FeatureEdgeAC;
+            else feature=FeatureFace;
+            for (int k=0;k<3;++k) q[k]=p[k];
+            return 0.;
+        }
+    }
+    if (feature==FeatureFace && plane) {
+        const double d=volume/length;
+        for (int k=0;k<3;++k) q[k]=p[k]-d*(n[k]/length);
+        if (oriented) {
+            double dot=0.;
+            for (int k=0;k<3;++k) dot+=n[k]*oriented->v[k];
+            faceSide=dot>0. ? plane : dot<0. ? -plane : 0;
+        }
+        return fmax(fabs(d),DBL_TRUE_MIN);
+    }
+    // A rounded projection near a boundary can place the point just on
+    // the wrong side of an edge. Minimize over the three closed segments.
+    constexpr int edge[]={FeatureEdgeAB,FeatureEdgeBC,FeatureEdgeAC};
+    double best=DBL_MAX;
+    for (int j=0;j<3;++j) {
+        const int r=(j+1)%3;
+        const auto a=tri.v[j],b=tri.v[r];
+        double u[3],ab=0.,ba=0.;
+        for (int k=0;k<3;++k) {
+            u[k]=b[k]-a[k];
+            ab+=(p[k]-a[k])*u[k];
+            ba+=(p[k]-b[k])*u[k];
+        }
+        const bool interior=ab>0. && ba<0.;
+        double x[3],d;
+        if (interior) {
+            double cross[3];
+            bool off=false;
+            for (int k=0;k<3;++k) {
+                const int l=(k+1)%3,m=(k+2)%3;
+                off|=overlap_detail::edgeSign(a[l],a[m],b[l],b[m],p[l],p[m],cross+k)!=0;
+                x[k]=a[k]+(ab/(ab-ba))*u[k];
+            }
+            d=length3(cross[0],cross[1],cross[2])/length3(u[0],u[1],u[2]);
+            if (off) d=fmax(d,DBL_TRUE_MIN);
+        } else {
+            for (int k=0;k<3;++k) x[k]=ab<=0. ? a[k] : b[k];
+            d=length3(p[0]-x[0],p[1]-x[1],p[2]-x[2]);
+        }
+        if (d<best) {
+            best=d;
+            feature=interior ? edge[j] : ab<=0. ? j : r;
+            for (int k=0;k<3;++k) q[k]=d==0. ? p[k] : x[k];
+        }
+    }
+    return best;
+}
+
 struct Closest {
     double best=DBL_MAX,second=DBL_MAX;
     int first=-1,other=-1,feature=-1;
+    int faceSide=0;
     double point[3]{};
 
+    template<bool linear>
     __device__ void consider(TriangleView3D v,const double* p,int t,unsigned body) {
         if (body!=UINT32_MAX && owner(v,input(v,t))!=body) return;
         double q[3];
-        const int f=closest(v.bvh.triangles[t],p,q);
-        const double d=distance2(p,q);
+        const auto& tri=v.bvh.triangles[t];
+        int f=closest(tri,p,q),side=0;
+        double d=distance2(p,q);
+        if constexpr (linear)
+            d=nearContact(d,tri,p) ? contactDistance(tri,p,q,f,side,
+                v.bvh.normals ? v.bvh.normals+t : nullptr) : sqrt(d);
         if (d<best || (d==best && first>=0 && input(v,t)<input(v,first))) {
             second=best; other=first;
             first=t; best=d; feature=f;
+            faceSide=side;
             for (int k=0;k<3;++k) point[k]=q[k];
         } else if (d<second || (d==second && other>=0 && input(v,t)<input(v,other))) {
             second=d; other=t;
@@ -149,33 +246,39 @@ struct Closest {
     }
 };
 
-// Round squared node distances down and the current search radius up.
-// The L1 conversion error bounds the displacement of the double query
-// point. Only the filter and visit order use floats.
+// Enclose the query in a float interval per axis. Round interval/box
+// distances down, the squared cutoff up. Only pruning and order use
+// floats. With zero tie tolerance the fast path avoids a square root.
 struct Bounds {
-    float p[3];
-    double error=0;
+    float lo[3],hi[3];
     __device__ Bounds(const double* q) {
         for (int i=0;i<3;++i) {
-            p[i]=__double2float_rn(q[i]);
-            error=__dadd_ru(error,fabs(q[i]-double(p[i])));
+            lo[i]=__double2float_rd(q[i]);
+            hi[i]=__double2float_ru(q[i]);
         }
     }
+    template<bool linear>
     __device__ float upper(const Closest& c,QueryOptions3D opts) const {
-        const double r=fmin(opts.maxDistance,__dadd_ru(__dsqrt_ru(c.best),opts.tieDistance));
-        const float extent=__double2float_ru(__dadd_ru(error,__dmul_ru(r,1.+32*DBL_EPSILON)));
-        return __fmul_ru(extent,extent);
+        const float maxDist=__double2float_ru(opts.maxDistance);
+        const float limit=__fmul_ru(maxDist,maxDist);
+        float d2=__double2float_ru(c.best);
+        if (linear || opts.tieDistance>0.) {
+            const float radius=__fadd_ru(linear ? d2 : __fsqrt_ru(d2),__double2float_ru(opts.tieDistance));
+            d2=__fmul_ru(radius,radius);
+        }
+        return __fmul_ru(fminf(limit,d2),1.f+FLT_EPSILON);
     }
     __device__ float lower(const BoxF& box) const {
         float d2=0;
         for (int i=0;i<3;++i) {
-            const float d=fmaxf(0.f,fmaxf(__fsub_rd(box.lo[i],p[i]),__fsub_rd(p[i],box.hi[i])));
+            const float d=fmaxf(0.f,fmaxf(__fsub_rd(box.lo[i],hi[i]),__fsub_rd(lo[i],box.hi[i])));
             d2=__fmaf_rd(d,d,d2);
         }
         return d2;
     }
 };
 
+template<bool linear=false>
 __device__ inline Closest search(TriangleView3D v,const double* p,QueryOptions3D options,int hint) {
     Closest c;
     const auto bvh=v.bvh;
@@ -183,9 +286,9 @@ __device__ inline Closest search(TriangleView3D v,const double* p,QueryOptions3D
         !isfinite(p[0]) || !isfinite(p[1]) || !isfinite(p[2]) ||
         !(options.maxDistance>=0.) || !(options.tieDistance>=0.) ||
         (options.body!=UINT32_MAX && options.body>=v.bodyCount)) return c;
-    if (unsigned(hint)<unsigned(bvh.triangleCount)) c.consider(v,p,hint,options.body);
+    if (unsigned(hint)<unsigned(bvh.triangleCount)) c.consider<linear>(v,p,hint,options.body);
     const Bounds bounds(p);
-    auto cutoff=bounds.upper(c,options);
+    auto cutoff=bounds.upper<linear>(c,options);
     int stack[kLbvhStackSize],top=1;
     stack[0]=0;
     while (top) {
@@ -195,8 +298,8 @@ __device__ inline Closest search(TriangleView3D v,const double* p,QueryOptions3D
         if (t>=0) {
             if (t==hint) continue;
             const auto old=c.best;
-            c.consider(v,p,t,options.body);
-            if (c.best<old) cutoff=bounds.upper(c,options);
+            c.consider<linear>(v,p,t,options.body);
+            if (c.best<old) cutoff=bounds.upper<linear>(c,options);
         } else {
             const int l=bvh.left[node],r=bvh.right[node];
             const auto dl=bounds.lower(bvh.boxes[l]),dr=bounds.lower(bvh.boxes[r]);
@@ -218,11 +321,12 @@ __device__ inline const double* featureNormal(const LbvhView& bvh,int t,int f) {
 }
 
 __device__ inline int sign(const Closest& hit,const double* p,const LbvhView& bvh) {
+    if (hit.faceSide) return hit.faceSide;
     const auto n=featureNormal(bvh,hit.first,hit.feature);
     if (!n || !hit.best || !norm2(n)) return 0;
     double dot=0;
     for (int k=0;k<3;++k) dot+=n[k]*(p[k]-hit.point[k]);
-    return dot<0 ? -1 : 1;
+    return dot<0 ? -1 : dot>0 ? 1 : 0;
 }
 
 __device__ inline void barycentric(const TriangleD& tri,const Closest& hit,double* out) {
@@ -247,24 +351,32 @@ __device__ inline void barycentric(const TriangleD& tri,const Closest& hit,doubl
 }
 } // namespace proximity_detail
 
-// Deterministic minimum by (squared distance, input triangle index).
+// Deterministic minimum by (distance, input triangle index).
 // A nonzero tieDistance enlarges only the ambiguity search, not the winner.
 __device__ inline SurfaceSample3D closestSurface(TriangleView3D v,const double p[3],
                                                 QueryOptions3D options={},int hint=-1) {
     SurfaceSample3D result;
     using namespace proximity_detail;
-    const auto hit=search(v,p,options,hint);
-    if (hit.first<0 || sqrt(hit.best)>options.maxDistance) return result;
+    auto hit=search(v,p,options,hint);
+    if (hit.first<0) return result;
+    // Re-evaluate competitors as well. A rounded zero may have won
+    // against the true contact on another sheet.
+    const bool linear=nearContact(hit.best,v.bvh.triangles[hit.first],p);
+    if (linear) hit=search<true>(v,p,options,hit.first);
+    if (hit.first<0) return result;
+    const double distance=linear ? hit.best : sqrt(hit.best);
+    if (distance>options.maxDistance) return result;
     result.triangle=hit.first;
     result.inputId=input(v,hit.first);
     result.bodyId=owner(v,result.inputId);
-    result.distance=sqrt(hit.best);
+    result.distance=distance;
     result.point={hit.point[0],hit.point[1],hit.point[2]};
     result.feature=hit.feature;
     result.normal=unit(featureNormal(v.bvh,hit.first,hit.feature));
     if (v.bvh.normals) result.faceNormal=unit(v.bvh.normals[hit.first].v);
     result.sign=sign(hit,p,v.bvh);
-    if (hit.other>=0 && sqrt(hit.second)<=fmin(options.maxDistance,result.distance+options.tieDistance))
+    if (hit.other>=0 && (linear ? hit.second : sqrt(hit.second))<=
+            fmin(options.maxDistance,result.distance+options.tieDistance))
         result.alternative=hit.other;
     barycentric(v.bvh.triangles[hit.first],hit,result.weights);
     return result;
