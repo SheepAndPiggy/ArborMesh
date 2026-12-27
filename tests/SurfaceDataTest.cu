@@ -145,6 +145,44 @@ void testTriangleBoxPredicate() {
     check(!surface::triangleIntersectsBox(tri, {{0.1, 0.1, 0.01}, {0.2, 0.2, 0.1}}), "box above plane reported");
 }
 
+void testClosedContact() {
+    const auto verify=[](const surface::TriangleD& tri,const std::vector<surface::BoxD>& boxes,
+                         const std::vector<std::uint8_t>& expected) {
+        mesh::Geometry g;
+        for (auto& v:tri.v) g.positions.push_back({v[0],v[1],v[2]});
+        for (auto winding:{mesh::Triangle{0,1,2},mesh::Triangle{2,1,0}}) {
+            g.triangles={winding};
+            surface::SurfaceData surface(g);
+            gpu::DeviceArray<surface::BoxD> d;
+            d.upload(boxes);
+            gpu::DeviceArray<std::uint8_t> hit(boxes.size());
+            queryBvh<<<(boxes.size()+127)/128,128>>>(surface.view(),d.data(),boxes.size(),hit.data());
+            gpu::check(cudaGetLastError(),"closed triangle contact");
+            check(hit.download()==expected,"GPU contact or single-ulp gap");
+        }
+        for (unsigned i=0;i<boxes.size();++i)
+            check(surface::triangleIntersectsBox(tri,boxes[i])==expected[i],"CPU closed contact");
+    };
+    std::vector<surface::BoxD> boxes;
+    std::vector<std::uint8_t> expected;
+    // This triangle is exactly x=.8+y+z, y,z>=-.8 and y+z<=0.
+    // Intersect the allowed range of y+z directly, independently of SAT.
+    for (int i=-16;i<16;++i) for (int j=-16;j<16;++j) for (int k=-16;k<16;++k) {
+        const double x=i/16., y=j/16., z=k/16., h=1./16;
+        boxes.push_back({{x,y,z},{x+h,y+h,z+h}});
+        const double lo=std::max(-.8,y)+std::max(-.8,z), hi=std::min(0.,y+z+2*h);
+        expected.push_back(y+h>=-.8 && z+h>=-.8 && lo<=hi && x<=.8+hi && x+h>=.8+lo);
+    }
+    verify({{{-.8,-.8,-.8},{.8,.8,-.8},{.8,-.8,.8}}},boxes,expected);
+    const double next=std::nextafter(.5,1.);
+    verify({{{0,0,0},{1,0,0},{0,1,0}}},
+        {{{.5,.5,-1},{1,1,1}},{{next,.5,-1},{1,1,1}}},{1,0});
+    verify({{{0,0,1},{1,0,0},{0,1,0}}},
+        {{{.5,.25,.25},{1,1,1}},{{next,.25,.25},{1,1,1}}},{1,0});
+    verify({{{0,0,0},{1,1,0},{0,1,0}}},
+        {{{0,0,0},{0,0,0}},{{std::nextafter(0.,1.),0,0},{.5,0,0}}},{1,0});
+}
+
 void testDegenerateSizes() {
     surface::SurfaceData none(mesh::Geometry{});
     check(none.empty() && none.nodeCount() == 0, "empty surface is wrong");
@@ -168,6 +206,7 @@ void testDegenerateSizes() {
 int main() {
     try {
         testTriangleBoxPredicate();
+        testClosedContact();
         testDegenerateSizes();
         for (const std::size_t size : {2u, 3u, 17u, 1000u, 50000u}) {
             surface::SurfaceData data(randomSoup(size, static_cast<unsigned>(size)));

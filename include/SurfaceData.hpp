@@ -4,6 +4,8 @@
 #include "MeshIR.hpp"
 
 #include <cstddef>
+#include <cfloat>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -160,82 +162,140 @@ SURFACE_HD bool overlaps(const BoxF& a, const BoxF& b) {
            a.lo[2] <= b.hi[2] && b.lo[2] <= a.hi[2];
 }
 
-// Closed separating-axis test (Akenine-Moller): returns true when the
-// triangle and the box share at least one point, touching included.
-SURFACE_HD bool triangleIntersectsBox(const TriangleD& tri, const BoxD& box) {
-    double c[3];
-    double h[3];
-    double v[3][3];
-    for (int a = 0; a < 3; ++a) {
-        c[a] = 0.5 * (box.lo[a] + box.hi[a]);
-        h[a] = 0.5 * (box.hi[a] - box.lo[a]);
-    }
-    for (int k = 0; k < 3; ++k) {
-        for (int a = 0; a < 3; ++a) {
-            v[k][a] = tri.v[k][a] - c[a];
+namespace overlap_detail {
+// Add a floating-point value to a nonoverlapping expansion. Only used
+// when the ordinary determinant cannot reliably decide a projection sign.
+template<int N> struct Sum {
+    double x[N];
+    int n=0;
+    SURFACE_HD void add(double a) {
+        if (!a) return;
+        int j=0;
+        for (int i=0;i<n;++i) {
+            const double b=x[i], s=a+b, z=s-a;
+            const double error=(a-(s-z))+(b-z);
+            if (error) x[j++]=error;
+            a=s;
         }
+        if (a) x[j++]=a;
+        n=j;
     }
-
-    // 1. Box face normals: triangle bounds against box extents.
-    for (int a = 0; a < 3; ++a) {
-        double mn = v[0][a];
-        double mx = v[0][a];
-        for (int k = 1; k < 3; ++k) {
-            mn = v[k][a] < mn ? v[k][a] : mn;
-            mx = v[k][a] > mx ? v[k][a] : mx;
-        }
-        if (mn > h[a] || mx < -h[a]) {
-            return false;
-        }
+    SURFACE_HD static double mul(double a,double b) {
+#ifdef __CUDA_ARCH__
+        return __dmul_rn(a,b);
+#else
+        volatile double rounded=a*b;
+        return rounded;
+#endif
     }
-
-    double e[3][3];
-    for (int k = 0; k < 3; ++k) {
-        const int n = (k + 1) % 3;
-        for (int a = 0; a < 3; ++a) {
-            e[k][a] = v[n][a] - v[k][a];
-        }
+    SURFACE_HD void product(double a,double b) {
+        const double p=mul(a,b);
+        add(fma(a,b,-p)); add(p);
     }
-
-    // 2. Nine cross products of box axes with triangle edges.
-    for (int k = 0; k < 3; ++k) {
-        for (int a = 0; a < 3; ++a) {
-            // axis = unit(a) x e[k]
-            double axis[3] = {0.0, 0.0, 0.0};
-            const int b = (a + 1) % 3;
-            const int d = (a + 2) % 3;
-            axis[b] = -e[k][d];
-            axis[d] = e[k][b];
-
-            double p0 = axis[0] * v[0][0] + axis[1] * v[0][1] + axis[2] * v[0][2];
-            double p1 = axis[0] * v[1][0] + axis[1] * v[1][1] + axis[2] * v[1][2];
-            double p2 = axis[0] * v[2][0] + axis[1] * v[2][1] + axis[2] * v[2][2];
-            double mn = p0 < p1 ? p0 : p1;
-            double mx = p0 < p1 ? p1 : p0;
-            mn = p2 < mn ? p2 : mn;
-            mx = p2 > mx ? p2 : mx;
-            const double r = h[0] * (axis[0] < 0 ? -axis[0] : axis[0]) +
-                             h[1] * (axis[1] < 0 ? -axis[1] : axis[1]) +
-                             h[2] * (axis[2] < 0 ? -axis[2] : axis[2]);
-            if (mn > r || mx < -r) {
-                return false;
-            }
-        }
+    SURFACE_HD void triple(double a,double b,double c) {
+        const double p=mul(a,b);
+        product(fma(a,b,-p),c); product(p,c);
     }
+    SURFACE_HD int sign() const { return !n ? 0 : x[n-1]>0 ? 1 : -1; }
+};
 
-    // 3. Triangle plane.
-    const double nrm[3] = {
-        e[0][1] * e[1][2] - e[0][2] * e[1][1],
-        e[0][2] * e[1][0] - e[0][0] * e[1][2],
-        e[0][0] * e[1][1] - e[0][1] * e[1][0],
-    };
-    const double dist = nrm[0] * v[0][0] + nrm[1] * v[0][1] + nrm[2] * v[0][2];
-    const double r = h[0] * (nrm[0] < 0 ? -nrm[0] : nrm[0]) +
-                     h[1] * (nrm[1] < 0 ? -nrm[1] : nrm[1]) +
-                     h[2] * (nrm[2] < 0 ? -nrm[2] : nrm[2]);
-    return !(dist > r || dist < -r);
+#ifdef __CUDACC__
+#define SURFACE_RARE static __host__ __device__ __noinline__
+#else
+#define SURFACE_RARE inline
+#endif
+SURFACE_RARE int edgeSign(double x,double y,double u,double v,double a,double b) {
+    // A query can sit one representable step from zero. Shift the
+    // binary exponent before forming the products to retain that step.
+    const double scale=fmax(fmax(fabs(x),fabs(y)),fmax(fmax(fabs(u),fabs(v)),fmax(fabs(a),fabs(b))));
+    const double k=scale<=0x1p130 ? 0x1p180 : 1.;
+    x*=k; y*=k; u*=k; v*=k; a*=k; b*=k;
+    Sum<12> s;
+    s.product(x,v); s.product(-y,u);
+    s.product(u,b); s.product(-v,a);
+    s.product(a,y); s.product(-b,x);
+    return s.sign();
 }
 
+SURFACE_RARE int planeSign(const TriangleD& tri,const double* p) {
+    // det(B-A,C-A,P-A), expanded in the original world coordinates
+    // (24 products of three doubles, each occupies at most four terms).
+    Sum<96> s;
+    const double* q[4]={tri.v[0],tri.v[1],tri.v[2],p};
+    double maximum=0;
+    for (int j=0;j<4;++j) for (int k=0;k<3;++k)
+        maximum=fmax(maximum,fabs(q[j][k]));
+    const double scale=maximum<=0x1p130 ? 0x1p180 : 1.;
+    for (int i=0;i<4;++i) {
+        const auto a=q[(i+1)%4],b=q[(i+2)%4],c=q[(i+3)%4];
+        for (int j=0;j<3;++j) {
+            const int k=(j+1)%3,l=(j+2)%3;
+            const double v=i%2 ? -a[j] : a[j];
+            s.triple(v*scale,b[k]*scale,c[l]*scale);
+            s.triple(-v*scale,b[l]*scale,c[k]*scale);
+        }
+    }
+    return s.sign();
+}
+#undef SURFACE_RARE
+
+SURFACE_HD int orient(double x,double y,double u,double v,double a,double b) {
+    const double ab=(u-x)*(b-y),ba=(v-y)*(a-x);
+    const double d=ab-ba;
+    if (fabs(d)>8*DBL_EPSILON*(fabs(ab)+fabs(ba))) return d>0 ? 1 : -1;
+    if (((u==x || b==y) && (v==y || a==x)) || (a==u && b==v)) return 0;
+    return edgeSign(x,y,u,v,a,b);
+}
+} // namespace overlap_detail
+
+// Closed separating-axis test. Use the actual box endpoints, including
+// when an edge or corner of the box lies exactly on the triangle.
+SURFACE_HD bool triangleIntersectsBox(const TriangleD& tri, const BoxD& box) {
+    using namespace overlap_detail;
+    for (int i=0;i<3;++i) {
+        if ((tri.v[0][i]<box.lo[i] && tri.v[1][i]<box.lo[i] && tri.v[2][i]<box.lo[i]) ||
+            (tri.v[0][i]>box.hi[i] && tri.v[1][i]>box.hi[i] && tri.v[2][i]>box.hi[i])) return false;
+    }
+    double lo[3], hi[3], normal[3], magnitude[3];
+    bool aligned=false;
+    for (int i=0;i<3;++i) {
+        const int j=(i+1)%3,k=(i+2)%3;
+        const auto a=tri.v[0],b=tri.v[1],c=tri.v[2];
+        const double ab=(b[j]-a[j])*(c[k]-a[k]),ba=(b[k]-a[k])*(c[j]-a[j]);
+        const double value=ab-ba;
+        normal[i]=value;
+        magnitude[i]=fabs(ab)+fabs(ba);
+        const int s=fabs(value)>8*DBL_EPSILON*magnitude[i] ? (value>0?1:-1) :
+            orient(a[j],a[k],b[j],b[k],c[j],c[k]);
+        lo[i]=s<0 ? box.hi[i] : box.lo[i];
+        hi[i]=s<0 ? box.lo[i] : box.hi[i];
+        aligned|=a[i]==b[i] && a[i]==c[i];
+        // In each projection the three oriented edges bound the triangle.
+        // A collapsed projection has opposite directed edges on one line.
+        for (int f=0;f<3;++f) {
+            const auto u=tri.v[f],v=tri.v[(f+1)%3];
+            if (v[j]==u[j] || v[k]==u[k]) continue;
+            const bool cw=s<0;
+            const auto x=((v[k]>u[k])!=cw) ? box.lo[j] : box.hi[j];
+            const auto y=((v[j]>u[j])!=cw) ? box.hi[k] : box.lo[k];
+            const int sign=orient(u[j],u[k],v[j],v[k],x,y);
+            if (cw ? sign>0 : sign<0) return false;
+        }
+    }
+    if (aligned) return true;
+    for (int side=0;side<2;++side) {
+        const auto p=side ? hi : lo;
+        double d=0, scale=0;
+        for (int i=0;i<3;++i) {
+            const auto x=p[i]-tri.v[0][i];
+            d+=normal[i]*x;
+            scale+=magnitude[i]*fabs(x);
+        }
+        const int s=fabs(d)>32*DBL_EPSILON*scale ? (d>0?1:-1) : planeSign(tri,p);
+        if (side ? s<0 : s>0) return false;
+    }
+    return true;
+}
 #if defined(__CUDACC__)
 
 // Rounds a double box outward to a float box that encloses it.
