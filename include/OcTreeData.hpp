@@ -66,6 +66,10 @@ struct GridGeometry {
     double lastRootSize[3] = {};
     double upper[3] = {};
 
+    // In particular the upper boundary cannot be reconstructed from a
+    // rounded root size when the two domain endpoints have different scales.
+    bool operator==(const GridGeometry&) const = default;
+
     OCTREE_HD double maxRootSize() const {
         double longest = 0.0;
         for (int a = 0; a < 3; ++a) {

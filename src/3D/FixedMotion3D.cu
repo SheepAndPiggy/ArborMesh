@@ -185,13 +185,21 @@ OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose,Refinement3D& requ
     return updateBodies({&pose,1},requests);
 }
 
-OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses,Refinement3D& requests) {
+OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses,Refinement3D& requests) try {
     vertices_->invalidate();
     return update(poses,nullptr,&requests);
+} catch (...) {
+    // Failure can precede refinement or follow it during zone classification.
+    // Neither the old answers nor results for an unpublished grid are usable.
+    requests.ready_=false;
+    throw;
 }
 
-OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> frames,Refinement3D& requests) {
+OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> frames,Refinement3D& requests) try {
     return submit(frames,&requests);
+} catch (...) {
+    requests.ready_=false;
+    throw;
 }
 
 OcTreeDeviceView IbmMotion3D::submit(std::span<const VertexFrame3D> frames,Refinement3D* requests) {

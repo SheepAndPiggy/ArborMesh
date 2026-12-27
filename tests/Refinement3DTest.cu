@@ -13,8 +13,8 @@ void check(bool ok,const char* reason) {
     if (!ok) throw std::runtime_error(reason);
 }
 
-template<class F> void reject(F run) {
-    try { run(); } catch (const std::invalid_argument&) { return; }
+template<class Error=std::invalid_argument,class F> void reject(F run) {
+    try { run(); } catch (const Error&) { return; }
     throw std::runtime_error("invalid input accepted");
 }
 
@@ -172,6 +172,11 @@ void intervals() {
     r.clearLeafTargets();
     r.apply(wrong,5);
     check(r.stats().initialLeaves==r.stats().finalLeaves,"empty refinement");
+    OcTreeData left({{-3,0,0},{1,1,1}},{1,1,1});
+    OcTreeData right({{-3,0,0},{std::nextafter(1.,2.),1,1}},{1,1,1});
+    levels.upload({0,0,0,2});
+    r.setLeafTargets(left.deviceView(),{levels.data(),levels.size()});
+    reject([&]{ r.apply(right,5); });
 }
 
 void fused() {
@@ -230,6 +235,13 @@ void motion() {
         const VertexFrame3D frame{body.positions};
         motion.updateVertices({&frame,1},r);
         check(motion.tree().download().codes==active.codes,"point request not repeatable");
+        reject([&]{ motion.updateVertices({},r); });
+        reject<std::logic_error>([&]{ r.pointResults(); });
+        motion.updateDevice({},r);
+        Pose3D far;
+        far.translation.x=4;
+        reject([&]{ motion.updateDevice(far,r); });
+        reject<std::logic_error>([&]{ r.stats(); });
         motion.updateDevice({});
         const auto next=motion.tree().download();
         check(initial.codes==next.codes && initial.flags==next.flags && initial.zones==next.zones,
@@ -241,6 +253,17 @@ void motion() {
         check(fixed.tree().leafCount()==n && (sized || r.stats().unmetPoints==1),
               "changed fixed background");
     }
+    // A seed can be covered after refinement has already evaluated requests.
+    grid.sizing.reset();
+    grid.seed={.35,-.18,-.18};
+    AdaptiveMotion3D moved(grid,body);
+    moved.updateDevice({},r);
+    Pose3D touch;
+    touch.translation.x=.0625;
+    reject([&]{moved.updateDevice(touch,r);});
+    reject<std::logic_error>([&]{r.pointResults();});
+    moved.updateDevice({},r);
+    check(!r.stats().unmetPoints,"could not recover after failed classification");
 }
 } // namespace
 

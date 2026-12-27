@@ -249,10 +249,8 @@ void Refinement3D::check(OcTreeDeviceView t,Level maxLevel,surface::TriangleView
             !wall.bvh.normals || !wall.bvh.pseudoNormals))
             throw std::invalid_argument("asymmetric bands require a closed oriented surface");
     }
-    if (!regions_.empty()) for (int i=0;i<3;++i)
-        if (sourceGrid_.origin[i]!=t.grid.origin[i] || sourceGrid_.rootCount[i]!=t.grid.rootCount[i] ||
-            sourceGrid_.rootSize[i]!=t.grid.rootSize[i] || sourceGrid_.unitLevel!=t.grid.unitLevel)
-            throw std::invalid_argument("leaf targets use a different Morton lattice");
+    if (!regions_.empty() && sourceGrid_!=t.grid)
+        throw std::invalid_argument("leaf targets use a different Morton lattice");
     summary_={t.count,t.count,0,0,budget_ && t.count>budget_};
 }
 
@@ -331,6 +329,7 @@ void Refinement3D::apply(OcTreeData& tree,Level limit,surface::TriangleView3D wa
 
 void Refinement3D::apply(OcTreeData& tree,Level limit,surface::TriangleView3D wall,
                          unsigned layers,const feature::SizeField& field) {
+    ready_=false;
     const auto view=field.view();
     if (!wall.bvh.triangleCount || view.bvh.triangles!=wall.bvh.triangles ||
         view.bvh.triangleCount!=wall.bvh.triangleCount)

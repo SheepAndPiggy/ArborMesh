@@ -83,6 +83,7 @@ public:
     void assess(OcTreeDeviceView tree, Level maxLevel, surface::TriangleView3D wall={});
 
     // Device results are valid until inputs change or another apply/assess.
+    // A failed motion update using these requests also invalidates feedback.
     std::span<const PointResult3D> pointResults() const;
     std::span<const LeafTarget3D> leafResults() const;
     // Underresolved leaf counts per band, in input order.

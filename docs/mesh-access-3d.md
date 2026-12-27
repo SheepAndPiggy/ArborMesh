@@ -230,3 +230,7 @@ void save(surface::TriangleView3D frame,
 
 - `writeSurfaceVtp` 前两个参数必需。原始连接中的未引用顶点不输出，`input_vertex_id` 保留拼接前后可追溯的全局编号。面数据有 `input_face_id`、`body_id`、按当前绕序计算的 `face_normal` 和 `area`。面号对应读取后拆三角的顺序。可选参考坐标生成 `displacement`，含刚体位移和形变。可选 `nodal_vector` 可传顶点速度或已分配的载荷，物理单位由调用方定义。
 - `writeSamplesVtp` 的前三个参数必需。位置为查询点，`closest_point` 为足点。输出原始样本序号、面号、物体号、特征、权重、法向、距离、侧别和并列标记。先检查 `valid`，缺失命中的距离为正无穷。传入同布局、同顺序的点反馈后，附带 `leaf`、`level`、`max_edge`、`requested_level` 和 `target_status`。域外采样点依然可以命中物面。
+
+## 帧切换与失败恢复
+
+网格几何比较包括各轴精确上界，即使根间距舍入后相同也会识别边界变化。跨网格使用旧叶约束前应确认坐标系和整棵树的 Morton 格点定义相同。以 `Refinement3D` 发起运动更新后，只有该调用成功返回时才能读取本帧反馈。输入校验、几何更新或分区失败都会使这次请求的结果失效。修正输入后重新提交即可。

@@ -19,15 +19,6 @@ void checkIbm(OcTreeDeviceView tree) {
         throw std::invalid_argument("expected a complete IBM tree");
 }
 
-bool sameGrid(const octree::GridGeometry& a,const octree::GridGeometry& b) {
-    if (a.unitLevel!=b.unitLevel) return false;
-    for (int k=0;k<3;++k) {
-        if (a.origin[k]!=b.origin[k] || a.rootSize[k]!=b.rootSize[k] ||
-            a.unitCount[k]!=b.unitCount[k] || a.rootCount[k]!=b.rootCount[k]) return false;
-    }
-    return true;
-}
-
 // Compare and refresh together, reducing only two change bits per warp.
 // Don't read fresh allocations or newly enabled optional arrays.
 __global__ void captureLayout(OcTreeDeviceView tree, octree::MortonCode* codes,
@@ -66,7 +57,7 @@ DeviceMesh3D ibmMesh(OcTreeDeviceView tree,gpu::DeviceArray<unsigned>& neighbors
 MeshRevision3D IbmSnapshot3D::capture(OcTreeDeviceView tree) {
     checkIbm(tree);
     const unsigned n=tree.count;
-    const bool rebuild=n!=codes_.size() || !sameGrid(tree.grid,grid_);
+    const bool rebuild=n!=codes_.size() || tree.grid!=grid_;
     const bool newLabels=(tree.flags==nullptr)!=flags_.empty() || (tree.zones==nullptr)!=zones_.empty();
     unsigned bits=rebuild ? topology|labels : (newLabels ? labels : 0);
     codes_.resizeDiscard(n);

@@ -128,6 +128,12 @@ void sameSize() {
     v.grid.overset=false;
     v.grid.origin[1]-=1;
     check(cache.capture(v).topology>three.topology,"grid translation not detected");
+    // These valid domains have the same rounded extent and root spacing.
+    OcTreeData left({{-3,0,0},{1,1,1}},{1,1,1});
+    OcTreeData right({{-3,0,0},{std::nextafter(1.,2.),1,1}},{1,1,1});
+    const auto first=cache.capture(left.deviceView());
+    check(left.grid().rootSize[0]==right.grid().rootSize[0] &&
+          cache.capture(right.deviceView()).topology>first.topology,"upper domain face not detected");
 }
 
 void largeTriangles() {
