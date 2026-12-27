@@ -48,6 +48,8 @@
 #include "FixedMotion3D.hpp"
 #include "OversetMotion3D.hpp"
 #include "VertexSequence.hpp"
+#include "SurfaceNormals3D.hpp"
+#include "SurfaceSampling3D.hpp"
 
 #include <cuda_runtime.h>
 
@@ -163,6 +165,15 @@ struct Options {
     double root[3] = {};
     std::string out;
     std::string medialPoints;
+    std::string samplePoints;
+    bool surfaceFrames = false;
+    unsigned leafBudget = 0;
+    std::vector<octree::DistanceBand3D> bands;
+    bool feedback() const { return !samplePoints.empty() || !bands.empty(); }
+    bool needNormals() const {
+        return !samplePoints.empty() ||
+               std::any_of(bands.begin(),bands.end(),[](const auto& b){return b.inside!=b.outside;});
+    }
     std::optional<mesh::Vec3d> seed;
     bool parts = false;
     bool full = true;
@@ -193,6 +204,11 @@ struct Options {
         "          [--feature-size [--sharp-angle deg] [--circle-points n] [--gap-layers n] [--gradation alpha]]\n"
         "          [--stable-contacts]  resolve equal radii by input face index (requires --feature-size)\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
+        "          IBM only, static or moving (fixed motion reports coverage only):\n"
+        "          [--distance-band inside outside L] [--body-band bodyId inside outside L]\n"
+        "          [--sample-points file]  x y z [level [maxEdge]] per row, world coordinates\n"
+        "          [--leaf-budget N]  cap extra refinement, preserve the geometric layout on overflow\n"
+        "          [--surface-frames]  also save indexed surface, displacements and normals as VTP\n"
         "          [--motion poses.txt [--adaptive-motion] [--pivot x y z] [--axis x y z] [--export-every N]]\n"
         "          or --body-motion file: time then pivot xyz, axis xyz, degrees, translation xyz per body\n"
         "          [--deform frames.txt]  per-wall coordinates or @mode displacements and time weights\n"
@@ -326,6 +342,33 @@ Options parse(int argc, char** argv) {
             if (key == "--circle-points") o.sizing.pointsPerCircle = value;
             if (key == "--gap-layers") o.sizing.layersPerGap = value;
             if (key == "--gradation") o.sizing.gradation = value;
+        } else if (key == "--distance-band" || key == "--body-band") {
+            const bool single=key=="--body-band";
+            need(single ? 4 : 3);
+            octree::DistanceBand3D band;
+            if (single) {
+                const int id=integer();
+                if (id<0) throw std::invalid_argument("body index must be nonnegative");
+                band.body=id;
+            }
+            band.inside=number();
+            band.outside=number();
+            band.level=levelArg();
+            if (band.inside<0 || band.outside<0)
+                throw std::invalid_argument("distance band widths must be nonnegative");
+            o.bands.push_back(band);
+        } else if (key == "--sample-points") {
+            need(1);
+            if (!o.samplePoints.empty() || !*argv[i+1])
+                throw std::invalid_argument("select one --sample-points file");
+            o.samplePoints=argv[++i];
+        } else if (key == "--surface-frames") {
+            o.surfaceFrames=true;
+        } else if (key == "--leaf-budget") {
+            need(1);
+            const int n=integer();
+            if (n<=0) throw std::invalid_argument("--leaf-budget must be positive");
+            o.leafBudget=n;
         } else if (key == "--cut-layers") {
             need(1);
             const std::string token = argv[++i];
@@ -442,6 +485,45 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("--repair-overlap requires Full OverSet and DMH output");
     }
     if (o.blocks.empty() && oversetOptions) throw std::invalid_argument("extra levels require OverSet");
+    if (!o.blocks.empty() && (o.feedback() || o.surfaceFrames || o.leafBudget))
+        throw std::invalid_argument("distance bands, sampling and surface frames require IBM");
+    if (o.leafBudget && !o.feedback())
+        throw std::invalid_argument("--leaf-budget requires a band or --sample-points");
+    for (const auto& band:o.bands)
+        if (band.body!=UINT32_MAX && band.body>o.extraWalls.size())
+            throw std::invalid_argument("--body-band index exceeds the number of IBM surfaces");
+    if (o.surfaceFrames || !o.samplePoints.empty()) {
+        namespace fs = std::filesystem;
+        if (o.dmh || o.foundationVtu)
+            throw std::invalid_argument("use normal VTU with optional --dmh-out for VTP diagnostics");
+        if (!o.samplePoints.empty() && !fs::is_regular_file(o.samplePoints))
+            throw std::invalid_argument("missing --sample-points file");
+        if (!o.moving()) {
+            const auto check=[&](const std::string& path) {
+                const auto dest=fs::weakly_canonical(fs::absolute(path));
+                for (const auto& other:{o.medialPoints,o.dmhOut})
+                    if (!other.empty() && dest==fs::weakly_canonical(fs::absolute(other)))
+                        throw std::invalid_argument("conflicting output paths for "+path);
+                if (fs::exists(fs::symlink_status(path)))
+                    throw std::invalid_argument("VTP diagnostic already exists: "+path);
+            };
+            if (o.surfaceFrames) check(o.out+"_surface.vtp");
+            if (!o.samplePoints.empty()) {
+                check(o.out+"_samples.vtp");
+                const auto protect=[&](const std::string& file) {
+                    if (fs::exists(file) && fs::equivalent(o.samplePoints,file))
+                        throw std::invalid_argument("output would overwrite --sample-points");
+                };
+                if (o.full) protect(o.out+".vtu");
+                if (o.dat) protect(o.out+".dat");
+                if (o.iso) protect(o.out+"_iso.stl");
+                if (o.slice) protect(o.out+"_slice.vtu");
+                if (o.parts) for (const auto* name:{"cut","fluid","geom","xmin","xmax","ymin","ymax","zmin","zmax"})
+                    protect(o.out+"_"+name+".vtu");
+                if (!o.medialPoints.empty()) protect(o.medialPoints);
+            }
+        }
+    }
     if (o.donors && (o.blocks.empty() || o.dmh || o.foundationVtu || !o.full)) {
         throw std::invalid_argument("--donors requires full binary OverSet VTU output");
     }
@@ -671,25 +753,21 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     }
     std::unique_ptr<octree::IbmMotion3D> ibm;
     std::unique_ptr<overset::Motion3D> overlap;
+    motion_io::Sampling3D sampling;
+    if (o.feedback()) sampling.setup(o.samplePoints,o.bands,o.leafBudget);
+    std::vector<mesh::Vec3d> rest;
+    if (o.surfaceFrames) for (const auto& wall:walls)
+        rest.insert(rest.end(),wall.positions.begin(),wall.positions.end());
     if (blocks.empty()) ibm = std::make_unique<octree::IbmMotion3D>(grid,walls,o.adaptive);
     else overlap = std::make_unique<overset::Motion3D>(grid,std::move(blocks),o.adaptive);
     row(o.adaptive ? "adaptive setup" : "fixed setup", lap(mark));
     fs::create_directories(dir);
     if (!o.dmhOut.empty()) fs::create_directory(o.dmhOut);
-    std::ofstream pvd(dir/"motion.pvd");
-    pvd.exceptions(std::ios::badbit | std::ios::failbit);
-    pvd << std::setprecision(17) << "<VTKFile type=\"Collection\" version=\"0.1\" "
-           "byte_order=\"LittleEndian\">\n<Collection>\n";
-    // Keep every published prefix readable, even if the next geometry
-    // fails validation. Only overwrite the trailer after a completed VTU.
-    const auto publish=[&] {
-        const auto next=pvd.tellp();
-        pvd << "</Collection>\n</VTKFile>\n";
-        pvd.flush();
-        pvd.seekp(next);
-    };
-    publish();
-    double updates = 0, exports = 0, dmhTime = 0, reads = 0;
+    motion_io::Collection pvd(dir/"motion.pvd");
+    std::optional<motion_io::Collection> surfaces,probes;
+    if (o.surfaceFrames) surfaces.emplace(dir/"surface.pvd");
+    if (!o.samplePoints.empty()) probes.emplace(dir/"samples.pvd");
+    double updates = 0, exports = 0, dmhTime = 0, reads = 0, diagnostics = 0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
     unsigned maxIterations=0;
@@ -723,7 +801,10 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             }
             reads+=lap(mark);
         }
-        if (ibm) cells = (sequence ? ibm->updateVertices(shapes) : ibm->updateBodies(frame)).count;
+        if (sampling.refine && o.adaptive)
+            cells = (sequence ? ibm->updateVertices(shapes,sampling.requests)
+                              : ibm->updateBodies(frame,sampling.requests)).count;
+        else if (ibm) cells = (sequence ? ibm->updateVertices(shapes) : ibm->updateBodies(frame)).count;
         else {
             const auto view = sequence ? overlap->updateVertices(shapes,o.donors)
                                        : overlap->updateBodies(frame,o.donors);
@@ -755,9 +836,27 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             overset::writeVtu(dir/file,bg,posed,false,hostTargets);
             if (o.donors) overset::writeConnections(dir/(stem+"_donors.csv"),overlap->downloadConnections());
         }
-        pvd << "<DataSet timestep=\"" << times[i] << "\" part=\"0\" file=\"" << file << "\"/>\n";
-        publish();
+        pvd.add(times[i],file);
         exports += lap(mark);
+        if (o.feedback() || surfaces) {
+            const auto wall=ibm->surfaceView(o.needNormals());
+            if (o.feedback()) {
+                if (!sampling.refine || !o.adaptive)
+                    sampling.requests.assess(ibm->deviceView(),grid.level,wall);
+                sampling.report(stem);
+            }
+            if (surfaces) {
+                const auto name=stem+"_surface.vtp";
+                surface::writeSurfaceVtp(dir/name,wall,rest);
+                surfaces->add(times[i],name);
+            }
+            if (probes) {
+                const auto name=stem+"_samples.vtp";
+                sampling.save(dir/name,wall);
+                probes->add(times[i],name);
+            }
+            diagnostics+=lap(mark);
+        }
 #ifdef ARBORMESH_FOUNDATION_EXPORT
         if (!o.dmhOut.empty() && dmhFailure.empty()) {
             const auto path = fs::path(o.dmhOut)/stem;
@@ -782,6 +881,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         }
     }
     pvd.close();
+    if (surfaces) surfaces->close();
+    if (probes) probes->close();
     if (!modes.empty())
         std::cout<<"  modal input: "<<weights.size()<<" coefficients, "<<weights.size()*sizeof(double)
                  <<" bytes per frame after initial upload\n";
@@ -793,6 +894,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         std::to_string(times.size())+" frames, "+std::to_string(cells)+" cells in last frame");
     if (samples) std::cout << "  reused donor samples: " << reused << " / " << samples << '\n';
     row("motion VTU and diagnostics", exports);
+    if (o.feedback() || surfaces) row("coverage and VTP exports", diagnostics);
     if (!o.dmhOut.empty()) row("motion DMH exports", dmhTime);
     if (!dmhFailure.empty()) throw std::runtime_error(dmhFailure);
     return 0;
@@ -993,18 +1095,42 @@ int main(int argc, char** argv) {
             cutLayerStats.leafCount = tree.leafCount();
             tCutLayers = lap(mark);
         }
-        double tMedialPoints = 0.0;
-        if (!o.medialPoints.empty()) {
-            exportMedialPoints(o.medialPoints, *field, o.sizing.layersPerGap);
-            tMedialPoints = lap(mark);
-        }
-        field.reset();
-
+        double tRequests=0, tSurfaceOutput=0, tMedialPoints=0, tZones=0;
         octree::ZoneStats zones;
-        double tZones = 0.0;
-        if (o.seed) {
-            zones = tree.classifyZones(*o.seed);
-            tZones = lap(mark);
+        {
+            motion_io::Sampling3D sampling;
+            surface::TriangleView3D wall{surfaceData.view(),surfaceData.sortedTriangleIds().data()};
+            gpu::DeviceArray<mesh::Triangle> faces;
+            surface::NormalCache3D normals;
+            if (o.surfaceFrames || o.needNormals()) {
+                faces.upload(surfaceMesh.geometry.triangles);
+                wall.faces=faces.data();
+                wall.vertexCount=surfaceMesh.geometry.positions.size();
+                if (o.needNormals()) wall=normals.orient(wall);
+            }
+            if (o.feedback()) {
+                sampling.setup(o.samplePoints,o.bands,o.leafBudget);
+                if (!sampling.refine) sampling.requests.assess(tree.deviceView(),level,wall);
+                else if (field) sampling.requests.apply(tree,level,wall,o.cutLayers,*field);
+                else sampling.requests.apply(tree,level,wall,o.cutLayers);
+                sampling.report("static");
+            }
+            if (o.feedback() || o.surfaceFrames) tRequests=lap(mark);
+            if (!o.medialPoints.empty()) {
+                exportMedialPoints(o.medialPoints, *field, o.sizing.layersPerGap);
+                tMedialPoints = lap(mark);
+            }
+            field.reset();
+            if (o.seed) {
+                zones = tree.classifyZones(*o.seed);
+                tZones = lap(mark);
+            }
+            if (o.surfaceFrames || !o.samplePoints.empty()) {
+                if (o.surfaceFrames)
+                    surface::writeSurfaceVtp(o.out+"_surface.vtp",wall,surfaceMesh.geometry.positions);
+                if (!o.samplePoints.empty()) sampling.save(o.out+"_samples.vtp",wall);
+                tSurfaceOutput=lap(mark);
+            }
         }
 
         double tDmh = 0.0;
@@ -1115,6 +1241,7 @@ int main(int argc, char** argv) {
                 std::to_string(cutLayerStats.splitCount) + " layer/balance splits, " +
                 std::to_string(cutLayerStats.leafCount) + " leaves");
         }
+        if (o.feedback() || o.surfaceFrames) row("indexed wall and refinement",tRequests);
         if (!o.medialPoints.empty()) row("write medial points VTP", tMedialPoints, o.medialPoints);
         if (o.seed) {
             row("zone classification (GPU)", tZones,
@@ -1122,6 +1249,7 @@ int main(int argc, char** argv) {
                 std::to_string(zones.cutCount) + ", geom " + std::to_string(zones.geomCount) +
                 ", " + std::to_string(zones.componentCount) + " non-cut components");
         }
+        if (o.surfaceFrames || !o.samplePoints.empty()) row("surface and sample VTP",tSurfaceOutput);
         if (o.full) {
             row("write full VTU", tFull,
                 std::to_string(full.cellCount) + " cells, " + std::to_string(full.pointCount) +
@@ -1158,7 +1286,8 @@ int main(int argc, char** argv) {
         if (o.dmh || o.foundationVtu) row(
             o.dmh ? "Foundation ASCII VTU + DMH" : "Foundation ASCII VTU", tDmh, o.out);
         row("TOTAL", tTotal);
-        row("  octree only (LBVH..zones)", tLbvh + tBase + tField + tRefine + tBalance + tRegions + tCutLayers + tZones);
+        row("  octree only (LBVH..zones)", tLbvh + tBase + tField + tRefine + tBalance +
+            tRegions + tCutLayers + tRequests + tZones);
         std::printf("\nGPU memory in use after balance: %.0f MiB of %.0f MiB (whole device)\n",
                     (totalBytes - freeBytes) / 1048576.0, totalBytes / 1048576.0);
         for (const std::string& path : partFiles) {

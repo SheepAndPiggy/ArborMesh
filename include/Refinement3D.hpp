@@ -76,6 +76,9 @@ public:
     // Refine a complete IBM layout. Supply its current surface when CUT
     // flags are present. Reclassify zones after any topology change.
     void apply(OcTreeData& tree, Level maxLevel, surface::TriangleView3D wall={}, unsigned layers=0);
+    // Recheck the original geometric size field at new child locations.
+    void apply(OcTreeData& tree, Level maxLevel, surface::TriangleView3D wall,
+               unsigned layers, const feature::SizeField& field);
     // Check feedback only, e.g. on a frozen background.
     void assess(OcTreeDeviceView tree, Level maxLevel, surface::TriangleView3D wall={});
 

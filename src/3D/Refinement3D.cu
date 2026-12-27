@@ -329,6 +329,15 @@ void Refinement3D::apply(OcTreeData& tree,Level limit,surface::TriangleView3D wa
     refine(tree,limit,wall,layers,nullptr);
 }
 
+void Refinement3D::apply(OcTreeData& tree,Level limit,surface::TriangleView3D wall,
+                         unsigned layers,const feature::SizeField& field) {
+    const auto view=field.view();
+    if (!wall.bvh.triangleCount || view.bvh.triangles!=wall.bvh.triangles ||
+        view.bvh.triangleCount!=wall.bvh.triangleCount)
+        throw std::invalid_argument("size field must refer to the current surface");
+    refine(tree,limit,wall,layers,&view);
+}
+
 void Refinement3D::refine(OcTreeData& tree,Level limit,surface::TriangleView3D wall,unsigned layers,
                           const feature::SizeFieldView* field,bool cutAtLimit) {
     const auto t=tree.deviceView();

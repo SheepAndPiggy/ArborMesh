@@ -1,0 +1,134 @@
+"""CLI coverage for IBM bands, probe feedback and posed-wall VTP series."""
+from pathlib import Path
+from xml.etree import ElementTree as ET
+import math
+import struct
+import subprocess
+import sys
+import tempfile
+
+from motion3d import frame
+from surface_output3d import read
+from deforming_motion import deform_wall
+
+
+def verify_samples(mesh, surface, samples):
+    _, wall = read(surface)
+    _, probes = read(samples)
+    levels = frame(mesh)[b'level']
+    for i, q in enumerate(probes['Points']):
+        assert probes['valid'][i] and probes['sample_id'][i] == i
+        face = probes['input_face_id'][i]
+        assert probes['body_id'][i] == wall['body_id'][face]
+        corners = [wall['Points'][j] for j in wall['connectivity'][3*face:3*face+3]]
+        weights = probes['weights'][i]
+        foot = tuple(sum(w*x for w, x in zip(weights, axis)) for axis in zip(*corners))
+        assert abs(sum(weights)-1) < 1e-13
+        assert math.dist(foot, probes['closest_point'][i]) < 1e-13
+        assert abs(math.dist(foot, q)-probes['distance'][i]) < 1e-13
+        assert math.dist(probes['face_normal'][i], wall['face_normal'][face]) < 1e-13
+        leaf = probes['leaf'][i]
+        if leaf != 2**32-1:
+            assert levels[leaf] == probes['level'][i]
+            assert probes['max_edge'][i] == 2.**(1-levels[leaf])
+        else:
+            assert probes['target_status'][i] == 2
+    return wall, probes
+
+
+def series(folder, saved):
+    files = []
+    for stem in ('motion', 'surface', 'samples'):
+        entries = ET.parse(folder/(stem+'.pvd')).findall('.//DataSet')
+        assert [float(e.get('timestep')) for e in entries] == saved
+        files.append([folder/e.get('file') for e in entries])
+    return [verify_samples(*paths) for paths in zip(*files)]
+
+
+def cli(app, examples, folder):
+    samples = folder/'sites.txt'
+    samples.write_text('# Coordinates [level [maximum edge]]\n'
+                       '0 0 .2\n.45 .02 .035 5\n2.55 1.621 .75 5\n-2.65 1.7 .45 0 .0625 # physical\n'
+                       '3.5 0 0 4\n2.7 -.3 -.15 8\n')
+    wall = examples/'wall.vtu'
+    common = '--seed -2.8 1.8 1.8 --domain -3 -2 -2 3 2 2 --root 1 1 1 --level 5 --cut-layers 1'.split()
+    diagnostic = ['--sample-points', samples, '--surface-frames']
+    band = '--distance-band .1 .28 5'.split()
+    field = '--feature-size --gradation 1.6'.split()
+
+    def run(stem, *opts, ok=True):
+        result = subprocess.run([app, '--surface', wall, *common, '--out', folder/stem, *opts],
+                                capture_output=True)
+        assert (result.returncode == 0) == ok, (result.args, result.stderr)
+        return result.stdout
+
+    run('base', *field)
+    previous = (folder/'base.vtu').read_bytes()
+    pure = folder/'pure.txt'
+    pure.write_text('0 .4 .3\n')
+    run('pure', *field, '--surface-frames', '--sample-points', pure)
+    assert (folder/'pure.vtu').read_bytes() == previous
+    run('invalid-seed', '--seed', '.35', '.1', '.1', *diagnostic, ok=False)
+    assert not (folder/'invalid-seed_surface.vtp').exists()
+    out = run('cap', *field, *diagnostic, *band, '--leaf-budget', '1')
+    assert b'budget exceeded yes' in out and (folder/'cap.vtu').read_bytes() == previous
+    assert read(folder/'cap_samples.vtp')[1]['target_status'][2] == 5
+    out = run('refined', *field, *diagnostic, *band)
+    assert b'unmet points 2, unmet band leaves 0' in out
+    body, points = verify_samples(*(folder/('refined'+s) for s in ('.vtu', '_surface.vtp', '_samples.vtp')))
+    assert body['displacement'] == [(0, 0, 0)]*8
+    assert points['side'][:2] == [-1, 1]
+    assert points['requested_level'] == [0, 5, 5, 5, 4, 8]
+    assert points['target_status'] == [1, 0, 0, 0, 2, 4]
+    assert points['level'] == [5, 5, 5, 5, 0, 5]
+
+    # Independent analytic cube shell on the actual VTU cell bounds.
+    mesh = frame(folder/'refined.vtu')
+    coords = list(struct.iter_unpack('<ddd', mesh[b'Points']))
+    for i, ids in enumerate(struct.iter_unpack('<8i', mesh[b'connectivity'])):
+        bounds = [(min(col), max(col)) for col in zip(*(coords[j] for j in ids))]
+        interior = min(min(a+.35, .35-b) for a,b in bounds)
+        exterior2 = sum(max(0, -.35-b, a-.35)**2 for a,b in bounds)
+        if (interior <= .1 if interior>0 else exterior2 <= .28**2):
+            assert mesh[b'level'][i] == 5
+        assert bool(mesh[b'surface'][i]) == (interior<=0 and exterior2==0)
+        assert bool(mesh[b'surface'][i]) == (mesh[b'zone'][i]==1)
+
+    _, manifest = deform_wall(folder, wall)
+    fixed = ['--deform', manifest, '--export-every', '3']
+    run('plain', *fixed)
+    run('assess', *fixed, *diagnostic, *band)
+    result = series(folder/'assess', [0, .7, 1])
+    assert result[0][0] == result[2][0] != result[1][0]
+    assert result[0][1]['target_status'][2] == 6
+    for path in (folder/'plain').iterdir():
+        assert path.read_bytes() == (folder/'assess'/path.name).read_bytes()
+
+    two = ['--surface', wall, '--body-motion', examples/'two-bodies.txt', '--adaptive-motion',
+           '--export-every', '3', '--body-band', '1', '.12', '.28', '5', *diagnostic]
+    run('pair', *two)
+    result = series(folder/'pair', [0, .75, 1])
+    assert result[0] == result[-1] != result[1]
+    assert result[0][0]['body_id'] == [0]*12+[1]*12
+    assert result[0][1]['target_status'][2] == 0
+    run('adaptive', *fixed, '--adaptive-motion', *field, *diagnostic, *band)
+    result = series(folder/'adaptive', [0, .7, 1])
+    assert all(x['target_status'][2] == 0 for _, x in result)
+    assert result[0] == result[-1] != result[1]
+
+    for args in (['--body-band', '1', '0', '.1', '3'], ['--leaf-budget', '8'],
+                 ['--distance-band', '-.1', '.2', '3'], ['--sample-points', folder/'absent'],
+                 ['--near-wall', examples/'near-wall.vtu', '--near-wall-top', examples/'top.vtu', *band],
+                 [*field, '--medial-points', folder/'bad_samples.vtp', *diagnostic]):
+        run('bad', *args, ok=False)
+    for bad in ('# empty', '1 2', '0 1 2 -1', '0 0 0 4.5', '1 2 3 2 -3', '1 2 3 4 5 6', '1 nan 0', '1 0 0a'):
+        pure.write_text(bad)
+        run('bad', '--sample-points', pure, ok=False)
+    assert not (folder/'bad.vtu').exists()
+    run('base', '--sample-points', folder/'base.vtu', ok=False)
+    assert (folder/'base.vtu').read_bytes() == previous
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as directory:
+        cli(sys.argv[1], Path(sys.argv[2]), Path(directory))

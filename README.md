@@ -195,6 +195,35 @@ python3 examples/pitch3d.py pitch3d
 - 需要一个始终位于目标流体内的 `--seed`。所有姿态应严格位于计算域内部。程序预加密整个运动范围和邻居层，随后固定单元编号和层级，只更新物面和分区。运动范围较大时会占用更多显存。
 - 此模式默认生成完整二进制 VTU，可按需追加 `--dmh-out 目录`。支持动态尺寸场，暂不叠加额外区域或壁距。无 `--motion` 时沿用静态流程。参见 [GPU 接口和逐帧对照](docs/fixed-motion-3d.md)。
 
+## 三维 IBM 距离带与空间探针
+
+静态网格和运动网格都可按物理距离或采样点要求加密。下面给两片独立运动、弯扭变形的机翼设置近壁距离带，并对尾流中的指定位置提出网格尺寸要求。
+
+```bash
+python3 -B examples/flexible_wings.py pair3d --modes
+printf '0.5 0 0\n1.1 .45 0 6\n1.1 -.45 0 0 .015625\n' > pair3d/sites.txt
+./build/arbormesh3d --surface pair3d/wing.vtu --surface pair3d/wing.vtu \
+  --body-motion pair3d/rigid.txt --deform pair3d/deform.txt --adaptive-motion \
+  --domain -1 -1 -1 2 1 1 --root .5 .5 .5 --seed -.9 -.9 -.9 \
+  --level 6 --cut-layers 2 --feature-size --gradation 1.5 --stable-contacts \
+  --distance-band .015625 .046875 6 --body-band 1 .03125 .0625 6 \
+  --sample-points pair3d/sites.txt --surface-frames --export-every 8 --out pair3d/frames
+```
+
+在 ParaView 同时打开 `motion.pvd`、`surface.pvd` 和 `samples.pvd`。按 `level` 看背景分辨率，按 `displacement` 看物面运动，按 `target_status` 看探针要求。每条时间序列只含保存帧。静态模式输出 `<前缀>_surface.vtp` 和 `<前缀>_samples.vtp`，请使用新的诊断文件名。
+
+| 参数 | 用法 |
+|---|---|
+| `--distance-band 内宽 外宽 L` | 与距离带相交的闭单元盒至少细化到 L。宽度按几何长度单位，可重复。开放片用等宽带。两侧宽度不同时，要求共享顶点的封闭网格、绕序一致且法向朝外。 |
+| `--body-band ID 内宽 外宽 L` | 仅对指定物体应用，ID 从 0 开始，按输入顺序。多条约束取更细者。 |
+| `--sample-points 文件` | 每行 `x y z [最低层级 [最大边长]]`，允许空行和 `#` 注释。坐标固定在世界空间。0 关闭对应约束。仅三列时只查询足点、法向、距离和所在单元。 |
+| `--leaf-budget N` | 对距离带和采样点引入的额外细分设置网格总叶数上限，包括平衡与 CUT 邻层。若容纳不下，保留该帧本来的几何网格并报告未满足项。原网格自身可以超过 N。 |
+| `--surface-frames` | 导出三角形物面、原始面号、顶点号、物体号、面积、法向和相对参考位置的位移。 |
+
+静态和自适应运动模式在 `--level` 上限内执行加密。固定背景只检查保存帧的覆盖情况。`target_status` 的 0–6 依次表示已满足、仅查询、域外、输入无效、层级受限、预算受限、背景过粗。诊断与常规 VTU 可配合 `--dmh-out`。这些 IBM 参数不用于 OverSet。
+
+对于随物面移动的材料点，C++ 接口 `surface::SurfaceMap3D` 可保留重心权重，更新附着位置、插值顶点量或反向分配点载荷。参见[设备端查询、材料点与二进制输出](docs/mesh-access-3d.md)。
+
 ## 尺寸场与局部加密
 
 二维和三维 IBM 默认将 CUT 加密至 `--level`。加上 `--feature-size` 后，由曲率、锐角或锐边、窄隙和尺寸过渡共同确定目标尺寸，以 `--level` 限制尺寸场加密深度。OverSet 的尺寸场使用真实物面，另叠加近壁体网格尺寸约束。
