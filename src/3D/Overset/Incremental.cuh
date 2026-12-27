@@ -76,8 +76,7 @@ __global__ void trackBounds(surface::LbvhView volume, surface::BoxF* prior, bool
     prior[i] = box;
 }
 
-__device__ surface::BoxD probeSlab(const octree::GridGeometry& grid, ReceiverKey key, int direction) {
-    auto slab=octree::cellBox(grid,key.code,key.level);
+__device__ surface::BoxD probeSlab(surface::BoxD slab, int direction) {
     const int axis=direction/2;
     const double plane=direction%2 ? slab.hi[axis] : slab.lo[axis];
     static_assert(kProbeWidth<=.001);
@@ -127,7 +126,7 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
     // a small motion can reuse this candidate set, even across cell edges.
     const auto cell=octree::cellBox(s.tree.grid,key.code,key.level);
     const double h = cell.hi[a]-cell.lo[a];
-    const auto slab=probeSlab(s.tree.grid,key,direction);
+    const auto slab=probeSlab(cell,direction);
     const int base = s.bvh.triangleCount-1;
     int stack[surface::kLbvhStackSize], depth = 0;
     stack[depth++] = 0;
@@ -169,7 +168,7 @@ __global__ void checkWholeFaces(Search s, const ReceiverKey* keys, unsigned n, C
     if (!list.wholeHole || !list.valid()) return;
     const ReceiverKey key=keys[i];
     constexpr int normal[] = {4,2,1,3,0,5};
-    const auto box=probeSlab(s.tree.grid,key,normal[key.side]);
+    const auto box=probeSlab(octree::cellBox(s.tree.grid,key.code,key.level),normal[key.side]);
     const auto query=surface::toBoxF(box);
     const Vec3d lo{box.lo[0],box.lo[1],box.lo[2]},hi{box.hi[0],box.hi[1],box.hi[2]};
     const auto half=.5*(hi-lo);
