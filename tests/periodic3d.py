@@ -144,6 +144,17 @@ def run(root):
         poses = root/(typ+'.txt')
         poses.write_text(''.join(f'{i} 0 {x} 0 {start-y}\n'
                         for i,(x,y) in enumerate([(0,0),(.1,.1),(.2,.2),(.375,.25),(0,0)])))
+        # All frames exported: exercise the producer's automatic old-buffer
+        # reuse, then the multi-pass size-field fallback on the same motion.
+        for opts,tag in (([], 'each'), (['--feature-size','--gradation','1.6'], 'sized')):
+            invoke(typ+tag,*geom,'--periodic','z','--leaf-map','--motion',poses,
+                   '--adaptive-motion','--cut-layers','2',*opts)
+            folder=root/(typ+tag)
+            old=cells(folder/'frame_0.vtu')
+            for i in range(1,5):
+                new=cells(folder/f'frame_{i}.vtu')
+                transition(folder/f'frame_{i}_map.csv',(i-1,i),old,new,over)
+                old=new
         for adaptive in (False,True):
             name = typ+str(int(adaptive))
             opts = ['--adaptive-motion'] if adaptive else []

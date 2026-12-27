@@ -201,11 +201,69 @@ void large() {
     checkRanks(now.codes,old.codes,v.oldToNew);
     checkRanks(old.codes,now.codes,v.newToOld);
 }
+
+void tracked() {
+    using A=PeriodicAxes;
+    const mesh::Geometry g{{{.02,.02,.04},{.28,.02,.04},{.02,.28,.04},{.02,.02,.28}},
+                           {{0,2,1},{0,1,3},{1,2,3},{2,0,3}}};
+    MotionGrid3D cfg{{{0,0,0},{2,2,2}},{1,1,1},{1.8,1.8,1.8},4,{{.01,.01,.01},{1.4,1.4,1.4}},2};
+    cfg.periodic=A::X|A::Z;
+    AdaptiveMotion3D disabled(cfg,g);
+    disabled.updateDevice({});
+    reject<std::logic_error>([&]{ disabled.leafMap(); });
+    cfg.trackLeafMap=true;
+    const Pose3D moved{{},{0,0,1},0.,{.8,.8,.8}};
+    for (int path=0;path<4;++path) {
+        cfg.classifyZones=path!=1;
+        cfg.layers=path==2 ? 3 : 2;
+        if (path==3) cfg.sizing=feature::SizeFieldOptions{20,4,1.6,45};
+        IbmMotion3D motion(cfg,g,path!=0);
+        reject<std::logic_error>([&]{motion.leafMap();});
+        motion.updateDevice({});
+        require(!motion.leafMap().oldCount,"first frame has a predecessor");
+        auto last=bounds(motion.tree());
+        Refinement3D requests;
+        gpu::DeviceArray<PointTarget3D> points;
+        points.upload({{{-.03,.45,.5},4}});
+        requests.setPoints({points.data(),1});
+        for (unsigned k=0;k<5;++k) {
+            if (k==1) requests.setLeafBudget(1);
+            if (k==2) {
+                requests.setLeafBudget(0);
+                const std::array shells{DistanceBand3D{.12,.12,4}};
+                requests.setBands(shells);
+            }
+            if (k==3) motion.poseBodies({&moved,1});
+            if (k<3) motion.updateDevice(k==1 ? Pose3D{} : moved,requests);
+            else motion.updateDevice(k==4 ? moved : Pose3D{});
+            auto next=bounds(motion.tree());
+            const auto map=motion.leafMap();
+            require((map.oldToNew==nullptr)==(path==0),"fixed background should not allocate index arrays");
+            verify(map,last,next);
+            last=std::move(next);
+        }
+    }
+
+    // A failed classification after a topology update cannot leave a
+    // predecessor whose backing storage has already been overwritten.
+    cfg.sizing.reset();
+    cfg.seed={.81,.82,.84};
+    AdaptiveMotion3D motion(cfg,g);
+    motion.updateDevice({});
+    reject<std::invalid_argument>([&]{motion.updateDevice(moved);});
+    reject<std::logic_error>([&]{motion.leafMap();});
+    motion.updateDevice({});
+    require(motion.leafMap().oldCount==0,"stale transition after rejected layout");
+    const auto before=bounds(motion.tree());
+    motion.updateDevice({});
+    verify(motion.leafMap(),before,bounds(motion.tree()));
+}
 } // namespace
 int main() try {
     chains();
     randomLayouts();
     large();
+    tracked();
     std::cout<<"bidirectional Morton maps and positive volume coverage passed\n";
 } catch (const std::exception& e) {
     std::cerr<<e.what()<<'\n';

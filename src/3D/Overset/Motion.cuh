@@ -97,6 +97,7 @@ struct Motion3D::State {
     octree::LocalPartition local;
     bool neighborsValid = false;
     std::shared_ptr<DonorCache> cache;
+    std::unique_ptr<octree::MotionLeafMap> transitions;
     MotionView view;
     std::vector<octree::Pose3D> poses;
     DeviceArray<octree::rigid::Rigid> motions;
@@ -111,6 +112,7 @@ struct Motion3D::State {
         : grid(cfg), blocks(std::move(input)), adaptive(localLayout) {
         if (blocks.empty()) throw std::invalid_argument("missing moving blocks");
         tree.buildOversetGrid(cfg.domain,cfg.root,cfg.periodic);
+        if (cfg.trackLeafMap) transitions=std::make_unique<octree::MotionLeafMap>();
         tree.locateSeed(cfg.seed);
         const auto region = octree::motionRegion(cfg,tree.grid());
         const auto& root = tree.grid().rootSize;
@@ -262,6 +264,7 @@ struct Motion3D::State {
         surface::refitBoxes(*index,bounds.data(),volume.parents.data(),volume.arrivals.data(),volume.boxes.data());
         auto volumes = index->view();
         volumes.boxes = volume.boxes.data();
+        if (transitions) transitions->begin(tree.deviceView(),adaptive && (grid.sizing || grid.layers>2));
         if (adaptive) layout.update(tree,bvh,grid.level,grid.layers);
         if (grid.sizing) {
             auto wall = physical.view();
@@ -303,6 +306,7 @@ struct Motion3D::State {
                          partition.fullFaces ? LocalGraph{} : graph,partition.owners,partition.scratch);
         }
         poses.assign(next.begin(),next.end());
+        if (transitions) transitions->publish(view.tree,adaptive,layout);
         ready = true;
         return view;
     }
@@ -323,6 +327,11 @@ MotionView Motion3D::updateVertices(std::span<const octree::VertexFrame3D> frame
 MotionView Motion3D::deviceView() const {
     if (!state_->ready) throw std::logic_error("no completed OverSet frame");
     return state_->view;
+}
+mesh3d::LeafMapView3D Motion3D::leafMap() const {
+    deviceView();
+    if (!state_->transitions) throw std::logic_error("enable trackLeafMap before querying a transition");
+    return state_->transitions->view();
 }
 mesh3d::DeviceMesh3D Motion3D::deviceMesh() const {
     const auto frame = deviceView();

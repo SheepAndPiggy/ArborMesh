@@ -70,13 +70,16 @@ public:
 
     // Each record is one run of consecutive intersections. For refinement
     // the old index stays fixed, for coarsening the new one stays fixed.
-    void transition(const std::filesystem::path& path,std::size_t frame,Tree tree,Active active,bool fixed) {
+    void transition(const std::filesystem::path& path,std::size_t frame,Tree tree,Active active,bool fixed,
+                    const mesh3d::LeafMapView3D* tracked=nullptr) {
         using namespace mesh3d;
         if (!ready_) {
-            if (!fixed) map_.capture(tree);
+            if (!fixed && !tracked) map_.capture(tree);
             ready_=true;
         } else {
-            auto view=fixed ? LeafMapView3D::identity(tree.count) : map_.advance(tree);
+            auto view=tracked ? *tracked : fixed ? LeafMapView3D::identity(tree.count) : map_.advance(tree);
+            if (!view.oldCount || view.newCount!=tree.count)
+                throw std::logic_error("missing transition between exported frames");
             auto f=read(view.oldToNew,view.oldCount),r=read(view.newToOld,view.newCount);
             view.oldToNew=f.empty() ? nullptr : f.data();
             view.newToOld=r.empty() ? nullptr : r.data();

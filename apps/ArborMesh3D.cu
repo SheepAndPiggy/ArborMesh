@@ -770,6 +770,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     }
     octree::MotionGrid3D grid{domain,root,*o.seed,static_cast<octree::Level>(o.level),envelope,o.cutLayers};
     grid.periodic=o.periodic;
+    grid.trackLeafMap=o.leafMap && o.adaptive && o.exportEvery==1;
     if (o.featureSizing) grid.sizing = o.sizing;
     std::vector<DeviceBasis> modes;
     gpu::DeviceArray<double> weights;
@@ -875,8 +876,12 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             const auto tree=ibm ? ibm->deviceView() : overlap->deviceView().tree;
             if (o.periodic!=octree::PeriodicAxes::None)
                 topology.periodic(dir/(stem+"_periodic.csv"),tree,bg.leaves,!o.adaptive);
-            if (o.leafMap)
-                topology.transition(dir/(stem+"_map.csv"),i,tree,bg.leaves,!o.adaptive);
+            if (o.leafMap) {
+                if (grid.trackLeafMap) {
+                    const auto map=ibm ? ibm->leafMap() : overlap->leafMap();
+                    topology.transition(dir/(stem+"_map.csv"),i,tree,bg.leaves,false,&map);
+                } else topology.transition(dir/(stem+"_map.csv"),i,tree,bg.leaves,!o.adaptive);
+            }
             topologyTime+=lap(mark);
         }
         if (o.feedback() || surfaces) {

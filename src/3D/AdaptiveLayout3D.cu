@@ -216,7 +216,7 @@ void AdaptiveLayout3D::update(OcTreeData& tree,surface::TriangleView3D wall,Leve
     // A single key covers a whole old interval only up through its
     // first split. Larger jumps, wide CUT bands and hard leaf limits
     // use the transactional post-layout path.
-    if (requests.budget_ || requests.multiLevel_ || layers>2 || !requests.bands_.empty()) {
+    if (requests.needsSecondPass(layers)) {
         updateImpl(tree,wall.bvh,level,layers,nullptr);
         previous_=nullptr;
         requests.refine(tree,level,wall,layers,nullptr,true);

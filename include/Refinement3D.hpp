@@ -93,6 +93,9 @@ public:
 private:
     friend class IbmMotion3D;
     friend class AdaptiveLayout3D;
+    bool needsSecondPass(unsigned layers) const {
+        return budget_ || multiLevel_ || layers>2 || !bands_.empty();
+    }
     void refine(OcTreeData& tree,Level maxLevel,surface::TriangleView3D wall,unsigned layers,
                 const feature::SizeFieldView* field,bool cutAtLimit=false);
     void check(OcTreeDeviceView tree,Level maxLevel,surface::TriangleView3D wall);

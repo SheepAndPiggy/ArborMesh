@@ -52,6 +52,8 @@ public:
     MotionView updateVertices(std::span<const octree::VertexFrame3D> frames, bool connect = true);
     MotionView deviceView() const;
     mesh3d::DeviceMesh3D deviceMesh() const;
+    // Complete background indices, not active cell IDs or near-wall IDs.
+    mesh3d::LeafMapView3D leafMap() const;
     const octree::OcTreeData& tree() const;
     feature::SizeFieldView sizeField() const;
     octree::ContactStats contactStats() const;

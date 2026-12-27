@@ -109,10 +109,11 @@ struct Topology {
     bool ready=false;
     double mapMs=0,pairMs=0;
 
-    void update(OcTreeDeviceView t,bool adaptive) {
+    void update(OcTreeDeviceView t,bool adaptive,bool tracked,LeafMapView3D current) {
         using Clock=std::chrono::steady_clock;
         const auto start=Clock::now();
-        if (adaptive) {
+        if (tracked) transition=current;
+        else if (adaptive) {
             if (ready) transition=map.advance(t);
             else map.capture(t);
             gpu::check(cudaDeviceSynchronize(),"finish transition");

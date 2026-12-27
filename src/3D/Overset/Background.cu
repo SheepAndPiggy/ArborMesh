@@ -5,6 +5,7 @@
 #include "../InterfaceCells.cuh"
 #include "../Refit.cuh"
 #include "../MotionSizing.cuh"
+#include "../MotionLeafMap.cuh"
 #include "../LocalPartition.cuh"
 #include "Overset.hpp"
 #include "Coverage.cuh"

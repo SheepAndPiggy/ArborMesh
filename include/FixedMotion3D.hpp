@@ -2,6 +2,7 @@
 
 #include "RefineRegion.hpp"
 #include "AdaptiveLayout3D.hpp"
+#include "LeafMap3D.hpp"
 #include "SizeField.hpp"
 #include <optional>
 #include <span>
@@ -10,6 +11,7 @@ namespace mesh3d { struct DeviceMesh3D; }
 namespace surface { class NormalCache3D; }
 namespace octree {
 class LocalPartition;
+class MotionLeafMap;
 struct MotionSizing;
 class VertexMotion;
 class Refinement3D;
@@ -50,6 +52,8 @@ struct MotionGrid3D {
     // not require an exterior seed or allocate connected components.
     bool classifyZones = true;
     PeriodicAxes periodic = PeriodicAxes::None;
+    // Optional device map between successive completed background layouts.
+    bool trackLeafMap = false;
 };
 
 void transform(mesh::Geometry& geometry, const Pose3D& pose);
@@ -71,6 +75,8 @@ public:
     OcTreeDeviceView updateVertices(std::span<const VertexFrame3D> frames, Refinement3D& requests);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     mesh3d::DeviceMesh3D deviceMesh() const;
+    // Empty on the first frame, borrowed until the next update attempt.
+    mesh3d::LeafMapView3D leafMap() const;
     // Posed triangles and boxes in the same order used by refinement.
     // Borrowed until the next update attempt. No normals are computed.
     surface::TriangleView3D surfaceView() const;
@@ -103,6 +109,7 @@ private:
     gpu::DeviceArray<unsigned> invalid_;
     gpu::DeviceArray<unsigned> cutBits_;
     std::shared_ptr<LocalPartition> local_;
+    std::shared_ptr<MotionLeafMap> leafMap_;
     mutable bool neighborsValid_ = false;
     gpu::DeviceArray<std::uint8_t> nextFlags_;
     unsigned seed_;

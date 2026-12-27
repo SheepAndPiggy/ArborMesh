@@ -1,5 +1,6 @@
 #include "Rigid.cuh"
 #include "MotionSizing.cuh"
+#include "MotionLeafMap.cuh"
 #include "LocalPartition.cuh"
 #include "FixedMotion3D.hpp"
 #include "DeviceMesh3D.hpp"
@@ -134,6 +135,7 @@ IbmMotion3D::IbmMotion3D(const MotionGrid3D& cfg, std::span<const mesh::Geometry
         throw std::invalid_argument("missing wall or invalid seed");
     mesh::Geometry merged;
     local_ = std::make_shared<LocalPartition>();
+    if (cfg.trackLeafMap) leafMap_=std::make_shared<MotionLeafMap>();
     vertices_=std::make_shared<VertexMotion>();
     if (cfg.sizing) sizing_=std::make_shared<MotionSizing>();
     std::vector<unsigned> owners;
@@ -272,6 +274,8 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion*
                                               poses,parents_.data(),arrivals_.data(),
                                               vertices ? std::span<const unsigned>(vertices->changed)
                                                        : std::span<const unsigned>{});
+    if (leafMap_) leafMap_->begin(tree_.deviceView(),adaptive_ && (sizing_ || config_.layers>2 ||
+        (requests && requests->needsSecondPass(config_.layers))));
     if (adaptive_) {
         neighborsValid_=false;
         if (config_.sizing) {
@@ -295,6 +299,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion*
                 tree_.deviceFlags(),invalid_.data(),limit ? cutBits_.data() : nullptr);
             gpu::check(cudaGetLastError(),"update fixed IBM surface flags");
         }
+        if (leafMap_) leafMap_->publish(tree_.deviceView(),adaptive_,layout_);
         frameReady_=true;
         return tree_.deviceView();
     }
@@ -334,8 +339,15 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion*
         gpu::check(cudaGetLastError(),"update IBM zones");
     }
     tree_.zonesValid_ = true;
+    if (leafMap_) leafMap_->publish(tree_.deviceView(),adaptive_,layout_);
     frameReady_=true;
     return tree_.deviceView();
+}
+
+mesh3d::LeafMapView3D IbmMotion3D::leafMap() const {
+    tree();
+    if (!leafMap_) throw std::logic_error("enable trackLeafMap before querying a transition");
+    return leafMap_->view();
 }
 
 surface::TriangleView3D IbmMotion3D::surfaceView() const {

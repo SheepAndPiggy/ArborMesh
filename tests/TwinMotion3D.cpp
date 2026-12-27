@@ -118,7 +118,7 @@ void auditTree(const octree::MotionGrid3D& grid, const octree::IbmMotion3D& moti
 #endif
 
 void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, int sized, int repeats,
-         bool flex, bool topologyOnly, bool periodic, bool indices, bool nearSeam) {
+         bool flex, bool topologyOnly, bool periodic, bool indices, bool nearSeam, bool tracked) {
     std::ifstream input(dir/"poses.txt");
     double time;
     std::vector<Frame> poses;
@@ -179,6 +179,7 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
 #ifndef TWIN_BASELINE
     if (sized==2) grid.sizing->stableContacts=true;
     grid.classifyZones=!topologyOnly;
+    grid.trackLeafMap=tracked;
     if (periodic) grid.periodic=octree::PeriodicAxes::All;
     twin::Topology topology;
 #else
@@ -218,7 +219,10 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
             const auto ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
             const auto& t=v.tree;
 #ifndef TWIN_BASELINE
-            if (indices) topology.update(t,adaptive);
+            if (indices) {
+                const auto map=tracked ? (ibm ? im->leafMap() : ov->leafMap()) : mesh3d::LeafMapView3D{};
+                topology.update(t,adaptive,tracked,map);
+            }
             if (repeats==-2) {
                 topology.audit(i,t);
                 continue;
@@ -298,20 +302,21 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
 }
 int main(int argc,char** argv) {
     try {
-        if (argc<7) throw std::invalid_argument("twin DIR ibm|overset fixed|adaptive LEVEL SIZED REPEATS|--audit|--check-topology [--flex] [--topology-only] [--periodic] [--indices] [--near-seam]");
-        bool flex=false, topologyOnly=false, periodic=false, indices=false, nearSeam=false;
+        if (argc<7) throw std::invalid_argument("twin DIR ibm|overset fixed|adaptive LEVEL SIZED REPEATS|--audit|--check-topology [--flex] [--topology-only] [--periodic] [--indices] [--track-map] [--near-seam]");
+        bool flex=false, topologyOnly=false, periodic=false, indices=false, nearSeam=false, tracked=false;
         for (int i=7;i<argc;++i) {
             const std::string flag=argv[i];
             if (flag=="--flex" && !flex) flex=true;
             else if (flag=="--topology-only" && !topologyOnly) topologyOnly=true;
             else if (flag=="--periodic" && !periodic) periodic=true;
             else if (flag=="--indices" && !indices) indices=true;
+            else if (flag=="--track-map" && !tracked) tracked=true;
             else if (flag=="--near-seam" && !nearSeam) nearSeam=true;
             else throw std::invalid_argument("unknown or repeated option");
         }
         const bool audit=std::string(argv[6])=="--audit";
         const bool check=std::string(argv[6])=="--check-topology";
-        indices|=check;
+        indices|=check || tracked;
         const auto level=std::stoi(argv[4]), repeats=audit ? -1 : check ? -2 : std::stoi(argv[6]);
 #ifdef TWIN_BASELINE
         if (audit || flex || topologyOnly || periodic || indices || std::stoi(argv[5])==2) throw std::invalid_argument("requires incremental build");
@@ -323,7 +328,7 @@ int main(int argc,char** argv) {
             (indices && !check && repeats<=0))
             throw std::invalid_argument("invalid benchmark parameters");
         run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5]),repeats,flex,topologyOnly,
-            periodic,indices,nearSeam);
+            periodic,indices,nearSeam,tracked);
         if (!allocations.empty() || !peak) throw std::runtime_error("unexpected device allocation accounting");
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';
