@@ -14,6 +14,8 @@ parser.add_argument('--repeats', type=int, default=3)
 parser.add_argument('--sized', action='store_true')
 parser.add_argument('--stable-contacts', action='store_true')
 parser.add_argument('--flex', action='store_true')
+parser.add_argument('--periodic', action='store_true', help='identify all three pairs of domain faces')
+parser.add_argument('--near-seam', action='store_true', help='place the wing tip or Top 0.01 below zmax')
 parser.add_argument('--topology-only', action='store_true', help='skip IBM zone classification')
 parser.add_argument('--layout-hash', action='store_true', help='exclude zone labels from IBM hashes')
 parser.add_argument('--kind', choices=['ibm', 'overset'])
@@ -25,6 +27,10 @@ if args.repeats < 1:
 if args.stable_contacts and not args.sized:
     parser.error('--stable-contacts requires --sized')
 extra = ['--flex'] if args.flex else []
+if args.periodic:
+    extra.append('--periodic')
+if args.near_seam:
+    extra.append('--near-seam')
 if (args.topology_only or args.layout_hash) and args.kind != 'ibm':
     parser.error('layout comparisons require --kind ibm')
 if args.topology_only:
@@ -38,6 +44,10 @@ for level in args.levels:
                 stem += '-stable'
             if args.flex:
                 stem += '-flex'
+            if args.periodic:
+                stem += '-periodic'
+            if args.near_seam:
+                stem += '-seam'
             if args.topology_only or args.layout_hash:
                 stem += '-layout'
             command = [args.binary.resolve(), args.inputs, kind, mode, str(level),

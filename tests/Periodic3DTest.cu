@@ -220,6 +220,9 @@ void motion() {
             check(a.codes==b.codes && a.levels==b.levels && a.flags==b.flags && a.zones==b.zones,
                   "static and moving periodic mesh differ");
             if (!delta && layers>=2) {
+                check(adaptive.partitionLeafCount()<adaptive.tree().leafCount() &&
+                      fixed.partitionLeafCount()<fixed.tree().leafCount(),
+                      "one-sided periodic wall lost the local exterior");
                 for (const auto* tree:{&adaptive.tree(),&fixed.tree()}) {
                     const auto leaves=tree->download();
                     check(leaves.levels[tree->locateSeed({2.9,.02,.05})]==cfg.level,
@@ -227,6 +230,18 @@ void motion() {
                 }
             }
         }
+    }
+    // Both ends are occupied. The two windows must not be connected
+    // through a fictitious exterior node at the seam.
+    cfg.envelope.max.x=2.999;
+    const std::array walls{wall,wall};
+    std::array<Pose3D,2> poses{};
+    poses[1].translation.x=2.81;
+    for (bool adaptive:{false,true}) {
+        IbmMotion3D pair(cfg,walls,adaptive);
+        pair.updateBodies(poses);
+        check(pair.partitionLeafCount()==pair.tree().leafCount(),"opposite seam windows were contracted");
+        verify(pair.tree());
     }
 }
 }

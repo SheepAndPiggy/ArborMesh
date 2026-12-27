@@ -32,6 +32,7 @@ bool windows(std::span<const BoxD> bounds, const MotionGrid3D& cfg, const GridGe
     const double seed[3] = {cfg.seed.x,cfg.seed.y,cfg.seed.z};
     const double low[3] = {cfg.envelope.min.x,cfg.envelope.min.y,cfg.envelope.min.z};
     const double high[3] = {cfg.envelope.max.x,cfg.envelope.max.y,cfg.envelope.max.z};
+    unsigned touchedLow=0,touchedHigh=0;
     for (unsigned b=0;b<bounds.size();++b) {
         const auto transform = rigid::rotation(poses[poses.size()==1 ? 0 : b]);
         const auto& r=bounds[b];
@@ -47,9 +48,18 @@ bool windows(std::span<const BoxD> bounds, const MotionGrid3D& cfg, const GridGe
         Brick w;
         for (int k=0;k<3;++k) {
             // Include both sides of a closed surface on a grid plane.
-            const double start = std::floor(unitCoordinate(grid,k,std::max(low[k],box.lo[k]))/step)-1;
-            const double end = std::floor(unitCoordinate(grid,k,std::min(high[k],box.hi[k]))/step)+2;
-            if (!(start>0 && end>start && end*step<grid.unitCount[k])) return false;
+            double start = std::floor(unitCoordinate(grid,k,std::max(low[k],box.lo[k]))/step)-1;
+            double end = std::floor(unitCoordinate(grid,k,std::min(high[k],box.hi[k]))/step)+2;
+            if (grid.isPeriodic(k)) {
+                // The cut plane on a periodic axis can be placed in the
+                // uncovered strip at its opposite end. All wrapped edges
+                // then lead to the single exterior node, including in a
+                // dense patch. If both ends are occupied this proof fails.
+                const double size=grid.unitCount[k]/step;
+                if (start<=0) {touchedLow|=1u<<k; start=0.;}
+                if (end>=size) {touchedHigh|=1u<<k; end=size;}
+                if ((touchedLow&touchedHigh) || !(end>start)) return false;
+            } else if (!(start>0 && end>start && end*step<grid.unitCount[k])) return false;
             w.lo[k]=unsigned(start)*step;
             w.hi[k]=unsigned(end)*step;
         }
