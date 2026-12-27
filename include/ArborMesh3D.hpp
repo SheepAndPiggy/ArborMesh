@@ -2,6 +2,7 @@
 
 #include "DeviceMesh3D.hpp"
 #include "SurfaceQueries3D.cuh"
+#include "Refinement3D.hpp"
 
 namespace octree {
 

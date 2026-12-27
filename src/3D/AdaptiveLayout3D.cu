@@ -1,5 +1,7 @@
 #include "AdaptiveLayout3D.hpp"
 #include "InterfaceCells.cuh"
+#include "RefinementDevice.cuh"
+#include "OctreeNeighbors.cuh"
 
 #include <thrust/execution_policy.h>
 #include <thrust/scan.h>
@@ -136,6 +138,28 @@ __global__ void propagate(Table t, unsigned k, unsigned layers) {
     }
 }
 
+// At depth k add only the parents which must split. The ordinary upward
+// propagation now merges geometric, application and balance requirements
+// before emitting any leaves. No additional node is marked as CUT.
+__global__ void requestSplits(Table t,unsigned k,const PointTarget3D* points,unsigned np,
+                              const LeafTarget3D* regions,unsigned nr) {
+    const auto i=std::size_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    MortonCode key;
+    if (i<np) {
+        const auto p=points[i];
+        if (!targets::valid(p) || min(t.level,targets::required(t.grid,p.level,p.maxEdge))!=k+1 ||
+            !pointCode(t.grid,p.point,key)) return;
+    } else {
+        if (i-np>=nr) return;
+        const auto r=regions[i-np];
+        if (min(t.level,unsigned(r.requested))!=k+1) return;
+        key=r.code;
+    }
+    unsigned x,y,z;
+    morton::decode(key>>(3*(t.grid.unitLevel-k)),x,y,z);
+    t.add(k,x,y,z);
+}
+
 __global__ void sizes(Table t, OcTreeDeviceView old, std::uint64_t* offsets) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= old.count) return;
@@ -176,6 +200,27 @@ __global__ void emit(Table t, OcTreeDeviceView old, const std::uint64_t* offsets
 } // namespace
 
 void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers) {
+    updateImpl(tree,bvh,level,layers,nullptr);
+}
+
+void AdaptiveLayout3D::update(OcTreeData& tree,surface::LbvhView bvh,Level level,unsigned layers,
+                              Refinement3D& requests) {
+    requests.check(tree.deviceView(),level);
+    // A single key covers a whole old interval only up through its
+    // first split. Larger jumps, wide CUT bands and hard leaf limits
+    // use the transactional post-layout path.
+    if (requests.budget_ || requests.multiLevel_ || layers>2) {
+        updateImpl(tree,bvh,level,layers,nullptr);
+        previous_=nullptr;
+        requests.refine(tree,level,{bvh},layers,nullptr);
+    } else {
+        updateImpl(tree,bvh,level,layers,&requests);
+        requests.evaluate(tree.deviceView(),level);
+    }
+}
+
+void AdaptiveLayout3D::updateImpl(OcTreeData& tree,surface::LbvhView bvh,Level level,unsigned layers,
+                                 Refinement3D* requests) {
     const auto old = tree.deviceView();
     previous_ = nullptr;
     if (!old.count || !level || level > old.grid.unitLevel || !bvh.triangleCount)
@@ -226,6 +271,14 @@ void AdaptiveLayout3D::update(OcTreeData& tree, surface::LbvhView bvh, Level lev
             // balanced starting layout. Layer propagation depends on it.
             propagate<<<std::min(1024u,blocks(cap)),threads>>>(t,k,layers > 2 ? 0 : layers);
             gpu::check(cudaGetLastError(),"propagate moving split requirements");
+            if (requests) {
+                const auto np=requests->points_.size(), nr=requests->regions_.size();
+                if (np+nr) {
+                    requestSplits<<<blocks(np+nr),threads>>>(t,k-1,requests->points_.data(),np,
+                                                           requests->regions_.data(),nr);
+                    gpu::check(cudaGetLastError(),"merge external split requests");
+                }
+            }
         }
         if (counters_.download()[overflow]) { cap *= 2; continue; }
         tree.offsets_.resizeDiscard(std::size_t(old.count)+1);

@@ -11,6 +11,7 @@ namespace octree {
 class LocalPartition;
 struct MotionSizing;
 class VertexMotion;
+class Refinement3D;
 struct ContactStats {
     std::size_t rays = 0;
     std::size_t reusedSelf = 0;
@@ -61,6 +62,11 @@ public:
     OcTreeDeviceView updateDevice(const Pose3D& pose);
     OcTreeDeviceView updateBodies(std::span<const Pose3D> poses);
     OcTreeDeviceView updateVertices(std::span<const VertexFrame3D> frames);
+    // Additional constraints apply to this frame only. A fixed layout
+    // reports coverage without changing the prebuilt tree.
+    OcTreeDeviceView updateDevice(const Pose3D& pose, Refinement3D& requests);
+    OcTreeDeviceView updateBodies(std::span<const Pose3D> poses, Refinement3D& requests);
+    OcTreeDeviceView updateVertices(std::span<const VertexFrame3D> frames, Refinement3D& requests);
     OcTreeDeviceView deviceView() const { return tree().deviceView(); }
     mesh3d::DeviceMesh3D deviceMesh() const;
     // Posed triangles and boxes in the same order used by refinement.
@@ -72,7 +78,8 @@ public:
     ContactStats contactStats() const;
 
 private:
-    OcTreeDeviceView update(std::span<const Pose3D> poses, VertexMotion* vertices);
+    OcTreeDeviceView update(std::span<const Pose3D> poses, VertexMotion* vertices,
+                            Refinement3D* requests=nullptr);
     MotionGrid3D config_;
     bool adaptive_;
     AdaptiveLayout3D layout_;

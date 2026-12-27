@@ -62,3 +62,47 @@ if (hit.triangle >= 0) {
 也可直接传 `surface::firstSegmentHit(bvh, a, b, tMin, inputIds)`。缺省下界为 0。命中参数位于 `(max(0,tMin), 1]`，下界按**参数**传入。需要跳过物理长度 δ 时用 δ 除以线段长度。参数为双精度，比较的是返回的浮点值。上界命中有效，不能用 t=1 判断未命中。
 
 对两侧均测试，三角形包含共享边和顶点。完全共面、退化面、零长线段、非有限端点与非有限下界不产生横穿。近乎平行时复核有向体积并按需补偿交点参数。参数相同时取较小 inputId。未提供映射时 inputId 等于排序面号。无命中返回 triangle=-1、inputId=UINT32_MAX。此接口不决定法向、边界条件或可微性。见[线段回归](../tests/SegmentHit3DTest.cu)。
+
+## 采样反馈和外部尺寸请求
+
+`octree::Refinement3D` 在设备上接收两个来源的要求。物理模型、误差判据、运动导数和场转移由调用者定义。每个外部目标可给出最低层级、最大边长或两者；零表示不施加该项约束。最大边长与坐标单位相同，非等轴根按三轴最长边处理。
+
+```cpp
+#include <ArborMesh3D.hpp>
+
+void advance(octree::IbmMotion3D& motion, octree::Refinement3D& requests,
+             std::span<const octree::VertexFrame3D> frames,
+             std::span<const octree::PointTarget3D> samples,
+             std::span<const octree::Level> levels,
+             std::span<const double> sizes) {
+    // motion has already published the previous frame.
+    requests.setLeafTargets(motion.deviceView(), levels, sizes);
+    requests.setPoints(samples);
+    const auto next = motion.updateVertices(frames, requests);
+    const auto feedback = requests.pointResults();
+    const auto oldIntervals = requests.leafResults();
+    // next and both result spans point into device memory.
+}
+```
+
+1. `samples` 是设备上的 `{point, level, maxEdge}` 列表，按点所在的单元加密。内部边界取坐标较大的一侧，域上界取最后一个单元。若一次插值需要多个支撑点，应提交这些位置。指针借用至下次 `setPoints`，跨帧可以原位改值。传空 span 清除。
+2. `levels`、`sizes` 是旧叶序上的设备数组，可单独传入，非空时长度必须等于旧树叶数。调用后有效目标已在设备端按原叶的完整 Morton 区间保存，生产者可以换帧。每个区间内的所有后代都须满足该要求。调用 `clearLeafTargets()` 或传入两个空 span 清除。只在同一坐标系、根划分和 Morton 晶格上复用。移动窗口或周期平移须先由调用方统一坐标。
+3. `updateDevice(pose, requests)`、`updateBodies(poses, requests)` 和 `updateVertices(frames, requests)` 只对本次更新应用请求。未传请求时恢复原策略，允许额外细化的区域粗化。固定背景仅检查覆盖。需要维护自己的树时，可调用 `layout.update(tree, bvh, level, layers, requests)`。常用的单级旧叶要求和任意点需求可直接参与稀疏拆分传播，几何 CUT 仍只由物面决定。
+4. 对已建好的平衡 IBM 树可执行 `requests.apply(tree, maxLevel, wall, layers)` 补充细化。传入与当前 CUT 一致的 `surface::TriangleView3D`（无物面纯背景可省略），该操作不主动合并旧叶。如果拓扑发生变化，原有区域标签、邻接和覆盖映射失效，需重新获取。只诊断则用 `requests.assess(tree.deviceView(), maxLevel)`。
+5. `setLeafBudget(n)` 为外部加密设置**最终叶数**上限。开启后用额外设备工作区暂存尝试结果，每次生成子单元之前检查包括平衡修复在内的数量。超限时整个附加加密回退到本帧的几何布局，不删减强制 CUT。基础布局本身已经超限时也会报告 `budgetExceeded`。这是叶数限制，不是显存字节硬限额。零关闭预算。
+
+`pointResults()` 按输入顺序返回设备 span，含当前叶号、边长、要求和实际层级。`leafResults()` 只含有效启用或数值非法的旧叶请求，按原顺序紧凑排列，`sourceIndex` 关联原叶，`actual` 是整个原区间里的最低层级。目标边长小于可表示值时，要求层级以晶格深度加一表示。修改输入或再次执行前须完成消费。
+
+| TargetStatus | 含义 |
+|---|---|
+| Met / Disabled | 满足 / 无要求 |
+| Outside / Invalid | 点在域外 / 非有限坐标或非法边长 |
+| LevelLimit | 要求超过允许的最高层 |
+| Budget | 叶数预算不允许完成此次细化 |
+| Coarse | 诊断或固定背景中当前层级不足 |
+
+`requests.stats()` 可选回读未满足的点数和区间数。融合更新时 initialLeaves 为上次发布的输入树大小，后置加密时为本轮几何树大小。带尺寸场的动网格会保留原几何场，并在加密后修复平衡和 CUT 邻层。`SizeFieldView::at` 仍描述几何场，不包含离散的外部请求。
+
+单独批量查找使用 `octree::locatePoints(tree, devicePoints, deviceLeafIds, hints, stream)`。可不传上次叶号和流，结果与提示允许共用同一缓冲区，仅在当前 Morton 区间仍包含该点时复用提示。越界或非有限坐标返回 UINT32_MAX。对 OverSet 完整树返回挖孔前的叶号，需由 `DeviceMesh3D::cellId` 映射至活动单元。
+
+[回归](../tests/Refinement3DTest.cu)同时检查精确预算、粗细界面和跨层区间。[双翼对照](../tests/RefinementBench3D.cu)使用与 `twin_motion3d` 一样的刚体输入。运行 `refinement_bench DIR 7 0 32768` 逐帧对照后置加密，第三个参数改为 3 可在一个预热周期后测量三个周期。

@@ -84,12 +84,14 @@ OCTREE_HD std::uint32_t unitsPerRoot(const GridGeometry& grid) {
 
 OCTREE_HD double worldCoordinate(const GridGeometry& grid, int a, std::uint32_t unit) {
     const auto units = unitsPerRoot(grid);
-    if (!grid.overset) return grid.origin[a] + unit * (grid.rootSize[a] / units);
-    if (unit == grid.unitCount[a]) return grid.upper[a];
-    if (unit <= units) return grid.origin[a] + unit * (grid.firstRootSize[a] / units);
+    // One rounding on CPU and GPU. A client may pass a world coordinate
+    // produced on either side, including a point one ulp from a face.
+    if (unit == grid.unitCount[a] && grid.upper[a]>grid.origin[a]) return grid.upper[a];
+    if (!grid.overset) return fma(double(unit),grid.rootSize[a]/units,grid.origin[a]);
+    if (unit <= units) return fma(double(unit),grid.firstRootSize[a]/units,grid.origin[a]);
     const auto remaining = grid.unitCount[a] - unit;
-    if (remaining < units) return grid.upper[a] - remaining * (grid.lastRootSize[a] / units);
-    return grid.origin[a] + grid.firstRootSize[a] + (unit - units) * (grid.rootSize[a] / units);
+    if (remaining < units) return fma(-double(remaining),grid.lastRootSize[a]/units,grid.upper[a]);
+    return fma(double(unit-units),grid.rootSize[a]/units,grid.origin[a]+grid.firstRootSize[a]);
 }
 
 // Continuous inverse. Snap exact lattice points back to their integer unit
@@ -321,14 +323,17 @@ private:
                                     const struct LocalGraph* local);
     friend class IbmMotion3D;
     friend class AdaptiveLayout3D;
-    BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit = 0);
+    friend class Refinement3D;
+    struct LeafLimit {};
+    BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit = 0,
+                                 unsigned limit = 0);
     void buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset);
 
     // Splits every leaf with split[i] != 0 into its eight children, keeping
     // Morton order. In local balance, bvh re-tests children of CUT leaves
     // before the next balance round.
     std::size_t splitMarked(const std::uint8_t* split, const std::uint8_t* keep,
-                            surface::LbvhView bvh = {});
+                            surface::LbvhView bvh = {}, unsigned limit = 0);
 
     // Fills front_ with the indices of leaves whose state is non-zero.
     std::size_t collectFront();
@@ -336,7 +341,8 @@ private:
     // Runs balance rounds from the leaves whose state is non-zero.
     BalanceStats propagateBalance(surface::LbvhView bvh = {},
                                   const feature::SizeFieldView* field = nullptr,
-                                  Level maxLevel = kBaseLevel, bool pendingOnly = false);
+                                  Level maxLevel = kBaseLevel, bool pendingOnly = false,
+                                  unsigned limit = 0);
 
     GridGeometry grid_;
 

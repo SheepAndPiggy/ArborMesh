@@ -4,6 +4,24 @@
 
 namespace octree {
 
+// Select the high side on an internal face and the last cell at the
+// outer maximum. Check the original world plane to correct roundoff.
+OCTREE_HD bool pointCode(const GridGeometry& grid,mesh::Vec3d p,MortonCode& key) {
+    const double x[]={p.x,p.y,p.z};
+    unsigned u[3];
+    for (int a=0;a<3;++a) {
+        if (!(x[a]>=grid.origin[a] && x[a]<=grid.upper[a])) return false;
+        const auto n=grid.unitCount[a];
+        const auto t=unitCoordinate(grid,a,x[a]);
+        unsigned i=t>=n ? n-1 : t>0 ? unsigned(t) : 0;
+        if (i && x[a]<worldCoordinate(grid,a,i)) --i;
+        else if (i+1<n && x[a]>=worldCoordinate(grid,a,i+1)) ++i;
+        u[a]=i;
+    }
+    key=morton::encode(u[0],u[1],u[2]);
+    return true;
+}
+
 // Index of the leaf containing finest-unit code p: the last leaf whose code
 // is <= p. Valid because the leaves partition the domain and p lies in it.
 __device__ inline std::uint32_t findLeaf(
@@ -22,6 +40,14 @@ __device__ inline std::uint32_t findLeaf(
         }
     }
     return lo - 1;
+}
+
+__device__ inline unsigned locateLeaf(OcTreeDeviceView tree,mesh::Vec3d p,unsigned hint=UINT32_MAX) {
+    MortonCode code;
+    if (!tree.count || !pointCode(tree.grid,p,code)) return UINT32_MAX;
+    if (hint<tree.count && tree.codes[hint]<=code &&
+        code<=lastDescendant(tree.grid,tree.codes[hint],tree.levels[hint])) return hint;
+    return findLeaf(tree.codes,tree.count,code);
 }
 
 // Leaf across one face of the leaf with min corner u and edge length size

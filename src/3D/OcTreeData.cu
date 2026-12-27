@@ -676,7 +676,7 @@ std::size_t OcTreeData::collectFront() {
 }
 
 std::size_t OcTreeData::splitMarked(
-    const std::uint8_t* split, const std::uint8_t* keep, surface::LbvhView bvh
+    const std::uint8_t* split, const std::uint8_t* keep, surface::LbvhView bvh, unsigned limit
 ) {
     const std::size_t n = leafCount();
     if (n == 0) {
@@ -694,6 +694,7 @@ std::size_t OcTreeData::splitMarked(
     if (splits == 0) {
         return 0;
     }
+    if (limit && total>limit) throw LeafLimit{};
     if (total > std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("OcTreeData: leaf count exceeds 2^32 - 1");
     }
@@ -867,7 +868,8 @@ BalanceStats OcTreeData::refineCutLayers(const surface::SurfaceData& surface, un
     return refineLayerView(surface.view(),layers);
 }
 
-BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit) {
+BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit,
+                                        unsigned limit) {
     const bool afterField=fieldLimit!=0;
     BalanceStats stats;
     stats.leafCount = leafCount();
@@ -897,7 +899,7 @@ BalanceStats OcTreeData::refineLayerView(surface::LbvhView bvh, unsigned layers,
             codes_.data(),levels_.data(),flags_.data(),n,split_.data(),nullptr,targets);
         checkLaunch("CUT layer balance");
         ++stats.rounds;
-        const auto splits = splitMarked(split_.data(), nullptr, bvh);
+        const auto splits = splitMarked(split_.data(), nullptr, bvh, limit);
         if (splits == 0) break;
         stats.splitCount += splits;
     }
@@ -924,7 +926,7 @@ BalanceStats OcTreeData::balanceFrom(std::uint8_t flagMask, const surface::Surfa
 
 BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh,
                                           const feature::SizeFieldView* field, Level maxLevel,
-                                          bool pendingOnly) {
+                                          bool pendingOnly, unsigned limit) {
     BalanceStats stats;
     while (true) {
         const std::size_t frontCount = collectFront();
@@ -959,7 +961,7 @@ BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh,
         // The field kernel classifies children before the next balance round.
         // Region repair has no field kernel, so scatter must classify them.
         const std::size_t splits = splitMarked(split_.data(), keep_.data(),
-                                               field ? surface::LbvhView{} : bvh);
+                                               field ? surface::LbvhView{} : bvh,limit);
         if (splits == 0) {
             break;
         }
@@ -1010,20 +1012,9 @@ void OcTreeData::clearFlags(std::uint8_t mask) {
 std::uint32_t OcTreeData::locateSeed(const mesh::Vec3d& seed) const {
     if (!leafCount()) throw std::logic_error("OcTreeData: locateSeed needs a base grid");
     const auto n = leafCount();
-    // Leaf holding the seed point.
-    const double point[3] = {seed.x, seed.y, seed.z};
-    std::uint32_t u[3];
-    for (int a = 0; a < 3; ++a) {
-        const double t = unitCoordinate(grid_, a, point[a]);
-        if (!(t >= 0.0) || !(t <= static_cast<double>(grid_.unitCount[a]))) {
-            throw std::invalid_argument("OcTreeData: the seed point lies outside the domain");
-        }
-        const double cell = std::floor(t);
-        u[a] = cell >= static_cast<double>(grid_.unitCount[a])
-            ? grid_.unitCount[a] - 1
-            : static_cast<std::uint32_t>(cell);
-    }
-    const MortonCode seedCode = morton::encode(u[0], u[1], u[2]);
+    MortonCode seedCode;
+    if (!pointCode(grid_,seed,seedCode))
+        throw std::invalid_argument("OcTreeData: the seed point lies outside the domain");
     const MortonCode* upper = thrust::upper_bound(
         thrust::device, codes_.data(), codes_.data() + n, seedCode
     );

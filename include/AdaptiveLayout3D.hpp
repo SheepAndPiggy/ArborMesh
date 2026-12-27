@@ -3,11 +3,15 @@
 
 namespace octree {
 
+class Refinement3D;
+
 // Sparse Morton requirements for uniform-resolution moving interfaces.
 // Retained leaves stay in Morton order. Scratch buffers grow on demand.
 class AdaptiveLayout3D {
 public:
     void update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers);
+    void update(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers,
+                Refinement3D& requests);
     // protectedInterfaces is valid only just after an OverSet update
     // with all wall and Top leaves already at the requested level.
     void fitField(OcTreeData& tree, const feature::SizeFieldView& field, Level level, unsigned layers,
@@ -17,6 +21,8 @@ public:
     const std::uint64_t* previousStarts() const noexcept { return previous_; }
 
 private:
+    void updateImpl(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers,
+                    Refinement3D* requests);
     const std::uint64_t* previous_ = nullptr;
     gpu::DeviceArray<unsigned long long> keys_;
     gpu::DeviceArray<unsigned> below_, slots_, counters_;

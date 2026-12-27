@@ -6,6 +6,7 @@
 #include "OctreeNeighbors.cuh"
 #include "Refit.cuh"
 #include "InterfaceCells.cuh"
+#include "Refinement3D.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -175,7 +176,24 @@ OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> fram
     return result;
 }
 
-OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion* vertices) {
+OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose,Refinement3D& requests) {
+    return updateBodies({&pose,1},requests);
+}
+
+OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses,Refinement3D& requests) {
+    vertices_->invalidate();
+    return update(poses,nullptr,&requests);
+}
+
+OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> frames,Refinement3D& requests) {
+    vertices_->load(frames,config_.sizing.has_value());
+    auto result=update(vertices_->poses,vertices_.get(),&requests);
+    vertices_->accept();
+    return result;
+}
+
+OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion* vertices,
+                                    Refinement3D* requests) {
     const auto move = prepare(poses,bodies_,motions_);
     // Preserve the last valid grid on early rigid pose rejection. A
     // vertex update starts overwriting the posed wall from here on.
@@ -207,8 +225,11 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
         neighborsValid_=false;
         if (config_.sizing) {
             layout_.fitField(tree_,currentField_,config_.level,config_.layers);
+            if (requests) requests->refine(tree_,config_.level,{bvh},config_.layers,&currentField_);
+        } else if (requests) {
+            layout_.update(tree_,bvh,config_.level,config_.layers,*requests);
         } else layout_.update(tree_,bvh,config_.level,config_.layers);
-    }
+    } else if (requests) requests->assess(tree_.deviceView(),config_.level);
     if (!config_.classifyZones) {
         if (!adaptive_) {
             const auto limit=interfaces::workLimit(tree_.leafCount(),bvh.triangleCount);
