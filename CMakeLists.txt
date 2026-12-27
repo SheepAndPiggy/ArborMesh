@@ -149,6 +149,7 @@ if(BUILD_TESTING)
         proximity3d_test:tests/Proximity3DTest.cu
         distance_band3d_test:tests/DistanceBand3DTest.cu
         surface_map3d_test:tests/SurfaceMap3DTest.cu
+        shared_sites3d_test:tests/SharedSites3DTest.cu
         wall_extension_test:tests/WallExtensionTest.cu
         overset_test:tests/OversetTest.cu
         overset_coverage_test:tests/OversetCoverageTest.cu

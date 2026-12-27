@@ -1,9 +1,11 @@
 #include "ArborMesh3D.hpp"
 #include "VtuReader.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 
 namespace {
 constexpr int threads=128;
@@ -18,6 +20,24 @@ __global__ void cloud(octree::OcTreeDeviceView tree,P* points) {
     double x[3];
     for (int k=0;k<3;++k) x[k]=b.lo[k]+(i&(1u<<k) ? .75 : .25)*(b.hi[k]-b.lo[k]);
     points[i]={x[0],x[1],x[2]};
+}
+
+__global__ void repeated(octree::OcTreeDeviceView tree,P* points) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i/27>=tree.count) return;
+    const auto b=octree::cellBox(tree.grid,tree.codes[i/27],tree.levels[i/27]);
+    double x[3];
+    unsigned local=i%27;
+    for (int k=0;k<3;++k) {
+        x[k]=local%3==0 ? b.lo[k] : local%3==2 ? b.hi[k] : .5*(b.lo[k]+b.hi[k]);
+        local/=3;
+    }
+    points[i]={x[0],x[1],x[2]};
+}
+
+__global__ void expand(unsigned n,const unsigned* index,const SurfaceSample3D* hits,SurfaceSample3D* out) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) out[i]=hits[index[i]];
 }
 
 __global__ void bend(const P* x,P* y,unsigned n,double a) {
@@ -40,14 +60,19 @@ __global__ void compare(unsigned n,const NearestResult* legacy,const SurfaceSamp
     unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     const auto& a=cold[i]; const auto& b=warm[i];
+    const auto differ=[](P x,P y){return x.x!=y.x || x.y!=y.y || x.z!=y.z;};
     if (a.inputId!=b.inputId || a.distance!=b.distance || a.alternative!=b.alternative ||
-        a.sign!=b.sign || a.feature!=b.feature || a.triangle<0 ||
-        !(fabs(legacy[i].distance-b.distance)<1.e-11)) atomicAdd(errors,1u);
+        a.sign!=b.sign || a.feature!=b.feature || a.triangle<0 || a.triangle!=b.triangle ||
+        a.bodyId!=b.bodyId || differ(a.point,b.point) || differ(a.normal,b.normal) ||
+        differ(a.faceNormal,b.faceNormal) || a.weights[0]!=b.weights[0] ||
+        a.weights[1]!=b.weights[1] || a.weights[2]!=b.weights[2] ||
+        (legacy && !(fabs(legacy[i].distance-b.distance)<1.e-11))) atomicAdd(errors,1u);
 }
 }
 
 int main(int argc,char** argv) try {
-    if (argc!=4) throw std::invalid_argument("proximity_bench wing.vtu LEVEL STEPS");
+    const bool shared=argc==5 && std::string(argv[4])=="--shared";
+    if (argc!=4 && !shared) throw std::invalid_argument("proximity_bench wing.vtu LEVEL STEPS [--shared]");
     const int level=std::stoi(argv[2]),steps=std::stoi(argv[3]);
     if (level<3 || level>6 || steps<1) throw std::invalid_argument("invalid proximity benchmark");
     auto g=mesh::readVtu(argv[1]).geometry;
@@ -57,20 +82,31 @@ int main(int argc,char** argv) try {
     cfg.classifyZones=false;
     octree::AdaptiveMotion3D motion(cfg,g);
     const auto tree=motion.updateDevice({});
-    const auto n=tree.count*8;
+    const auto n=tree.count*(shared ? 27 : 8);
     gpu::DeviceArray<P> points(n),x,y(g.positions.size());
     x.upload(g.positions);
-    cloud<<<blocks(n),threads>>>(tree,points.data());
+    if (shared) repeated<<<blocks(n),threads>>>(tree,points.data());
+    else cloud<<<blocks(n),threads>>>(tree,points.data());
     gpu::check(cudaGetLastError(),"build sample cloud");
+    SharedSites3D sites;
+    double setup=0;
+    if (shared) {
+        gpu::check(cudaDeviceSynchronize(),"finish coordinates");
+        const auto start=std::chrono::steady_clock::now();
+        sites.reset({points.data(),n});
+        gpu::check(cudaDeviceSynchronize(),"finish site index");
+        setup=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    }
     gpu::DeviceArray<SurfaceSample3D> warm(n),cold(n);
-    gpu::DeviceArray<NearestResult> old(n);
+    gpu::DeviceArray<NearestResult> old(shared ? 0 : n);
     gpu::DeviceArray<int> hints(n);
     gpu::DeviceArray<unsigned> errors(1);
     hints.fillBytes(0xff);
     cudaEvent_t begin,end;
     gpu::check(cudaEventCreate(&begin),"create begin");
     gpu::check(cudaEventCreate(&end),"create end");
-    std::cout<<"step,queries,old_ms,full_ms,hint_ms,errors,record_bytes\n";
+    if (shared) std::cout<<"step,slots,unique,setup_ms,direct_ms,shared_ms,expand_ms,errors\n";
+    else std::cout<<"step,queries,old_ms,full_ms,hint_ms,errors,record_bytes\n";
     for (int i=0;i<=steps;++i) {
         const double t=i*.0004;
         bend<<<blocks(y.size()),threads>>>(x.data(),y.data(),y.size(),.3*sin(6.283185307179586*t));
@@ -78,12 +114,16 @@ int main(int argc,char** argv) try {
         const octree::VertexFrame3D f{{y.data(),y.size()},p,octree::VertexMemory::Device};
         auto wall=motion.poseVertices({&f,1});
         float time[3];
+        std::span<const SurfaceSample3D> unique;
         for (int j=0;j<3;++j) {
-            const int k=(i+j)%3;
+            const int k=shared ? (j==2 ? 2 : (i+j)%2) : (i+j)%3;
             gpu::check(cudaEventRecord(begin),"record begin");
-            if (k==0) reference<<<blocks(n),threads>>>(wall.bvh,points.data(),n,old.data());
-            if (k==1) querySurface(wall,{points.data(),n},{cold.data(),n});
-            if (k==2) querySurface(wall,{points.data(),n},{warm.data(),n},{},{hints.data(),n});
+            if (shared && k==1) unique=sites.query(wall);
+            else if (shared && k==2)
+                expand<<<blocks(n),threads>>>(n,sites.indices().data(),unique.data(),cold.data());
+            else if (k==0 && !shared) reference<<<blocks(n),threads>>>(wall.bvh,points.data(),n,old.data());
+            else if (k==1) querySurface(wall,{points.data(),n},{cold.data(),n});
+            else querySurface(wall,{points.data(),n},{warm.data(),n},{},{hints.data(),n});
             gpu::check(cudaGetLastError(),"launch proximity query");
             gpu::check(cudaEventRecord(end),"record end");
             gpu::check(cudaEventSynchronize(end),"measure proximity query");
@@ -93,7 +133,9 @@ int main(int argc,char** argv) try {
         compare<<<blocks(n),threads>>>(n,old.data(),cold.data(),warm.data(),errors.data());
         gpu::check(cudaGetLastError(),"check sample batch");
         const unsigned diff=errors.download()[0];
-        if (i) std::cout<<i<<','<<n<<','<<time[0]<<','<<time[1]<<','<<time[2]<<','<<diff<<','
+        if (i && shared) std::cout<<i<<','<<n<<','<<unique.size()<<','<<setup<<','<<time[0]<<','
+                                <<time[1]<<','<<time[2]<<','<<diff<<std::endl;
+        else if (i) std::cout<<i<<','<<n<<','<<time[0]<<','<<time[1]<<','<<time[2]<<','<<diff<<','
                         <<sizeof(SurfaceSample3D)<<std::endl;
         if (diff) throw std::runtime_error("cached, full or legacy nearest mismatch");
     }

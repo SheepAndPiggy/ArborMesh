@@ -88,7 +88,7 @@ void advance(octree::IbmMotion3D& motion, octree::Refinement3D& requests,
 1. `samples` 是设备上的 `{point, level, maxEdge}` 列表，按点所在的单元加密。内部边界取坐标较大的一侧，域上界取最后一个单元。若一次插值需要多个支撑点，应提交这些位置。指针借用至下次 `setPoints`，跨帧可以原位改值。传空 span 清除。
 2. `levels`、`sizes` 是旧叶序上的设备数组，可单独传入，非空时长度必须等于旧树叶数。调用后有效目标已在设备端按原叶的完整 Morton 区间保存，生产者可以换帧。每个区间内的所有后代都须满足该要求。调用 `clearLeafTargets()` 或传入两个空 span 清除。只在同一坐标系、根划分和 Morton 晶格上复用。移动窗口或周期平移须先由调用方统一坐标。
 3. `updateDevice(pose, requests)`、`updateBodies(poses, requests)` 和 `updateVertices(frames, requests)` 只对本次更新应用请求。未传请求时恢复原策略，允许额外细化的区域粗化。固定背景仅检查覆盖。需要维护自己的树时，可调用 `layout.update(tree, bvh, level, layers, requests)`。常用的单级旧叶要求和任意点需求可直接参与稀疏拆分传播，几何 CUT 仍只由物面决定。
-4. 对已建好的平衡 IBM 树可执行 `requests.apply(tree, maxLevel, wall, layers)` 补充细化。传入与当前 CUT 一致的 `surface::TriangleView3D`（无物面纯背景可省略），该操作不主动合并旧叶。如果拓扑发生变化，原有区域标签、邻接和覆盖映射失效，需重新获取。只诊断则用 `requests.assess(tree.deviceView(), maxLevel)`。
+4. 对已建好的平衡 IBM 树可执行 `requests.apply(tree, maxLevel, wall, layers)` 补充细化。传入与当前 CUT 一致的 `surface::TriangleView3D`（无物面纯背景可省略），该操作不主动合并旧叶。若原布局由静态几何尺寸场生成，可将同一物面的 `feature::SizeField` 作为第五个参数传入，继续检查新子单元。如果拓扑发生变化，原有区域标签、邻接和覆盖映射失效，需重新获取。只诊断则用 `requests.assess(tree.deviceView(), maxLevel)`。
 5. `setLeafBudget(n)` 为外部加密设置**最终叶数**上限。开启后用额外设备工作区暂存尝试结果，每次生成子单元之前检查包括平衡修复在内的数量。超限时整个附加加密回退到本帧的几何布局，不删减强制 CUT。基础布局本身已经超限时也会报告 `budgetExceeded`。这是叶数限制，不是显存字节硬限额。零关闭预算。
 
 `pointResults()` 按输入顺序返回设备 span，含当前叶号、边长、要求和实际层级。`leafResults()` 只含有效启用或数值非法的旧叶请求，按原顺序紧凑排列，`sourceIndex` 关联原叶，`actual` 是整个原区间里的最低层级。目标边长小于可表示值时，要求层级以晶格深度加一表示。修改输入或再次执行前须完成消费。
@@ -159,6 +159,30 @@ void sample(octree::IbmMotion3D& motion, std::span<const mesh::Vec3d> sites,
 查询将每个坐标夹在两个向外舍入的单精度端点之间，按盒间距离下界剪枝，候选比较使用双精度。极近时，足点舍入后可能与探针坐标相同。此时重新比较候选，通过原始坐标的有向体积及投影边判据区分贴面和微小间隙，并使用线性距离避免平方下溢。触发复核的阈值不改变物理查询半径。即使 `maxDistance=0`，薄壁另一侧的正距离也不能当作零。
 
 [高精度穷举回归](../tests/Proximity3DTest.cu)检查移动、错误提示、距离截断、多物体、极细三角形、斜面两侧的单个浮点间隔和坐标尺度。[采样基准](../tests/ProximityBench3D.cu)使用 `proximity_bench wing.vtu 5 30`，每个初始背景叶放置 8 个固定采样点，再让物面运动和弯曲，每帧对照旧距离查询、完整特征查询和带提示查询。
+
+## 重合位置只查一次
+
+当相邻单元在同一世界坐标各自保存独立数据时，可以让它们共享几何查询。用 `SharedSites3D` 保留原始槽位到独立坐标的索引。原有的单元编号、场值、积分权重和每个槽位的加密请求都无需合并。
+
+```cpp
+#include <ArborMesh3D.hpp>
+
+void buildSites(surface::SharedSites3D& sites, std::span<const mesh::Vec3d> coordinates) {
+    sites.reset(coordinates);
+}
+
+void sampleSites(surface::SharedSites3D& sites, surface::TriangleView3D wall,
+                 cudaStream_t stream) {
+    const auto hits = sites.query(wall, {}, stream);
+    const auto index = sites.indices();
+    // In a device kernel with pointers to both arrays, read hits[index[i]].
+}
+```
+
+- `reset` 读取设备坐标，在 GPU 上按首次出现的顺序编号。只在三个分量都完全相等时共享，正负零按数值相等处理，保留首次出现的表示。相距一个浮点间隔的点保持独立。非有限输入各自保留槽位，查询时返回无命中。哈希冲突需要逐分量比较。
+- 建索引时只回读一个计数。返回后可释放输入。`points()` 为独立设备坐标，`indices()` 长度等于输入数。坐标或排列发生变化时重建，物面独自运动则复用。传入空数组释放资源。
+- 每次 `query` 都在当前姿态复核上次的面号。结果在下一次查询或重建前有效，同一姿态的多个使用者可直接共用返回的设备数组。同一对象的多次查询须按流排序。不同物体过滤条件、不同查询半径应分别查询。需要逐点的独立物理状态时，只用索引读几何结果。
+- 输入本来没有重复时，直接调用 `querySurface`。用 `proximity_bench wing.vtu 6 30 --shared` 可在每个初始叶的 3×3×3 个位置比较独立槽位、共享查询和可选的完整展开。两条查询路径都使用上次面号提示。
 
 ## 按世界距离加密
 
