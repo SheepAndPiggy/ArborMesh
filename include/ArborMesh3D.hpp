@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DeviceMesh3D.hpp"
+#include "LeafMap3D.hpp"
 #include "SurfaceQueries3D.cuh"
 #include "SurfaceNormals3D.hpp"
 #include "SurfaceMap3D.hpp"
