@@ -71,14 +71,20 @@ void VertexMotion::addBody(const mesh::Geometry& wall, const mesh::Geometry* top
     }
 }
 
-void VertexMotion::load(std::span<const VertexFrame3D> frames, bool compare) {
+const mesh::Vec3d* VertexMotion::load(std::span<const VertexFrame3D> frames,bool compare,bool allowDirect) {
     if (frames.size()+1!=offsets_.size()) throw std::invalid_argument("one vertex array required per body");
     for (std::size_t i=0;i<frames.size();++i) {
         if (!frames[i].points.data() || frames[i].points.size()!=offsets_[i+1]-offsets_[i])
             throw std::invalid_argument("wrong wall vertex count on body "+std::to_string(i+1));
     }
-    if (triangles_.empty()) {
-        triangles_.upload(topology_);
+    if (allowDirect && !compare && frames.size()==1 && frames.front().memory==VertexMemory::Device) {
+        connectivity();
+        poses.assign(1,frames.front().pose);
+        previousValid_=false;
+        return frames.front().points.data();
+    }
+    if (starts_.empty()) {
+        connectivity();
         starts_.upload(offsets_);
         summary_.resizeDiscard(frames.size());
         poses.resize(frames.size());
@@ -111,5 +117,6 @@ void VertexMotion::load(std::span<const VertexFrame3D> frames, bool compare) {
             }
         }
     }
+    return nullptr;
 }
 } // namespace octree

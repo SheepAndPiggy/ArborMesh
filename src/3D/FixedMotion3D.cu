@@ -7,6 +7,7 @@
 #include "Refit.cuh"
 #include "InterfaceCells.cuh"
 #include "Refinement3D.hpp"
+#include "SurfaceNormals3D.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +20,13 @@ constexpr unsigned threads = 128;
 unsigned blocks(std::size_t n) { return (n+threads-1)/threads; }
 
 using namespace rigid;
+
+__global__ void validateVertices(const Vec3d* points,unsigned n,unsigned* invalid) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=n) return;
+    const auto p=points[i];
+    if (!isfinite(p.x) || !isfinite(p.y) || !isfinite(p.z)) atomicOr(invalid,4u);
+}
 
 // The fixed envelope is fine where the wall can be. Invert the search
 // on dense backgrounds. Any oversized range or nonuniform hit causes the
@@ -170,10 +178,7 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses) {
 }
 
 OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> frames) {
-    vertices_->load(frames,config_.sizing.has_value());
-    auto result=update(vertices_->poses,vertices_.get());
-    vertices_->accept();
-    return result;
+    return submit(frames,nullptr);
 }
 
 OcTreeDeviceView IbmMotion3D::updateDevice(const Pose3D& pose,Refinement3D& requests) {
@@ -186,14 +191,31 @@ OcTreeDeviceView IbmMotion3D::updateBodies(std::span<const Pose3D> poses,Refinem
 }
 
 OcTreeDeviceView IbmMotion3D::updateVertices(std::span<const VertexFrame3D> frames,Refinement3D& requests) {
-    vertices_->load(frames,config_.sizing.has_value());
-    auto result=update(vertices_->poses,vertices_.get(),&requests);
-    vertices_->accept();
+    return submit(frames,&requests);
+}
+
+OcTreeDeviceView IbmMotion3D::submit(std::span<const VertexFrame3D> frames,Refinement3D* requests) {
+    const auto* direct=vertices_->load(frames,config_.sizing.has_value(),!config_.classifyZones);
+    auto result=update(vertices_->poses,vertices_.get(),requests,direct);
+    if (!direct) vertices_->accept();
     return result;
 }
 
-OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion* vertices,
-                                    Refinement3D* requests) {
+surface::TriangleView3D IbmMotion3D::poseBodies(std::span<const Pose3D> poses,bool normals) {
+    vertices_->invalidate();
+    stage(poses,nullptr);
+    return surfaceView(normals);
+}
+
+surface::TriangleView3D IbmMotion3D::poseVertices(std::span<const VertexFrame3D> frames,bool normals) {
+    // An unmeshed pose must not become the intrinsic size-field cache key.
+    const auto* direct=vertices_->load(frames,false,true);
+    stage(vertices_->poses,vertices_.get(),direct);
+    return surfaceView(normals);
+}
+
+surface::LbvhView IbmMotion3D::stage(std::span<const Pose3D> poses,VertexMotion* vertices,
+                                   const Vec3d* direct) {
     const auto move = prepare(poses,bodies_,motions_);
     // Preserve the last valid grid on early rigid pose rejection. A
     // vertex update starts overwriting the posed wall from here on.
@@ -205,18 +227,34 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
     currentField_ = {};
     auto bvh = reference_.view();
     invalid_.fillBytes(0);
+    auto input=vertices ? vertices->view() : VertexView{};
+    if (direct) {
+        input.points=direct;
+        validateVertices<<<blocks(vertices->vertexCount()),threads>>>(direct,vertices->vertexCount(),
+                                                                     invalid_.data());
+        gpu::check(cudaGetLastError(),"validate borrowed device vertices");
+    }
     moveWall<<<blocks(bvh.triangleCount),threads>>>(bvh, move, config_.envelope, posed_.data(), invalid_.data(),
         poses.size()>1 ? motions_.data() : nullptr,owners_.data(),reference_.sortedTriangleIds().data(),
-        vertices ? vertices->view() : VertexView{});
+        input);
     gpu::check(cudaGetLastError(), "move IBM wall");
     bvh.triangles = posed_.data();
     bvh.boxes = boxes_.data();
     surface::refitTriangles(bvh, parents_.data(), arrivals_.data(), boxes_.data());
     const auto invalid=invalid_.download().front();
+    if (invalid&4) throw std::invalid_argument("non-finite moving vertex");
     if (invalid&1) throw std::invalid_argument("wall left motion envelope");
     if (invalid&2) throw std::invalid_argument("degenerate deformed IBM triangle");
     frameReady_=false;
     tree_.zonesValid_=false;
+    surfaceReady_=true;
+    ++geometryRevision_;
+    return bvh;
+}
+
+OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion* vertices,
+                                    Refinement3D* requests,const Vec3d* direct) {
+    const auto bvh=stage(poses,vertices,direct);
     if (sizing_) currentField_=sizing_->update(config_,tree_.grid(),reference_,bvh,owners_.data(),
                                               poses,parents_.data(),arrivals_.data(),
                                               vertices ? std::span<const unsigned>(vertices->changed)
@@ -244,8 +282,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
                 tree_.deviceFlags(),invalid_.data(),limit ? cutBits_.data() : nullptr);
             gpu::check(cudaGetLastError(),"update fixed IBM surface flags");
         }
-        frameReady_=surfaceReady_=true;
-        ++geometryRevision_;
+        frameReady_=true;
         return tree_.deviceView();
     }
     const auto graph=local_->build(tree_,config_,poses,!adaptive_,
@@ -284,8 +321,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses, VertexMotion
         gpu::check(cudaGetLastError(),"update IBM zones");
     }
     tree_.zonesValid_ = true;
-    frameReady_=surfaceReady_=true;
-    ++geometryRevision_;
+    frameReady_=true;
     return tree_.deviceView();
 }
 
@@ -294,7 +330,15 @@ surface::TriangleView3D IbmMotion3D::surfaceView() const {
     auto bvh=reference_.view();
     bvh.triangles=posed_.data();
     bvh.boxes=boxes_.data();
-    return {bvh,reference_.sortedTriangleIds().data(),owners_.data(),parents_.data(),geometryRevision_};
+    return {bvh,reference_.sortedTriangleIds().data(),owners_.data(),parents_.data(),geometryRevision_,
+            vertices_->connectivity(),vertices_->vertexCount(),unsigned(bodies_)};
+}
+
+surface::TriangleView3D IbmMotion3D::surfaceView(bool normals) const {
+    auto frame=surfaceView();
+    if (!normals) return frame;
+    if (!normals_) normals_=std::make_shared<surface::NormalCache3D>();
+    return normals_->orient(frame);
 }
 
 feature::SizeFieldView IbmMotion3D::sizeField() const {

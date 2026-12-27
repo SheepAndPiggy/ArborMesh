@@ -77,6 +77,8 @@ struct LbvhView {
     std::int32_t triangleCount = 0;
 };
 
+enum class Orientation3D : std::uint8_t { Unknown, Open, Closed, Inconsistent };
+
 // Device arrays in fixed LBVH order. inputIds maps sorted triangles to
 // the original concatenated input, bodyIds maps input to zero-based body
 // (null for a single body). Normals are optional and belong to this pose.
@@ -86,6 +88,12 @@ struct TriangleView3D {
     const unsigned* bodyIds = nullptr;
     const int* parents = nullptr;
     std::uint64_t revision = 0;
+    const mesh::Triangle* faces = nullptr; // input order, concatenated vertex indices
+    unsigned vertexCount = 0;
+    unsigned bodyCount = 1;
+    // Input face IDs across AB, BC, CA. -1 open, -2 inconsistent/nonmanifold.
+    const int* adjacent = nullptr;
+    Orientation3D orientation = Orientation3D::Unknown;
 };
 
 // Refit without reordering. Device storage: 2*n-1 parents (root -1),

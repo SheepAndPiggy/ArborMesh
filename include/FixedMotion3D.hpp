@@ -7,6 +7,7 @@
 #include <span>
 
 namespace mesh3d { struct DeviceMesh3D; }
+namespace surface { class NormalCache3D; }
 namespace octree {
 class LocalPartition;
 struct MotionSizing;
@@ -72,6 +73,12 @@ public:
     // Posed triangles and boxes in the same order used by refinement.
     // Borrowed until the next update attempt. No normals are computed.
     surface::TriangleView3D surfaceView() const;
+    // Opt in to current normals, pseudonormals and edge adjacency.
+    surface::TriangleView3D surfaceView(bool normals) const;
+    // Geometry-only advances invalidate the previous grid view. Capture
+    // its topology before using these on steps without remeshing.
+    surface::TriangleView3D poseBodies(std::span<const Pose3D> poses,bool normals=true);
+    surface::TriangleView3D poseVertices(std::span<const VertexFrame3D> frames,bool normals=true);
     const OcTreeData& tree() const;
     std::size_t partitionLeafCount() const;
     feature::SizeFieldView sizeField() const;
@@ -79,7 +86,10 @@ public:
 
 private:
     OcTreeDeviceView update(std::span<const Pose3D> poses, VertexMotion* vertices,
-                            Refinement3D* requests=nullptr);
+                            Refinement3D* requests=nullptr,const mesh::Vec3d* direct=nullptr);
+    OcTreeDeviceView submit(std::span<const VertexFrame3D> frames,Refinement3D* requests);
+    surface::LbvhView stage(std::span<const Pose3D> poses,VertexMotion* vertices,
+                            const mesh::Vec3d* direct=nullptr);
     MotionGrid3D config_;
     bool adaptive_;
     AdaptiveLayout3D layout_;
@@ -103,6 +113,7 @@ private:
     feature::SizeFieldView currentField_{};
     std::uint64_t geometryRevision_ = 0;
     bool frameReady_ = false, surfaceReady_ = false;
+    mutable std::shared_ptr<surface::NormalCache3D> normals_;
 };
 
 // Leaf IDs, levels and Morton codes stay fixed in this mode.

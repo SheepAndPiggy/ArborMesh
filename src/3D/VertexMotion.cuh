@@ -19,9 +19,16 @@ public:
         unsigned invalid, changed;
     };
     void addBody(const mesh::Geometry& wall, const mesh::Geometry* top = nullptr);
-    void load(std::span<const VertexFrame3D> frames, bool compare);
+    // A single device array can be consumed by the producer's next kernel
+    // without staging when bounds and previous coordinates aren't needed.
+    const mesh::Vec3d* load(std::span<const VertexFrame3D> frames,bool compare,bool allowDirect=false);
     void accept() { previousValid_ = true; }
     void invalidate() { previousValid_ = false; }
+    unsigned vertexCount() const { return offsets_.back(); }
+    const mesh::Triangle* connectivity() {
+        if (triangles_.empty()) triangles_.upload(topology_);
+        return triangles_.data();
+    }
     VertexView view(const unsigned* map = nullptr) const {
         return {points_.data(),triangles_.data(),map};
     }

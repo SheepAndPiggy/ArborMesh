@@ -106,3 +106,25 @@ void advance(octree::IbmMotion3D& motion, octree::Refinement3D& requests,
 单独批量查找使用 `octree::locatePoints(tree, devicePoints, deviceLeafIds, hints, stream)`。可不传上次叶号和流，结果与提示允许共用同一缓冲区，仅在当前 Morton 区间仍包含该点时复用提示。越界或非有限坐标返回 UINT32_MAX。对 OverSet 完整树返回挖孔前的叶号，需由 `DeviceMesh3D::cellId` 映射至活动单元。
 
 [回归](../tests/Refinement3DTest.cu)同时检查精确预算、粗细界面和跨层区间。[双翼对照](../tests/RefinementBench3D.cu)使用与 `twin_motion3d` 一样的刚体输入。运行 `refinement_bench DIR 7 0 32768` 逐帧对照后置加密，第三个参数改为 3 可在一个预热周期后测量三个周期。
+
+## 只推进几何、共用运动层次树
+
+当应用只希望更新物面而暂不更新网格时，先保留上一帧自有的拓扑或调用 `IbmSnapshot3D::capture`。再对同一个 IBM 运动对象调用以下任一入口。
+
+- `motion.poseBodies(poses, normals)`，输入一组绝对刚体姿态。
+- `motion.poseVertices(frames, normals)`，输入各物体当前顶点和可选刚体变换。
+- 正常重划网格时仍用 `motion.updateVertices(frames)` 或 `updateBodies`，之后取 `motion.surfaceView(true)`。同一帧无需再次调用 pose。
+
+前两项返回 `surface::TriangleView3D`，默认 normals=true。只更新几何会让旧网格、分区、尺寸场视图失效，下一次正常更新后恢复。几何帧不能代替尺寸缓存的已验证参考帧。顶点输入为单物体设备数组且无需分区和几何尺寸缓存时，直接从输入读取顶点。现有多物体、主机输入和需要保存历史坐标的路径仍使用自有工作区。所有入口都验证输入点有限性和运动包络。
+
+`surfaceView()` 无参数时不计算法向。`surfaceView(true)` 在同一姿态首次请求时，按当前双精度顶点计算有向面法向、角度加权顶点伪法向和边伪法向。第一次需在设备上索引连接，相同拓扑后续帧复用索引。坐标重合但编号不同的顶点不会跨物体焊接。
+
+| 视图字段 | 顺序和单位 |
+|---|---|
+| faces[i] | 原始输入面 i 对应的三个顶点编号。顶点和面分别按输入物体顺序拼接 |
+| adjacent[3*i+e] | 原始面 i 的 AB、BC、CA 三边相邻的原始面号。−1 是开放边，−2 是非流形或绕序不一致 |
+| bvh.normals[t] | 排序面 t 的单位法向 |
+| bvh.pseudoNormals[t] | 按 `TriangleFeature` 枚举取伪法向，使用前按需归一化。注意枚举中边的顺序为 AB、AC、BC |
+| orientation | Unknown 未检查，Open 有开放边，Closed 每条边有两个反向半边，Inconsistent 存在异常边 |
+
+Closed 仅证明上述边配对，不保证朝外、无自交或物体间无重叠。若需要内外符号，输入应是无自交、封闭且朝外的物面。开放片可进行距离、局部侧向及线段查询。外部已经维护姿态和排序时，也可为每个固定的 faces 与 inputIds 数组建立一个 `surface::NormalCache3D`，调用 `orient(frame)`。输入拓扑和排序映射须保持不变，revision 设置为零时强制重算。见[连接与变形回归](../tests/SurfaceFrame3DTest.cu)。
