@@ -134,3 +134,26 @@ Closed 仅证明上述边配对，不保证朝外、无自交或物体间无重�
 `surface::anySegmentHit(frame, a, b, tMin)` 与检查 `firstSegmentHit(...).triangle >= 0` 使用相同区间与共享特征规则。只要发现一个有效交点就停止。可直接传 `surface::anySegmentHit(bvh, a, b, tMin, parents)`。最后一个参数非空时沿父索引回溯，无需维护遍历栈；为空时使用有界栈。不应通过此接口决定穿越顺序。需要跳过第一个交点时用 `firstSegmentHit` 取命中参数并再次查询。
 
 两种查询都对包围盒做向外舍入的区间筛选。若已能证明下界以后的整段都在平面同侧，就无需精确计算起点自交。剩余情况仍检查双精度几何，包括近掠、共享边和顶点。`visibility_bench wing.vtu` 在四组各 141,161 条射线上逐条比较两种查询，再用 CUDA 事件计时。输入使用 `examples/pitch3d.py` 生成的参考翼，内部按 0.4 缩放。该微基准使用按三角面排序的采样云，只覆盖几何查询。
+
+## 设备最近特征与批量采样
+
+```cpp
+#include <ArborMesh3D.hpp>
+
+void sample(octree::IbmMotion3D& motion, std::span<const mesh::Vec3d> sites,
+            std::span<surface::SurfaceSample3D> results, std::span<int> hints) {
+    surface::QueryOptions3D options;
+    options.maxDistance = 0.1;  // world units
+    options.tieDistance = 1.e-12;
+    surface::querySurface(motion.surfaceView(true), sites, results, options, hints);
+}
+```
+
+设备数组等长，hints 可省略。缓存每点占 4 字节，首次将其填为 −1。每次查询都重新验证当前三角片，再用该距离作为搜索上界。缓存只影响访问顺序，即使点或物体换序也不会跳过更近的候选。调用接受可选末参数 CUDA 流，跨流使用需遵守前述事件约定。只需少数字段时，可在自己的 CUDA 内核中直接调用 `surface::closestSurface(frame, xyz, options, hint)`，xyz 为 double[3]，避免写回完整结果数组。
+
+- 默认搜索所有物体，`options.body` 可指定从零开始的物体编号。`maxDistance` 是包含等号的距离上限，默认不截断。无命中或非有限查询点返回 triangle=-1、inputId=UINT32_MAX、distance=正无穷。有限半径下的无命中不提供内外结论。
+- `triangle` 为本帧排序面号，`inputId`、`bodyId` 为原始面号和所属物体。缺少映射时排序号就是原始面号。最小距离平方相等时取较小的原始面号。`alternative` 为有效半径内另一个距离差不超过 tieDistance 的排序面号，无并列为 −1。并列可能来自同一个几何特征的多片三角形。改变容差不改变胜出面。
+- `feature` 使用 TriangleFeature，`weights` 顺序为 A、B、C，`point` 是当前世界坐标足点。`normal` 为单位特征伪法向，`faceNormal` 为面法向。缺少法向时相应向量为零。`distance` 非负，`sign` 为法向侧 +1、另一侧 −1，面上或未提供方向时为 0。仅封闭、一致朝外实体可将侧向解释为内外。开放片与并列点的物理处理由应用决定。
+- 静态几何可传 `surface::TriangleView3D{data.view(),data.sortedTriangleIds().data()}`。外部自建视图须保证 BVH 有效、面排列是完整置换、bodyIds 按原始面号索引。已知方向的动态外部层次树也可直接使用。
+
+[高精度穷举回归](../tests/Proximity3DTest.cu)检查移动、错误提示、距离截断、多物体、极细三角形和坐标尺度。[采样基准](../tests/ProximityBench3D.cu)使用 `proximity_bench wing.vtu 5 30`，每个初始背景叶放置 8 个固定采样点，再让物面运动和弯曲，每帧对照旧距离查询、完整特征查询和带提示查询。

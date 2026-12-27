@@ -91,6 +91,7 @@ if(BUILD_TESTING)
     arbormesh_executable(pitch3d tests/Pitch3D.cpp)
     arbormesh_executable(refinement_bench tests/RefinementBench3D.cu)
     arbormesh_executable(visibility_bench tests/VisibilityBench3D.cu)
+    arbormesh_executable(proximity_bench tests/ProximityBench3D.cu)
     arbormesh_executable(motion_field3d_test tests/MotionField3D.cu)
     add_test(NAME motion_field3d_test COMMAND motion_field3d_test)
     arbormesh_executable(pitch_overset3d tests/PitchOverset3D.cpp)
@@ -138,6 +139,7 @@ if(BUILD_TESTING)
         segment_hit3d_test:tests/SegmentHit3DTest.cu
         refinement3d_test:tests/Refinement3DTest.cu
         surface_frame3d_test:tests/SurfaceFrame3DTest.cu
+        proximity3d_test:tests/Proximity3DTest.cu
         wall_extension_test:tests/WallExtensionTest.cu
         overset_test:tests/OversetTest.cu
         overset_coverage_test:tests/OversetCoverageTest.cu

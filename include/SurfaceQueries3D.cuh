@@ -1,5 +1,6 @@
 #pragma once
 #include "SurfaceData.hpp"
+#include "SurfaceProximity3D.cuh"
 
 #ifdef __CUDACC__
 #include <math_constants.h>
