@@ -92,6 +92,83 @@ void holesAndValidation() {
     for (int i = 0; i < 3; ++i) require(std::abs(reverseValues[i] - values[i]) < 1e-12, "winding affects distance");
 }
 
+void geometryQueries() {
+    using namespace mesh2d;
+    const auto close=[](double a,double b) { return std::abs(a-b)<1.e-12; };
+    const auto same=[&](Vec2 a,Vec2 b) { return close(a.x,b.x) && close(a.y,b.y); };
+    for (const double offset : {0.,1.e6}) {
+        const double gap=1.e-8;
+        Geometry narrow{{{{offset,0},{offset+1,0},{offset+1,1},{offset,1}},
+                         {{offset+1+gap,0},{offset+2,0},{offset+2,1},{offset+1+gap,1}}}};
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto q=SurfaceData(narrow).queryGeometry({{offset+1+.25*gap,.5},{offset+1+.75*gap,.5}});
+            require(q[0].distance>0 && q[1].distance>0 && same(q[0].normal,{1,0}) &&
+                    same(q[1].normal,{-1,0}),"narrow gap normal crossed a wall");
+            for (auto& ring : narrow.loops) std::reverse(ring.begin(),ring.end());
+        }
+    }
+
+    // The two ends of this edge have different three-point curvatures.
+    Geometry unequal{{{{0,0},{2,0},{2,1},{0,1},{0,.5}}}};
+    const double ka=2/std::hypot(2.,.5), kb=2/std::sqrt(5.);
+    for (int pass = 0; pass < 2; ++pass) {
+        SurfaceData wall(unequal);
+        const auto q=wall.queryGeometry({{.2,-.1},{1.6,-.1},{2,0}});
+        require(same(q[0].closest,{.2,0}) && same(q[0].normal,{0,-1}) &&
+                close(q[0].curvature,.9*ka+.1*kb) && close(q[1].curvature,.2*ka+.8*kb) &&
+                close(q[2].curvature,kb),"curvature depends on edge winding or endpoint");
+        require(same(q[0].corner,{0,0}) && close(q[0].cornerDistance,std::hypot(.2,.1)) &&
+                same(q[0].cornerNormal1+q[0].cornerNormal2,{-1,-1}),"convex corner geometry");
+        require(wall.queryGeometry({}).empty(),"nonempty geometry result for empty input");
+        rejects([&] { wall.queryGeometry({{NAN,0}}); },"accepted nonfinite probe");
+        std::reverse(unequal.loops[0].begin(),unequal.loops[0].end());
+    }
+
+    Geometry nested{{{{0,0},{8,0},{8,8},{0,8}},{{1,1},{7,1},{7,7},{1,7}},
+                      {{3,3},{5,3},{5,5},{3,5}}}};
+    for (int pass = 0; pass < 2; ++pass) {
+        SurfaceData wall(nested);
+        std::vector<Vec2> points={{-.1,2},{1.1,4},{2.9,4},{4,4},{.9,1.1}};
+        const auto q=wall.queryGeometry(points);
+        require(same(q[0].normal,{-1,0}) && same(q[1].normal,{1,0}) && same(q[2].normal,{-1,0}),
+                "nested ring normals");
+        require(q[1].distance>0 && q[3].distance<0 && same(q[4].corner,{0,0}),
+                "concave hole corner accepted");
+        const auto second=wall.queryGeometry(points);
+        const auto d=wall.signedDistances(points);
+        for (std::size_t i=0;i<points.size();++i)
+            require(close(q[i].distance,d[i]) && second[i].segment==q[i].segment &&
+                    same(q[i].normal,second[i].normal),"inconsistent repeated geometry query");
+        for (auto& ring:nested.loops) std::reverse(ring.begin(),ring.end());
+    }
+    // More than one batch, with enough corners to exercise spatial pruning.
+    Geometry islands;
+    for (int i=0; i<32; ++i) {
+        double x = 3*i;
+        islands.loops.push_back({{x,0},{x+1,0},{x+1,1},{x,1}});
+    }
+    SurfaceData walls(islands);
+    std::vector<Vec2> probes(65539);
+    for (std::size_t i=0; i<probes.size(); ++i)
+        probes[i] = {double((i*13)%32)*3 + .25, -double(1+i%11)/16};
+    const auto result = walls.queryGeometry(probes);
+    require(result.size() == probes.size(), "incomplete geometry batch");
+    for (std::size_t i=0; i<result.size(); ++i) {
+        const auto& q = result[i];
+        const auto p = probes[i];
+        require(close(q.distance,-p.y) && same(q.closest,{p.x,0}) &&
+                same(q.corner,{p.x-.25,0}) && close(q.cornerDistance,std::hypot(.25,p.y)),
+                "geometry result order or nearest corner");
+    }
+
+    for (double size : {1.e-170,1.e160}) {
+        SurfaceData wall({{{{0,0},{size,0},{size,size},{0,size}}}});
+        const auto q=wall.queryGeometry({{.25*size,-.125*size}}).front();
+        require(close(q.curvature*size,std::sqrt(2.)) && same(q.normal,{0,-1}) &&
+                close(q.cornerDistance/size,std::hypot(.25,.125)),"scaled geometry sample");
+    }
+}
+
 void parallelGap() {
     mesh2d::Geometry geometry{{{{-1, -1}, {-0.01, -1}, {-0.01, 1}, {-1, 1}},
                               {{0.01, -1}, {1, -1}, {1, 1}, {0.01, 1}}}};
@@ -309,6 +386,7 @@ void fieldAndBvhOracle() {
     std::uniform_real_distribution<double> random(0, 1);
     for (int i = 0; i < 500; ++i) points.push_back({random(rng), random(rng)});
     const auto values = surface.signedDistances(points);
+    const auto samples = surface.queryGeometry(points);
     for (std::size_t i = 0; i < points.size(); ++i) {
         double best = 2;
         int parity = 0;
@@ -320,6 +398,13 @@ void fieldAndBvhOracle() {
             }
         }
         require(std::abs(values[i] - (parity ? -best : best)) < 1e-12, "BVH differs from exhaustive distance");
+        const auto& q = samples[i];
+        require(std::abs(q.distance-values[i])<1.e-12 &&
+                std::abs(mesh2d::length(q.closest-points[i])-best)<1.e-12 &&
+                std::abs(mesh2d::length(q.normal)-1)<1.e-12 &&
+                std::abs(q.curvature-1./.14)<1.e-10 &&
+                q.segment>=0 && q.segment<surface.view().count && std::isinf(q.cornerDistance),
+                "circle geometry sample");
     }
     mesh2d::SizeFieldOptions options;
     options.gradation = 1.3;
@@ -383,6 +468,7 @@ void fieldAndBvhOracle() {
 int main() {
     try {
         holesAndValidation();
+        geometryQueries();
         parallelGap();
         extremeScaleDistances();
         localMedialClassification();

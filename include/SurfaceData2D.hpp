@@ -2,6 +2,7 @@
 #include "DeviceArray.hpp"
 #include "Geometry2D.hpp"
 #include "MedialContact.hpp"
+#include <memory>
 namespace mesh2d {
 struct SurfaceView {
     const Segment* segments = nullptr;
@@ -10,13 +11,25 @@ struct SurfaceView {
     const int* right = nullptr;
     int count = 0;
 };
+struct GeometrySample {
+    double distance = 0;
+    Vec2 closest, normal; // nearest point and segment normal toward positive distance
+    int segment = -1; // index in view().segments (Morton order)
+    double curvature = 0; // unsigned, interpolated endpoint curvatures
+    double cornerDistance = 0; // infinity if no convex turn of at least 45 degrees
+    Vec2 corner, cornerNormal1, cornerNormal2;
+};
 class SurfaceData {
 public:
     explicit SurfaceData(const Geometry& geometry);
     SurfaceView view() const noexcept;
     const std::vector<Segment>& hostSegments() const noexcept { return host_; }
     std::vector<double> signedDistances(const std::vector<Vec2>& points) const;
+    // Preserves input order. Reuses geometry metadata and bounded GPU scratch across batches.
+    std::vector<GeometrySample> queryGeometry(const std::vector<Vec2>& points) const;
 private:
+    struct QueryCache;
+    std::shared_ptr<QueryCache> queries_;
     std::vector<Segment> host_;
     gpu::DeviceArray<Segment> segments_;
     gpu::DeviceArray<Box> boxes_;
