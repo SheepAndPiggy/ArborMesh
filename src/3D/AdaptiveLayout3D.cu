@@ -308,8 +308,9 @@ void AdaptiveLayout3D::updateImpl(OcTreeData& tree,surface::LbvhView bvh,Level l
         tree.flags_.swap(tree.nextFlags_);
         tree.zonesValid_ = false;
         tree.state_.fillBytes(0);
+        const bool retained=preserveInput(tree);
         if (layers > 2) tree.refineLayerView(bvh,layers);
-        else previous_ = offsets;
+        else if (!retained) previous_ = offsets;
         return;
     }
 }

@@ -264,7 +264,7 @@ struct Motion3D::State {
         surface::refitBoxes(*index,bounds.data(),volume.parents.data(),volume.arrivals.data(),volume.boxes.data());
         auto volumes = index->view();
         volumes.boxes = volume.boxes.data();
-        if (transitions) transitions->begin(tree.deviceView(),adaptive && (grid.sizing || grid.layers>2));
+        if (transitions) transitions->begin(layout,tree.deviceView(),adaptive && (grid.sizing || grid.layers>2));
         if (adaptive) layout.update(tree,bvh,grid.level,grid.layers);
         if (grid.sizing) {
             auto wall = physical.view();

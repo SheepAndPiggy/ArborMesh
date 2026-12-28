@@ -834,6 +834,7 @@ void AdaptiveLayout3D::fitField(OcTreeData& tree, const feature::SizeFieldView& 
         checkLaunch("compact size-field layout");
         tree.codes_.swap(tree.nextCodes_);
         tree.levels_.swap(tree.nextLevels_);
+        preserveInput(tree);
         tree.state_.resizeDiscard(n);
     }
     // OverSet starts from its protected wall/Top layout. Only add the

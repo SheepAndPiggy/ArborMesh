@@ -274,7 +274,7 @@ OcTreeDeviceView IbmMotion3D::update(std::span<const Pose3D> poses,VertexMotion*
                                               poses,parents_.data(),arrivals_.data(),
                                               vertices ? std::span<const unsigned>(vertices->changed)
                                                        : std::span<const unsigned>{});
-    if (leafMap_) leafMap_->begin(tree_.deviceView(),adaptive_ && (sizing_ || config_.layers>2 ||
+    if (leafMap_) leafMap_->begin(layout_,tree_.deviceView(),adaptive_ && (sizing_ || config_.layers>2 ||
         (requests && requests->needsSecondPass(config_.layers))));
     if (adaptive_) {
         neighborsValid_=false;

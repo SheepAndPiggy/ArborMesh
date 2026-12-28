@@ -23,6 +23,17 @@ public:
     const std::uint64_t* previousStarts() const noexcept { return previous_; }
 
 private:
+    friend class MotionLeafMap;
+    // A later split would overwrite the just-retired input. Its old
+    // emission offsets are dead on all such paths. Swap storage once,
+    // before any further balancing, without a device copy.
+    bool retainInput_=false;
+    bool preserveInput(OcTreeData& tree) {
+        if (!retainInput_) return false;
+        tree.nextCodes_.swap(tree.offsets_);
+        retainInput_=false;
+        return true;
+    }
     void updateImpl(OcTreeData& tree, surface::LbvhView bvh, Level level, unsigned layers,
                     Refinement3D* requests);
     const std::uint64_t* previous_ = nullptr;

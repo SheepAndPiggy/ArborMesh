@@ -9,18 +9,12 @@ namespace octree {
 // buffer before final balance, so preserve the starts only for those paths.
 class MotionLeafMap {
 public:
-    void begin(OcTreeDeviceView old,bool preserve) {
+    void begin(AdaptiveLayout3D& layout,OcTreeDeviceView old,bool preserve) {
         view_={};
         previous_={};
         if (published_) previous_={old.codes,nullptr,nullptr,nullptr,old.count,old.grid};
         published_=false;
-        saved_=preserve;
-        if (previous_.count && preserve) {
-            keys_.resizeDiscard(old.count);
-            gpu::check(cudaMemcpyAsync(keys_.data(),old.codes,keys_.size()*sizeof(MortonCode),
-                                       cudaMemcpyDeviceToDevice),"preserve multi-pass leaf starts");
-            previous_.codes=keys_.data();
-        }
+        layout.retainInput_=previous_.count && preserve;
     }
 
     void publish(OcTreeData& tree,bool adaptive,const AdaptiveLayout3D& layout);
@@ -29,8 +23,7 @@ public:
 private:
     mesh3d::LeafMapView3D view_{};
     OcTreeDeviceView previous_{};
-    gpu::DeviceArray<MortonCode> keys_;
-    bool published_=false, saved_=false;
+    bool published_=false;
 };
 
 } // namespace octree

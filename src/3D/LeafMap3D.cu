@@ -106,7 +106,8 @@ void octree::MotionLeafMap::publish(OcTreeData& tree,bool adaptive,const Adaptiv
     if (previous_.count) {
         if (!adaptive) view_=mesh3d::LeafMapView3D::identity(tree.leafCount());
         else {
-            if (!saved_ && !layout.previousStarts())
+            if (layout.retainInput_ || previous_.codes!=(layout.previousStarts()
+                    ? tree.nextCodes_.data() : tree.offsets_.data()))
                 throw std::logic_error("old leaf storage is no longer available");
             // Must run after the last use of the local graph and donor search.
             // Both the old work queue and the union-find labels are scratch
