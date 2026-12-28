@@ -48,7 +48,8 @@ IBM 调用 `motion.updateDevice(pose)` 即可。多个独立姿态传给 `update
 | `level(i)` | 背景层级，近壁单元为 0。 |
 | `region(i)`、`blockId(i)` | IBM 的 0、1、2 对应流体、CUT、封闭区域，块号为 0。OverSet 的 1、2、3 对应外部背景、Top 背景、近壁体。块号从 1 开始，外部为 0。 |
 | `adjacent(i,f)` | 返回 0–4 个实际相邻单元及反面的编号。六面体局部面顺序 z−、y−、x+、y+、x−、z+。四面体顺序沿用输入体的 Foundation 编号。跨层时按剩余切向坐标轴由小到大编码象限，先出现的轴占低位。 |
-| `boundary` | Interior、Domain、Wall、Top、Hole、Mixed 分别表示内部、域边界、近壁物面、近壁顶面、被挖除的邻面和部分被挖除的粗面。IBM 的 CUT 通过区域值判断。 |
+| `boundary` | Interior、Domain、Periodic、Wall、Top、Hole、Mixed 分别表示内部、物理域边界、周期面、近壁物面、近壁顶面、被挖除的邻面和部分被挖除的粗面。缺少邻接时为 Unavailable。IBM 的 CUT 通过区域值判断。 |
+| `shift`、`coarseQuadrant` | 将相邻单元移到查询侧时，沿对应坐标轴加上 shift。对面更粗时，coarseQuadrant 表示本面在对面上的象限。参见[逐轴周期与叶映射](periodic-3d.md)。 |
 | `donors(i,f)` | 对应接收面的只读连接行，长度为 0 时不访问指针。混合面两侧都应检查供体行，不可仅根据边界类型推断。 |
 | `view.receivers`、`view.linkOffsets`、`view.links` | 使用 CSR 行偏移直接按接收面遍历，行数为 `view.receiverCount`。偏移为 64 位。只有请求供体时才存在。 |
 | `hasSizing()`、`hasDonors()` | 先检查可选数据是否可用。仅在需要完整几何尺寸时访问 `sizing.at(p)`。 |

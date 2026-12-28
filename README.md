@@ -298,6 +298,22 @@ IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式�
 
 三维尺寸查询、子单元生成及 OverSet 供体采样和壁面归属优化自动生效。参见[双翼独立运动与弯扭变形的 L5–L8 对照](docs/motion-hotspots-3d.md)，其中分别列出每步更新、全体单元中心尺寸查询、峰值显存和结果校验。
 
+## 三维逐轴周期边界与新旧叶映射
+
+三维 IBM 和 OverSet 的静态、固定背景或自适应背景均可选用 `--periodic x`、`--periodic yz`、`--periodic xyz` 等组合。两端按平移配对，跨面层级差不超过 1，粗面可对应四个细面。默认各轴均为物理边界。
+
+```bash
+python3 -B examples/flexible_wings.py periodic-wings --modes
+./build/arbormesh3d --surface periodic-wings/wing.vtu --surface periodic-wings/wing.vtu \
+  --body-motion periodic-wings/rigid.txt --deform periodic-wings/deform.txt --adaptive-motion \
+  --domain -1 -1 -1 2 1 1 --root .5 .5 .5 --level 6 --seed -.9 -.9 -.9 \
+  --cut-layers 2 --periodic xyz --leaf-map --export-every 8 --out periodic-wings/frames
+```
+
+- `--periodic` 生成静态 `<前缀>_periodic.csv` 或运动 `frame_N_periodic.csv`，每行表示一片真实配对区域。保留完整背景叶号、活动单元号、两侧面号、象限与周期长度。DMH 和 Foundation VTU 仍保留两侧独立边界，周期配对需读取配套表。
+- `--leaf-map` 单独用于运动序列，从第二个保存帧起生成 `frame_N_map.csv`。上例中的 `frame_8_map.csv` 对应第 0 帧和第 8 帧。只需映射时可省略 `--periodic`。
+- GPU 调用方设置 `MotionGrid3D::periodic` 和 `trackLeafMap`，通过 `adjacent()`、`PeriodicPairs3D` 和 `leafMap()` 读取。周期拓扑不自动复制越界物体或施加物理边界条件。详见[完整接口、编号与文件格式](docs/periodic-3d.md)及[双翼验证和性能对照](docs/periodic-validation-3d.md)。
+
 ## 三维 GPU 网格访问
 
 在三维 IBM 或 OverSet 运动对象更新完成后调用 `deviceMesh()`。CUDA 内核可直接按组合 VTU 的单元编号读取顶点、区域、跨层邻居、几何尺寸及按接收面组织的供体连接。无需先生成 VTU 或 DMH。参见[设备视图和可编译的 CUDA 示例](docs/device-mesh-3d.md)以及[双翼独立运动算例](docs/motion-fields-3d.md#复现双翼试算)。

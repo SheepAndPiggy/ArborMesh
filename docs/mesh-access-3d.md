@@ -29,7 +29,9 @@ void firstFrame(const mesh::Geometry& reference, const mesh::Vec3d* devicePoints
 
 ## 独立构造邻接和持有快照
 
-从同一个 `OcTreeDeviceView` 调用 `octree::indexFaces(tree, buffer)` 可填充 `gpu::DeviceArray<unsigned>`。每个面只保存一个锚点，按 −x、+x、−y、+y、−z、+z 排列，地址是 `direction * count + leaf`。域边界锚点指向自身。需要四个子面时可直接调用 `mesh3d::ibmMesh(tree, buffer)`，再在设备上调用 `adjacent`。输入应为完整、已满足面 2:1 平衡的 IBM 树。缓冲区与原树需同时存活。已有物体网格优先用 `motion.deviceMesh()` 复用其邻接。
+从同一个 `OcTreeDeviceView` 调用 `octree::indexFaces(tree, buffer)` 可填充 `gpu::DeviceArray<unsigned>`。每个面只保存一个锚点，按 −x、+x、−y、+y、−z、+z 排列，地址是 `direction * count + leaf`。物理域边界锚点指向自身，周期面指向对侧，也可能自配对。需要四个子面时可直接调用 `mesh3d::ibmMesh(tree, buffer)`，再在设备上调用 `adjacent`。输入应为完整、已满足面 2:1 平衡的 IBM 树。缓冲区与原树需同时存活。已有物体网格优先用 `motion.deviceMesh()` 复用其邻接。
+
+可启用 [逐轴周期、跨面平衡和新旧叶映射](periodic-3d.md)。只需知道新旧单元的对应区间时，启用 `MotionGrid3D::trackLeafMap` 并在更新成功后读取 `motion.leafMap()`，无需额外保存含分区标签的完整快照。
 
 当应用需要跨越生产者的下一次更新保存上一帧树时，可以调用 `mesh3d::IbmSnapshot3D::capture(tree)`。返回的三个版本号在该快照内有意义。
 
@@ -105,7 +107,7 @@ void advance(octree::IbmMotion3D& motion, octree::Refinement3D& requests,
 
 `requests.stats()` 可选回读未满足的点数和区间数。融合更新时 initialLeaves 为上次发布的输入树大小，后置加密时为本轮几何树大小。带尺寸场的动网格会保留原几何场，并在加密后修复平衡和 CUT 邻层。`SizeFieldView::at` 仍描述几何场，不包含离散的外部请求。
 
-单独批量查找使用 `octree::locatePoints(tree, devicePoints, deviceLeafIds, hints, stream)`。可不传上次叶号和流，结果与提示允许共用同一缓冲区，仅在当前 Morton 区间仍包含该点时复用提示。越界或非有限坐标返回 UINT32_MAX。对 OverSet 完整树返回挖孔前的叶号，需由 `DeviceMesh3D::cellId` 映射至活动单元。
+单独批量查找使用 `octree::locatePoints(tree, devicePoints, deviceLeafIds, hints, stream)`。可不传上次叶号和流，结果与提示允许共用同一缓冲区，仅在当前 Morton 区间仍包含该点时复用提示。周期轴越界时回绕，物理轴越界或非有限坐标返回 UINT32_MAX。对 OverSet 完整树返回挖孔前的叶号，需由 `DeviceMesh3D::cellId` 映射至活动单元。
 
 [回归](../tests/Refinement3DTest.cu)同时检查精确预算、粗细界面和跨层区间。[双翼对照](../tests/RefinementBench3D.cu)使用与 `twin_motion3d` 一样的刚体输入。运行 `refinement_bench DIR 7 0 32768` 逐帧对照后置加密，第三个参数改为 3 可在一个预热周期后测量三个周期。
 
