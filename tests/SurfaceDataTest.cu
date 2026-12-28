@@ -22,11 +22,12 @@ __global__ void queryBvh(
     surface::LbvhView bvh,
     const surface::BoxD* boxes,
     int count,
-    std::uint8_t* hits
+    std::uint8_t* hits,
+    int root = 0
 ) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
-        hits[i] = surface::boxIntersectsSurface(bvh, boxes[i]) ? 1 : 0;
+        hits[i] = surface::boxIntersectsSurface(bvh, boxes[i], root) ? 1 : 0;
     }
 }
 
@@ -183,6 +184,38 @@ void testClosedContact() {
         {{{0,0,0},{0,0,0}},{{std::nextafter(0.,1.),0,0},{.5,0,0}}},{1,0});
 }
 
+// Deliberately deeper than a generated Morton tree. All boxes overlap,
+// so the right spine exhausts the traversal stack even for a miss.
+void testDeepSubtree() {
+    constexpr int n = surface::kLbvhStackSize + 12, base = n - 1;
+    std::vector<int> left(base), right(base);
+    for (int i = 0; i < base; ++i) {
+        left[i] = base + i;
+        right[i] = i + 1 == base ? base + i + 1 : i + 1;
+    }
+    gpu::DeviceArray<int> l, r;
+    l.upload(left);
+    r.upload(right);
+    gpu::DeviceArray<surface::BoxF> boxes;
+    boxes.upload(std::vector<surface::BoxF>(2*n-1, {{0,0,0},{1,1,1}}));
+    std::vector<surface::TriangleD> triangles(n, {{{0,0,0},{1,0,0},{0,1,0}}});
+    triangles.front() = {{{0,0,.25},{1,0,.25},{0,1,.25}}};
+    triangles.back() = {{{0,0,.75},{1,0,.75},{0,1,.75}}};
+    gpu::DeviceArray<surface::TriangleD> faces;
+    faces.upload(triangles);
+    const surface::LbvhView tree{boxes.data(),l.data(),r.data(),faces.data(),nullptr,nullptr,n};
+    gpu::DeviceArray<surface::BoxD> points;
+    points.upload({{{.25,.25,.25},{.25,.25,.25}},{{.25,.25,.75},{.25,.25,.75}},
+                   {{.25,.25,.5},{.25,.25,.5}}});
+    gpu::DeviceArray<std::uint8_t> hits(3);
+    for (int root : {0, 1}) {
+        queryBvh<<<1,32>>>(tree,points.data(),3,hits.data(),root);
+        gpu::check(cudaGetLastError(),"deep subtree traversal");
+        check(hits.download()==std::vector<std::uint8_t>{std::uint8_t(!root),1,0},
+              "deep traversal missed a triangle or escaped the requested subtree");
+    }
+}
+
 void testDegenerateSizes() {
     surface::SurfaceData none(mesh::Geometry{});
     check(none.empty() && none.nodeCount() == 0, "empty surface is wrong");
@@ -207,6 +240,7 @@ int main() {
     try {
         testTriangleBoxPredicate();
         testClosedContact();
+        testDeepSubtree();
         testDegenerateSizes();
         for (const std::size_t size : {2u, 3u, 17u, 1000u, 50000u}) {
             surface::SurfaceData data(randomSoup(size, static_cast<unsigned>(size)));

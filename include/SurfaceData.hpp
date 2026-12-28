@@ -362,6 +362,15 @@ __device__ inline int groupRoot(LbvhView tree, unsigned first, unsigned last) {
     return node;
 }
 
+// Keep the exact predicate's expansion arrays and divergent control flow
+// out of the traversal loop. Both the walk and the fallback test the same
+// closed triangle, including edge and vertex contact.
+namespace overlap_detail {
+static __device__ __noinline__ bool leafHit(const TriangleD& triangle, const BoxD& box) {
+    return triangleIntersectsBox(triangle, box);
+}
+}
+
 // Returns true when any surface triangle shares a point with the box.
 __device__ inline bool boxIntersectsSurface(const LbvhView& bvh, const BoxD& box, int root=0) {
     const std::int32_t n = bvh.triangleCount;
@@ -371,22 +380,32 @@ __device__ inline bool boxIntersectsSurface(const LbvhView& bvh, const BoxD& box
     const BoxF query = toBoxF(box);
     const std::int32_t leafBase = n - 1;
 
+    // Visit the right child directly. Only its deferred sibling needs
+    // storage, avoiding a push followed by an immediate pop of that slot.
     std::int32_t stack[kLbvhStackSize];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0) {
-        const std::int32_t node = stack[--top];
-        if (!overlaps(bvh.boxes[node], query)) {
-            continue;
-        }
-        if (node >= leafBase) {
-            if (triangleIntersectsBox(bvh.triangles[node - leafBase], box)) {
-                return true;
+    int top = 0, node = root;
+    for (unsigned visits = 0; visits < 2u * unsigned(n) - 1; ++visits) {
+        if (overlaps(bvh.boxes[node], query)) {
+            if (node < leafBase) {
+                if (top >= kLbvhStackSize) break;
+                stack[top++] = bvh.left[node];
+                node = bvh.right[node];
+                continue;
             }
-            continue;
+            if (overlap_detail::leafHit(bvh.triangles[node - leafBase], box)) return true;
         }
-        stack[top++] = bvh.left[node];
-        stack[top++] = bvh.right[node];
+        if (!top) return false;
+        node = stack[--top];
+    }
+
+    // Never truncate an overlap query. LBVH subtrees cover contiguous
+    // leaves. Restrict the fallback to the requested wall or Top group.
+    int first = root, last = root;
+    while (first < leafBase) first = bvh.left[first];
+    while (last < leafBase) last = bvh.right[last];
+    for (int i = first; i <= last; ++i) {
+        if (overlaps(bvh.boxes[i], query) &&
+            overlap_detail::leafHit(bvh.triangles[i - leafBase], box)) return true;
     }
     return false;
 }
