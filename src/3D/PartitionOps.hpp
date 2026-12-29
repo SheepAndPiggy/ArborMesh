@@ -1,0 +1,107 @@
+#pragma once
+#include "Partition3D.hpp"
+#include <array>
+
+namespace octree::partition {
+
+struct Range {
+    MortonCode first,last;
+    OCTREE_HD bool owns(MortonCode key) const {return first<=key && key<=last;}
+};
+
+struct Roots {
+    std::vector<MortonCode> codes;
+    unsigned cut;
+    Range ranges[2];
+};
+Roots divide(const GridGeometry& grid);
+
+// Probe a point on the other side of a face. A whole root belongs to one
+// rank, so all quadrants across a face have the same destination.
+OCTREE_HD MortonCode probe(const GridGeometry& grid,const unsigned u[3],unsigned h,
+                          unsigned dir,unsigned q=0) {
+    const int a=dir/2;
+    unsigned p[]={u[0],u[1],u[2]};
+    p[a]=dir&1 ? p[a]+h : p[a]-1;
+    if (!grid.wrapIndex(p[a],grid.unitCount[a],a)) return UINT64_MAX;
+    if (q&1) p[a==0 ? 1:0]+=h/2;
+    if (q&2) p[a==2 ? 1:2]+=h/2;
+    return morton::encode(p[0],p[1],p[2]);
+}
+
+// Only probes outside the dyadic parent can force a coarser leaf to split.
+// CUTs also constrain the three corresponding edges, including wrapped edges.
+OCTREE_HD MortonCode edgeProbe(const GridGeometry& g,const unsigned u[3],unsigned h,int a) {
+    const int b=(a+1)%3;
+    unsigned p[]={u[0],u[1],u[2]};
+    p[a]=u[a]&h ? u[a]+h : u[a]-1;
+    p[b]=u[b]&h ? u[b]+h : u[b]-1;
+    if (!g.wrapIndex(p[a],g.unitCount[a],a) || !g.wrapIndex(p[b],g.unitCount[b],b)) return UINT64_MAX;
+    return morton::encode(p[0],p[1],p[2]);
+}
+
+OCTREE_HD bool exportLeaf(OcTreeDeviceView t,Range peer,unsigned i) {
+    unsigned u[3];
+    morton::decode(t.codes[i],u[0],u[1],u[2]);
+    const auto h=cellUnits(t.grid,t.levels[i]), mask=unitsPerRoot(t.grid)-1;
+    for (int a=0;a<3;++a) {
+        if (!(u[a]&mask) && peer.owns(probe(t.grid,u,h,2*a))) return true;
+        if (!((u[a]+h)&mask) && peer.owns(probe(t.grid,u,h,2*a+1))) return true;
+    }
+    if (t.flags[i]&LeafSurface)
+        for (int a=0;a<3;++a) if (peer.owns(edgeProbe(t.grid,u,h,a))) return true;
+    return false;
+}
+
+OCTREE_HD unsigned locate(OcTreeDeviceView t,Range local,MortonCode p) {
+    if (!local.owns(p)) return UINT32_MAX;
+    unsigned lo=0,hi=t.count;
+    while (lo<hi) {
+        unsigned mid=lo+(hi-lo)/2;
+        if (t.codes[mid]<=p) lo=mid+1;
+        else hi=mid;
+    }
+    return lo-1;
+}
+
+OCTREE_HD void request(OcTreeDeviceView t,Range local,MortonCode p,Level level,
+                       bool cut,bool edge,unsigned* bits) {
+    const auto j=locate(t,local,p);
+    if (j==UINT32_MAX || t.levels[j]>=level) return;
+    if ((!edge && t.levels[j]+1<level) || (cut && !(t.flags[j]&LeafSurface))) {
+#ifdef __CUDA_ARCH__
+        atomicOr(&bits[j/32],1u<<(j%32));
+#else
+        bits[j/32] |= 1u<<(j%32);
+#endif
+    }
+}
+
+OCTREE_HD void mark(OcTreeDeviceView t,Range local,MortonCode code,Level level,
+                    std::uint8_t flags,unsigned* bits) {
+    if (level==kBaseLevel) return;
+    unsigned u[3];
+    morton::decode(code,u[0],u[1],u[2]);
+    const auto h=cellUnits(t.grid,level);
+    const bool cut=flags&LeafSurface;
+    for (int a=0;a<3;++a) {
+        auto key=probe(t.grid,u,h,2*a+unsigned((u[a]&h)!=0));
+        request(t,local,key,level,cut,false,bits);
+        if (cut) request(t,local,edgeProbe(t.grid,u,h,a),level,true,true,bits);
+    }
+}
+
+// Host reconciliation stores only interface leaves, local component IDs on
+// that interface, and seed labels. Interior leaves stay on their devices.
+struct Border {
+    std::vector<HaloLeaf3D> leaves;
+    std::vector<unsigned> labels,seeds;
+};
+struct Stitch {
+    std::vector<InterfaceFace3D> faces;
+    std::vector<unsigned> fluidLabels;
+};
+std::array<Stitch,2> stitch(const GridGeometry& grid,const Range (&ranges)[2],
+                            std::array<Border,2>& border);
+
+} // namespace octree::partition
