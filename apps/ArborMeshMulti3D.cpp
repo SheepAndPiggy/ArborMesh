@@ -37,13 +37,19 @@ extern "C" cudaError_t __wrap_cudaMalloc(void** p,std::size_t bytes) {
     return result;
 }
 extern "C" cudaError_t __wrap_cudaFree(void* p) {
-    std::lock_guard guard(lock);
+    // cudaFree can wait for pending work. Do not block allocations on
+    // another GPU while this device is synchronizing.
+    decltype(allocations)::node_type allocation;
+    if (p) {
+        std::lock_guard guard(lock);
+        allocation=allocations.extract(p);
+    }
     const auto result=__real_cudaFree(p);
-    if (result==cudaSuccess && p) {
-        if (auto it=allocations.find(p);it!=allocations.end()) {
-            usage[it->second.first].live-=it->second.second;
-            allocations.erase(it);
-        }
+    if (allocation) {
+        std::lock_guard guard(lock);
+        const auto [device,bytes]=allocation.mapped();
+        if (result==cudaSuccess) usage[device].live-=bytes;
+        else allocations.insert(std::move(allocation));
     }
     return result;
 }
