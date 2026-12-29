@@ -78,7 +78,7 @@ struct Options {
     std::vector<int> devices;
     std::string surface,out,motion,deform;
     std::vector<std::string> others;
-    bool independent=false,changes=false;
+    bool independent=false,changes=false,automaticWindow=false;
     mesh::Vec3d pivot{},axis{0,0,1};
     unsigned every=1;
     octree::Domain domain{};
@@ -143,6 +143,11 @@ Options parse(int argc,char** argv) {
         else if (key=="--window-roots") {
             if (o.window) throw std::invalid_argument("select one root window");
             auto& box=o.window.emplace();
+            if (i+1<argc && std::string_view(argv[i+1])=="auto") {
+                ++i;
+                o.automaticWindow=true;
+                continue;
+            }
             for (auto& begin:box.begin) number(begin);
             for (auto& end:box.end) number(end);
         }
@@ -219,10 +224,6 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
     if (poses.times.empty()) throw std::invalid_argument("empty multi-GPU trajectory");
     std::optional<motion_io::Collection> series;
     const std::filesystem::path dir(o.out);
-    if (!dir.empty()) {
-        if (!std::filesystem::create_directory(dir)) throw std::invalid_argument("use a new motion directory");
-        series.emplace(dir/"motion.pvd");
-    }
     std::unique_ptr<octree::MultiGpuIbm3D> mesh;
     std::unique_ptr<octree::WindowIbm3D> window;
     octree::WindowChanges3D changes;
@@ -235,8 +236,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             wall.triangles.push_back({base+t.v0,base+t.v1,base+t.v2});
         wall.positions.resize(wall.positions.size()+body->positions.size());
     }
-    for (std::size_t i=0;i<poses.times.size();++i) {
-        const auto begin=Clock::now();
+    auto pose=[&](std::size_t i) {
         auto dest=wall.positions.begin();
         for (std::size_t b=0;b<bodies.size();++b) {
             mesh::Geometry posed;
@@ -248,9 +248,33 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             if (!(p.x>o.domain.min.x && p.x<o.domain.max.x && p.y>o.domain.min.y &&
                   p.y<o.domain.max.y && p.z>o.domain.min.z && p.z<o.domain.max.z))
                 throw std::invalid_argument("moving wall outside domain at frame "+std::to_string(i));
-        if (o.window) {
+    };
+    auto selected=o.window;
+    if (o.automaticWindow) {
+        const auto start=Clock::now();
+        pose(0);
+        const auto first=wall;
+        octree::MotionBounds3D bounds;
+        for (std::size_t i=1;i<poses.times.size();++i) {
+            pose(i);
+            bounds.include(first,wall);
+        }
+        const auto grid=octree::OcTreeData::describeGrid(o.domain,size,false,axes);
+        selected=bounds.select(grid,o.level,o.policy);
+        std::cout<<"window_roots="<<selected->begin[0]<<','<<selected->begin[1]<<','<<selected->begin[2]
+                 <<','<<selected->end[0]<<','<<selected->end[1]<<','<<selected->end[2]
+                 <<" window_scan_s="<<elapsed(start)<<'\n';
+    }
+    if (!dir.empty()) {
+        if (!std::filesystem::create_directory(dir)) throw std::invalid_argument("use a new motion directory");
+        series.emplace(dir/"motion.pvd");
+    }
+    for (std::size_t i=0;i<poses.times.size();++i) {
+        const auto begin=Clock::now();
+        pose(i);
+        if (selected) {
             if (!window) window=std::make_unique<octree::WindowIbm3D>(
-                o.devices,o.domain,size,wall,o.level,o.seeds,*o.window,axes,o.policy);
+                o.devices,o.domain,size,wall,o.level,o.seeds,*selected,axes,o.policy);
             else if (o.changes) window->updateGeometry(wall,changes);
             else window->updateGeometry(wall);
         } else if (!mesh) mesh=std::make_unique<octree::MultiGpuIbm3D>(
@@ -427,7 +451,8 @@ int main(int argc,char** argv) {
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
                        "  [--motion poses.txt [--pivot x y z] [--axis x y z] | --body-motion poses.txt]\n"
                        "  [--surface another.vtu ...] [--deform frames.txt] [--export-every N]\n"
-                       "  [--window-roots i0 j0 k0 i1 j1 k1 [--changes]] (motion only, zero-based, upper end excluded)\n"
+                       "  [--window-roots auto | --window-roots i0 j0 k0 i1 j1 k1] [--changes]\n"
+                       "  Window indices are zero-based with the upper end excluded. Auto reads the trajectory twice.\n"
                        "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";
             return 0;

@@ -12,6 +12,14 @@ using gpu::check;
 using partition::Subdomain;
 using Mesh=std::unique_ptr<MultiGpuIbm3D>;
 
+double influence(const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options,unsigned axis) {
+    if (!options.sizing) return 0.;
+    const auto bulk=grid.maxRootSize();
+    const auto radius=(bulk-std::ldexp(bulk,1-int(level)))/(options.sizing->gradation-1);
+    const auto scale=std::abs(grid.origin[axis])+std::abs(grid.upper[axis])+bulk+radius;
+    return radius ? radius+1.e-12*scale : 0.;
+}
+
 struct DeviceGuard {
     int id;
     DeviceGuard() {check(cudaGetDevice(&id),"read current device for window");}
@@ -191,6 +199,44 @@ void addSetup(MultiGpuIbmStats& s,const MultiGpuIbmStats& b) {
 }
 } // namespace
 
+void MotionBounds3D::include(const mesh::Geometry& before,const mesh::Geometry& after) {
+    const auto bounds=partition::changedBounds(before,after,false);
+    if (bounds.before.lo[0]>bounds.before.hi[0]) return;
+    if (!sweep_) sweep_=bounds.before;
+    for (unsigned a=0;a<3;++a) {
+        sweep_->lo[a]=std::min({sweep_->lo[a],bounds.before.lo[a],bounds.after.lo[a]});
+        sweep_->hi[a]=std::max({sweep_->hi[a],bounds.before.hi[a],bounds.after.hi[a]});
+    }
+}
+
+RootWindow3D MotionBounds3D::select(const GridGeometry& grid,Level level,
+                                    const MultiGpuIbmOptions& options) const {
+    if (grid.overset || !level || level>grid.unitLevel)
+        throw std::invalid_argument("motion bounds require an IBM lattice and valid level");
+    RootWindow3D box{},full{{0,0,0},{grid.rootCount[0],grid.rootCount[1],grid.rootCount[2]}};
+    if (!sweep_) return full;
+    for (unsigned a=0;a<3;++a) {
+        // Allow a whole root for the seam and half a root for the
+        // transition to L2. A broader size field needs more space.
+        const double distance=std::max(1.5*grid.rootSize[a],influence(grid,level,options,a));
+        auto firstPlane=[&](double x,bool strict) {
+            unsigned lo=0,hi=grid.rootCount[a];
+            while (lo<hi) {
+                const auto mid=lo+(hi-lo)/2;
+                const auto p=worldCoordinate(grid,a,mid*unitsPerRoot(grid));
+                if (p<x || (strict && p==x)) lo=mid+1;
+                else hi=mid;
+            }
+            return lo;
+        };
+        const auto lower=firstPlane(sweep_->lo[a]-distance,false);
+        box.end[a]=firstPlane(sweep_->hi[a]+distance,true);
+        if (lower<=1 || box.end[a]>=grid.rootCount[a]) return full;
+        box.begin[a]=lower-1;
+    }
+    return box;
+}
+
 struct WindowIbm3D::State {
     std::vector<int> devices;
     Domain domain;
@@ -230,10 +276,6 @@ struct WindowIbm3D::State {
 
     bool prepare(const mesh::Geometry& wall) {
         const auto h=unitsPerRoot(grid);
-        const auto bulk=grid.maxRootSize();
-        const double radius=options.sizing ?
-            (bulk-std::ldexp(bulk,1-int(level)))/(options.sizing->gradation-1) : 0.;
-        if (!(radius>=0 && std::isfinite(radius))) return false;
         std::uint64_t inside=1,outside=1;
         for (int a=0;a<3;++a) {
             if (!window.begin[a] || window.end[a]==grid.rootCount[a] || window.end[a]-window.begin[a]<3)
@@ -241,8 +283,8 @@ struct WindowIbm3D::State {
             inside*=window.end[a]-window.begin[a];
             outside*=grid.rootCount[a];
             // Strict separation by the largest possible influence radius.
-            const auto scale=std::abs(grid.origin[a])+std::abs(grid.upper[a])+bulk+radius;
-            const auto margin=radius ? radius+1.e-12*scale : 0.;
+            const auto margin=influence(grid,level,options,a);
+            if (!(margin>=0 && std::isfinite(margin))) return false;
             interior.lo[a]=worldCoordinate(grid,a,window.begin[a]*h)+margin;
             interior.hi[a]=worldCoordinate(grid,a,window.end[a]*h)-margin;
             if (!(interior.lo[a]<interior.hi[a])) return false;

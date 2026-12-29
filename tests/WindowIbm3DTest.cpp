@@ -227,6 +227,32 @@ mesh::Geometry combine(mesh::Geometry wall,const mesh::Geometry& other) {
     return wall;
 }
 
+void checkBounds(const mesh::Geometry& small,const mesh::Geometry& far) {
+    const auto grid=OcTreeData::describeGrid({{-4,-4,-4},{12,8,8}},{1,1,1},false,PeriodicAxes::Z);
+    const auto wall=combine(small,far);
+    MotionBounds3D bounds;
+    bounds.include(wall,wall);
+    auto checkBox=[&](const MultiGpuIbmOptions& policy,RootWindow3D expected) {
+        const auto b=bounds.select(grid,9,policy);
+        check(b.begin==expected.begin && b.end==expected.end,"motion envelope selected wrong roots");
+    };
+    const RootWindow3D full{{0,0,0},{16,12,12}};
+    checkBox({},full);
+    auto posed=wall;
+    for (unsigned i=0;i<small.positions.size();++i) posed.positions[i].x+=.1;
+    bounds.include(wall,posed);
+    bounds.include(wall,wall); // closed trajectory
+    checkBox({},{{2,2,2},{6,6,6}});
+    MultiGpuIbmOptions policy;
+    policy.sizing.emplace();
+    checkBox(policy,full);
+    policy.sizing->gradation=1.5;
+    checkBox(policy,{{1,1,1},{7,7,7}});
+    for (unsigned i=0;i<small.positions.size();++i) posed.positions[i].x-=2.;
+    bounds.include(wall,posed);
+    checkBox({},full);
+}
+
 struct Test {
     Domain domain{{-4,-4,-4},{12,8,8}};
     mesh::Vec3d spacing{1,1,1};
@@ -318,6 +344,7 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
          Level level,bool featureSize) {
     mesh::Geometry small=mesh::SurfaceMesh((dir/"moving.vtu").string()).geometry();
     mesh::Geometry far=mesh::SurfaceMesh((dir/(scale+".vtu")).string()).geometry();
+    checkBounds(small,far);
     const mesh::Geometry* bodies[]={&small,&far};
     motion_io::VertexSequence frames(dir/"move.txt",bodies);
     Test t;
@@ -472,6 +499,13 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
 
 int main(int argc,char** argv) {
     try {
+        if (argc==3 && std::string_view(argv[2])=="--bounds-only") {
+            const std::filesystem::path dir(argv[1]);
+            checkBounds(mesh::SurfaceMesh((dir/"moving.vtu").string()).geometry(),
+                        mesh::SurfaceMesh((dir/"100m.vtu").string()).geometry());
+            std::cout<<"CPU trajectory bounds passed\n";
+            return 0;
+        }
         check(argc>=2 && argc<=5 && (argc!=5 || std::string_view(argv[4])=="--feature-size"),
               "usage: window_ibm_test input-directory [scale [level [--feature-size]]]");
         int n;

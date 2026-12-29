@@ -3,6 +3,16 @@
 
 namespace octree {
 
+// Accumulate pairs from a known trajectory without retaining the frames.
+// The result is a candidate. WindowIbm3D still validates both guard layers.
+class MotionBounds3D {
+public:
+    void include(const mesh::Geometry& before,const mesh::Geometry& after);
+    RootWindow3D select(const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options={}) const;
+private:
+    std::optional<surface::BoxD> sweep_;
+};
+
 // A face between the two regions. Every row has a reverse row in the
 // opposite region, including on the same device. The coarser leaf, or
 // positive direction on an equal pair, owns the patch. 4 is a whole face.

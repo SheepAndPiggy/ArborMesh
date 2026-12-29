@@ -446,18 +446,20 @@ cmake --build build -j 2 --target arbormesh_multi3d
 
 ### 物体只在局部运动
 
-使用 `--window-roots i0 j0 k0 i1 j1 k1` 指定运动范围。按 `--root-count` 的三个方向从 0 开始编号，包含前三个下标，排除后三个。例如下面的 X 方向包含第 1 至 8 个下标。让运动物体和种子点分别留在窗口内外，窗口边缘与物体、计算域边界之间都留出空白。可将设备列表替换为 `--device 0` 做单卡运行，单卡时去掉 `--predict-load` 和 `--rebalance`。
+使用 `--window-roots auto` 自动选择运动范围。程序会预读一次完整轨迹，打印所选的六个下标 `window_roots` 和预读耗时 `window_scan_s`。使用逐帧变形文件时会读取两遍文件。可将设备列表替换为 `--device 0` 做单卡运行，单卡时去掉 `--predict-load` 和 `--rebalance`。
 
 ```bash
 ./build/arbormesh_multi3d --devices 2 0 1 \
   --surface examples/wall.vtu --surface examples/wall.vtu \
   --body-motion examples/two-bodies.txt --domain -5 -4 -4 5 4 4 \
-  --root-count 10 8 8 --window-roots 1 1 1 9 7 7 \
+  --root-count 10 8 8 --window-roots auto \
   --level 5 --seed -4.6 -3.6 -3.6 --periodic xz \
   --predict-load --rebalance --inline-vtu --out results/window
 ```
 
-打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。可追加 `--feature-size --stable-contacts`，使用尺寸场时建议给窗口留出更宽的余量。如果物体越过窗口、边缘过密或窗口外的目标尺寸受到影响，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
+打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。可追加 `--feature-size --stable-contacts`。如果物体越过窗口、边缘过密或窗口外的目标尺寸受到影响，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
+
+已知范围时，可把上例中的 `--window-roots auto` 换为 `--window-roots 1 2 2 9 6 6`，省去预读。按 X、Y、Z 从 0 开始编号，包含前三个下标，排除后三个。让运动物体和种子点分别留在窗口内外，窗口边缘与物体、计算域边界之间都留出空白。使用尺寸场时建议留出更宽的余量。
 
 在窗口命令中追加 `--changes` 可统计每步新增叶 `added`、删除叶 `removed` 和保留叶中的标记或区域变化 `relabeled`。`moved_triangles` 是坐标发生变化的输入三角面数。`full_change=1` 表示本帧需要读取完整布局，不能把该行的增删零值理解为没有变化。统计会计入更新时间，需要单独测建网速度时请省略此选项。
 
