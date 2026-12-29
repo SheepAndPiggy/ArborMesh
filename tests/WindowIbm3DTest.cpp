@@ -146,9 +146,12 @@ struct Test {
         const auto& stats=mesh->stats();
         std::cout<<"frame="<<stats.frame<<" regions="<<mesh->regionCount();
         check(mesh->regionCount()==(local ? 2u : 1u),"unexpected regional fallback");
-        if (!hold && !policy.sizing)
+        if (!stats.layoutHeld && !policy.sizing)
             check(stats.directBalance && stats.balanceWrites<=stats.classifiedLeaves,
                   "direct balance did not emit the layout in one pass");
+        if (stats.layoutHeld)
+            check(!stats.assembledLeaves && !stats.classifiedLeaves && !stats.balanceVisits &&
+                  !stats.balanceWrites && !stats.waveBytes,"unchanged layout was rebuilt");
         if (policy.sizing) check(!stats.directBalance,"size field requires coupled balance");
         if (local) {
             for (unsigned r=0;r<devices.size();++r) {
@@ -159,7 +162,7 @@ struct Test {
                       v.flags==old.flags && v.zones==old.zones && v.ghosts==old.ghosts &&
                       v.faces==old.faces && v.offsets==old.offsets,"background was replaced");
             }
-            if (!hold && stats.frame>1) {
+            if (!stats.layoutHeld && stats.frame>1) {
                 std::uint64_t expected=0;
                 for (unsigned r=0;r<devices.size();++r) expected+=mesh->region(1).view(r).count;
                 check(expected==stats.classifiedLeaves,"global labeling reached background");
@@ -213,6 +216,25 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     }
     if (level) return;
     auto wall=combine(small,far);
+    Test tiny;
+    tiny.policy.predict=tiny.policy.rebalance=true;
+    tiny.step(devices,wall,true);
+    const auto base=tiny.mesh->region(1).view(0);
+    const auto oldLinks=tiny.mesh->boundary(0,0);
+    auto inCell=wall;
+    for (unsigned i=0;i<8;++i) inCell.positions[i].x+=1.e-9;
+    tiny.step(devices,inCell,true);
+    const auto now=tiny.mesh->region(1).view(0);
+    check(tiny.mesh->stats().layoutHeld && !tiny.mesh->stats().held &&
+          tiny.mesh->stats().reusedLeaves==tiny.previous.codes.size() &&
+          base.codes==now.codes && base.levels==now.levels && base.flags==now.flags &&
+          base.zones==now.zones && base.faces==now.faces && base.ghosts==now.ghosts &&
+          base.offsets==now.offsets && oldLinks.data==tiny.mesh->boundary(0,0).data,
+          "subcell motion replaced published data");
+    tiny.step(devices,inCell,true,true);
+    for (unsigned i=0;i<8;++i) inCell.positions[i].x+=.09;
+    tiny.step(devices,inCell,true);
+    check(!tiny.mesh->stats().layoutHeld,"missed a real split after a subcell move");
     t.step(devices,wall,true,true);
     auto invalid=wall;
     invalid.triangles.front().v0=12;

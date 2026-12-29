@@ -28,10 +28,11 @@ def inputs(folder, template, cycles):
     with (folder/'flex.disp').open('x') as out:
         for sy in signs[1::3]:
             print(.026, 0, .071+.019*sy, file=out)
-    with (folder/'move.txt').open('x') as out:
-        print('@mode flex.disp -', file=out)
-        for i in range(1 + 8*(cycles+1)):
-            print(i, math.sin((i%8)*math.pi/4), file=out)
+    for file, amplitude in [('move.txt', 1.), ('tiny.txt', 1.e-6)]:
+        with (folder/file).open('x') as out:
+            print('@mode flex.disp -', file=out)
+            for i in range(1 + 8*(cycles+1)):
+                print(i, amplitude*math.sin((i%8)*math.pi/4), file=out)
     # Drive examples/wall.vtu through two abrupt size reductions to
     # distinguish live arrays from memory retained by the allocator.
     with (folder/'dilate.disp').open('x') as out:
@@ -75,6 +76,7 @@ def main():
     p.add_argument('--wall', type=Path, default=Path('examples/wall.vtu'))
     p.add_argument('--cycles', type=int, default=3)
     p.add_argument('--summary', action='store_true', help='read *.log in folder and print measured frames')
+    p.add_argument('--constant-layout', action='store_true', help='expect the small-amplitude series')
     args = p.parse_args()
     if args.cycles <= 0:
         p.error('need at least one measured cycle')
@@ -86,8 +88,13 @@ def main():
     for path in sorted(args.folder.glob('*.log')):
         rows = samples(path, args.cycles)
         delta = [int(row['leaves'])-int(rows[0]['leaves']) for row in rows]
-        if not any(delta) or (signature is not None and delta != signature):
+        if any(delta)==args.constant_layout or (signature is not None and delta != signature):
             raise ValueError(f'different local changes in {path}')
+        if args.constant_layout and 'layout_held' in rows[0]:
+            for row in rows:
+                counters = ('assembled','balance_visits','balance_writes','classified','halo_bytes')
+                if row['layout_held']!='1' or any(int(row[k]) for k in counters):
+                    raise ValueError(f'rebuilt a constant layout in {path}')
         signature = delta
         if writer is None:
             writer = csv.DictWriter(sys.stdout, fieldnames=rows[0], lineterminator='\n')

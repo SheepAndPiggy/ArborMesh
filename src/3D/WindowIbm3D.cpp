@@ -215,6 +215,13 @@ struct WindowIbm3D::State {
         Mesh next;
         try {next=build(wall,inner,active.get());}
         catch (const partition::ExteriorFieldChanged&) {return false;}
+        if (next->stats().layoutHeld) {
+            stats=next->stats();
+            stats.rootCount+=background->stats().rootCount;
+            stats.reusedLeaves+=background->stats().classifiedLeaves;
+            active=std::move(next);
+            return true;
+        }
         if (!certify(inner,zone)) return false;
         auto pairs=std::make_unique<Links>(devices);
         const auto start=Clock::now();
@@ -246,6 +253,7 @@ struct WindowIbm3D::State {
                 stats={};
                 stats.workspace=std::move(memory);
                 stats.held=true;
+                stats.layoutHeld=true;
                 held=true;
                 stats.rootCount=roots;
                 stats.reusedLeaves=retained;

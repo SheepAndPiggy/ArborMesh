@@ -141,6 +141,14 @@ void compactBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,unsi
     }
 }
 
+__global__ void comparePrimary(OcTreeDeviceView fresh,unsigned first,unsigned count,
+                               const MortonCode* codes,const Level* levels,const std::uint8_t* flags,
+                               unsigned* different) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<count && (fresh.codes[first+i]!=codes[i] || fresh.levels[first+i]!=levels[i] ||
+                    fresh.flags[first+i]!=flags[i])) atomicExch(different,1u);
+}
+
 __global__ void markSplits(OcTreeDeviceView t,Range range,const HaloLeaf3D* remote,
                            unsigned n,unsigned* bits) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -374,14 +382,15 @@ public:
 
 struct MultiGpuIbm3D::State {
     std::vector<int> devices;
-    std::vector<std::unique_ptr<Part>> parts;
+    std::vector<std::shared_ptr<Part>> parts;
     std::vector<std::uint64_t> offsets;
     MultiGpuIbmStats stats;
     std::unique_ptr<FrameHistory> history;
     std::unique_ptr<Workers> workers;
 
     explicit State(const std::vector<int>& ids):devices(ids),parts(ids.size()),offsets(ids.size()+1) {}
-    ~State() {
+    ~State() {release();}
+    void release() noexcept {
         workers.reset();
         int previous;
         const bool restore=cudaGetDevice(&previous)==cudaSuccess;
@@ -487,7 +496,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     }
     s.workers=std::make_unique<Workers>(ranks);
     for (unsigned r=0;r<ranks;++r) {
-        s.parts[r]=std::make_unique<Part>();
+        s.parts[r]=std::make_shared<Part>();
         if (prior) s.parts[r]->workspace=previous->parts[r]->workspace;
     }
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
@@ -563,13 +572,21 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         t.flags_.resizeDiscard(t.leafCount());
         t.flags_.fillBytes(0);
     });
+    struct Refit {
+        std::vector<unsigned> offsets;
+        std::size_t total=0;
+        bool same=false;
+    };
+    std::vector<Refit> refits(prior && !options.sizing ? ranks : 0);
     if (!options.sizing) s.run(stats.refine,[&](unsigned r,Part& p) {
         auto& t=p.tree;
         if (t.leafCount()) t.refineToSurface(p.geometry,level);
         p.geometry={};
         if (!prior) return;
         const auto first=plan.first[r],end=plan.first[r+1];
-        std::vector<unsigned> offsets(end-first+1);
+        auto& refit=refits[r];
+        auto& offsets=refit.offsets;
+        offsets.resize(end-first+1);
         if (t.leafCount()) {
             t.nextCodes_.upload(plan.codes.data()+first,end-first);
             t.front_.resizeDiscard(end-first);
@@ -579,11 +596,51 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                              cudaMemcpyDeviceToHost),"read compact root offsets");
             offsets.back()=unsigned(t.leafCount());
         }
-        std::size_t total=0;
+        bool match=first==prior->plan.first[r] && end==prior->plan.first[r+1];
         for (auto i=first;i<end;++i) {
             weights[i]=dirty[i] ? offsets[i-first+1]-offsets[i-first] : prior->prefix[i+1]-prior->prefix[i];
-            total+=weights[i];
+            match &= weights[i]==prior->prefix[i+1]-prior->prefix[i];
+            refit.total+=weights[i];
         }
+        if (!match) return;
+        refit.same=true;
+        if (!t.leafCount()) return;
+        p.bits.resizeDiscard(1);
+        p.bits.fillBytes(0);
+        const auto& old=*previous->parts[r]->primary;
+        for (auto i=first;i<end;) {
+            if (!dirty[i]) {++i;continue;}
+            auto j=i+1;
+            while (j<end && dirty[j]) ++j;
+            const auto from=prior->prefix[i]-prior->prefix[first];
+            const auto n=offsets[j-first]-offsets[i-first];
+            comparePrimary<<<blocks(n),threads>>>(t.deviceView(),offsets[i-first],n,old.codes.data()+from,
+                old.levels.data()+from,old.flags.data()+from,p.bits.data());
+            check(cudaGetLastError(),"compare moving root subtrees");
+            i=j;
+        }
+        refit.same=!p.bits.download()[0];
+    });
+    // The balanced tree, labels and rank interfaces are deterministic
+    // functions of the primary trees, ownership and fixed seeds. Compare
+    // actual keys and flags before any splice, not just per-root counts.
+    if (!refits.empty() && std::all_of(refits.begin(),refits.end(),[](const Refit& x){return x.same;})) {
+        s.history->plan=std::move(plan);
+        s.history->prefix=prior->prefix;
+        s.offsets=previous->offsets;
+        s.run(stats.refine,[&](unsigned r,Part& p){stats.workspace[r]=p.workspace->finish();});
+        s.release();
+        s.parts=previous->parts;
+        stats.layoutHeld=true;
+        stats.reusedLeaves=s.offsets.back();
+        stats.total=std::chrono::duration<double>(Clock::now()-start).count();
+        return;
+    }
+    if (!refits.empty()) s.run(stats.refine,[&](unsigned r,Part& p) {
+        const auto first=plan.first[r],end=plan.first[r+1];
+        auto& t=p.tree;
+        const auto& offsets=refits[r].offsets;
+        const auto total=refits[r].total;
         if (total==t.leafCount()) return;
         if (total>UINT32_MAX) throw std::length_error("incremental root layout too large");
         if (!t.leafCount() && first==prior->plan.first[r] && end==prior->plan.first[r+1])
@@ -1000,9 +1057,10 @@ void MultiGpuIbm3D::updateGeometry(const mesh::Geometry& wall) {
         auto& stats=state_->stats;
         stats.workspace=std::move(memory);
         stats.held=true;
+        stats.layoutHeld=true;
         stats.frame=frame+1;
         stats.rootCount=h.plan.codes.size();
-        stats.reusedLeaves=h.prefix.back();
+        stats.reusedLeaves=state_->offsets.back();
         stats.total=std::chrono::duration<double>(Clock::now()-begin).count();
         return;
     }

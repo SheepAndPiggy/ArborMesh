@@ -278,7 +278,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         rusage rss{};
         getrusage(RUSAGE_SELF,&rss);
         std::cout<<"frame="<<i<<" time="<<poses.times[i]<<" held="<<s.held
-                 <<" regions="<<regions<<" window_pairs="<<links/2
+                 <<" layout_held="<<s.layoutHeld<<" regions="<<regions<<" window_pairs="<<links/2
                  <<" leaves="<<total<<" peak_owned="<<peak<<" changed_roots="<<s.changedRoots
                  <<" roots="<<s.rootCount<<" reused_leaves="<<s.reusedLeaves
                  <<" relocated="<<s.relocatedLeaves<<" migrated="<<s.migratedLeaves

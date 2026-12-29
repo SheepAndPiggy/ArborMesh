@@ -442,6 +442,8 @@ cmake --build build -j 2 --target arbormesh_multi3d
 
 在 ParaView 中打开 `results/parallel-motion/motion.pvd`。每个 `frame_N` 目录中保留 `mesh.pvtu` 和所有分片。需要减少写盘时追加 `--export-every 8`。运动时各物面必须留在域内，变形文件应保留顶点对应关系。日志中 `held=1` 表示物面未变，`changed_roots` 是需要复查的根数，`relocated` 和 `migrated` 分别对应跨帧换卡的保留叶和本帧重分区搬移的叶。
 
+`layout_held=1` 表示沿用上帧网格。若同时出现 `held=0`，物面位置已经变化，使用物面交点或法向的程序仍需刷新相关几何数据。
+
 ### 物体只在局部运动
 
 使用 `--window-roots i0 j0 k0 i1 j1 k1` 指定运动范围。按 `--root-count` 的三个方向从 0 开始编号，包含前三个下标，排除后三个。例如下面的 X 方向包含第 1 至 8 个下标。让运动物体和种子点分别留在窗口内外，窗口边缘与物体、计算域边界之间都留出空白。可将设备列表替换为 `--device 0` 做单卡运行，单卡时去掉 `--predict-load` 和 `--rebalance`。
