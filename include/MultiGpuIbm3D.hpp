@@ -9,6 +9,7 @@
 namespace octree {
 
 namespace partition {struct Subdomain;}
+struct WindowChanges3D;
 
 struct MultiGpuIbmOptions {
     bool forceStaging=false, rebalance=false, predict=false;
@@ -67,6 +68,7 @@ public:
     void write(const std::filesystem::path& directory,bool inlineVtu=false) const;
 private:
     friend class WindowIbm3D;
+    void comparePrevious(const MultiGpuIbm3D& old,WindowChanges3D& changes);
     struct State;
     std::unique_ptr<State> state_;
     MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,

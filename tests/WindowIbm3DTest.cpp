@@ -242,10 +242,12 @@ struct Test {
     mesh::Geometry priorWall;
     WindowChanges3D changes;
 
-    void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,bool faces=true) {
+    void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,
+              bool faces=true,bool report=true) {
         gpu::check(cudaSetDevice(0),"reference device");
         if (!mesh) mesh=std::make_unique<WindowIbm3D>(devices,domain,spacing,wall,level,seeds,window,axes,policy);
-        else mesh->updateGeometry(wall,changes);
+        else if (report) mesh->updateGeometry(wall,changes);
+        else mesh->updateGeometry(wall);
         int device;
         gpu::check(cudaGetDevice(&device),"current device");
         check(!device && mesh->stats().held==hold,"frame state");
@@ -288,7 +290,7 @@ struct Test {
         auto current=tree.download();
         SpanMap nextSpans;
         compare(*mesh,tree,current,faces,nextSpans);
-        if (stats.frame>1) {
+        if (report && stats.frame>1) {
             check(changes.from+1==stats.frame && changes.to==stats.frame &&
                   changes.full==(!local && !hold),"invalid report generation");
             checkReport(changes,tree.grid(),priorWall,wall,spans,nextSpans,previous,current);
@@ -353,6 +355,9 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     for (unsigned i=0;i<8;++i) inCell.positions[i].x+=.09;
     tiny.step(devices,inCell,true);
     check(!tiny.mesh->stats().layoutHeld,"missed a real split after a subcell move");
+    tiny.step(devices,wall,true,false,true,false);
+    tiny.step(devices,inCell,true);
+    check(!tiny.changes.roots.empty(),"report did not resume after an untracked frame");
     t.step(devices,wall,true,true);
     auto invalid=wall;
     invalid.triangles.front().v0=12;

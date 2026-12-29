@@ -15,14 +15,15 @@ __global__ void locateStarts(PartitionView3D v,const MortonCode* roots,unsigned 
 }
 
 void locateRanges(const MultiGpuIbm3D& mesh,std::span<const MortonCode> roots,
-                  std::vector<RootChange3D>& rows,bool before) {
-    unsigned first=0;
-    for (unsigned r=0;r<mesh.rankCount();++r) {
+                  RootIndex& index,const ForRanks& run) {
+    if (!index.ranges.empty()) return;
+    if (index.cuts.size()!=mesh.rankCount()+1 || index.cuts.back()!=roots.size())
+        throw std::logic_error("incomplete window cuts");
+    std::vector<RootRange3D> ranges(roots.size());
+    run([&](unsigned r) {
         check(cudaSetDevice(mesh.device(r)),"locate changed root ranges");
         const auto v=mesh.view(r);
-        MortonCode last;
-        check(cudaMemcpy(&last,v.codes+v.count-1,sizeof(last),cudaMemcpyDeviceToHost),"read last local key");
-        const unsigned end=std::upper_bound(roots.begin()+first,roots.end(),last)-roots.begin();
+        const unsigned first=index.cuts[r],end=index.cuts[r+1];
         if (end<=first) throw std::logic_error("missing window roots");
         gpu::DeviceArray<MortonCode> keys;
         keys.upload(roots.data()+first,end-first);
@@ -34,14 +35,10 @@ void locateRanges(const MultiGpuIbm3D& mesh,std::span<const MortonCode> roots,
             const auto begin=pos[i-first],stop=i+1==end ? v.count : pos[i-first+1];
             if (begin>=stop || stop>v.count || (i==first && begin))
                 throw std::logic_error("invalid changed root interval");
-            auto& row=rows[i];
-            row.code=roots[i];
-            row.region=1;
-            (before ? row.before : row.after)={r,begin,stop-begin};
+            ranges[i]={r,begin,stop-begin};
         }
-        first=end;
-    }
-    if (first!=roots.size()) throw std::logic_error("incomplete window ranges");
+    });
+    index.ranges=std::move(ranges);
 }
 
 struct Counts {unsigned born,lost,labels,topologyFaces,labelFaces;};
@@ -83,63 +80,73 @@ OcTreeDeviceView slice(PartitionView3D v,RootRange3D start,RootRange3D last) {
 } // namespace
 
 void compareWindow(const MultiGpuIbm3D& before,const MultiGpuIbm3D& after,
-                   std::span<const MortonCode> codes,bool staged,WindowChanges3D& changes) {
+                   std::span<const MortonCode> codes,RootIndex& prior,RootIndex& current,
+                   bool staged,const ForRanks& run,WindowChanges3D& changes) {
     auto& rows=changes.roots;
     rows.resize(codes.size());
-    locateRanges(before,codes,rows,true);
-    if (after.stats().layoutHeld) {
-        for (auto& row:rows) row.after=row.before;
-        return;
-    }
-    locateRanges(after,codes,rows,false);
-    // Intersect two contiguous rank layouts. Each piece covers complete
-    // roots, so a Morton predecessor cannot refer to a hole or another rank.
-    std::vector<unsigned char> staging;
-    for (unsigned i=0;i<rows.size();) {
-        const auto a=rows[i].before,b=rows[i].after;
-        unsigned end=i+1;
-        while (end<rows.size() && rows[end].before.rank==a.rank && rows[end].after.rank==b.rank) ++end;
-        const int from=before.device(a.rank),to=after.device(b.rank);
-        check(cudaSetDevice(to),"compare changed intervals");
-        auto old=slice(before.view(a.rank),a,rows[end-1].before);
-        const auto now=slice(after.view(b.rank),b,rows[end-1].after);
-        gpu::DeviceArray<MortonCode> imported;
-        gpu::DeviceArray<std::uint8_t> levels,flags,zones;
-        if (from!=to) {
-            const bool peer=peerCapable(to,from,staged);
-            auto copy=[&](auto& buffer,auto& input) {
-                const auto bytes=old.count*sizeof(*input);
-                buffer.resizeDiscard(old.count);
-                transfer(buffer.data(),to,input,from,bytes,peer,staging);
-                changes.comparisonBytes+=bytes;
-                input=buffer.data();
-            };
-            copy(imported,old.codes);
-            copy(levels,old.levels);
-            copy(flags,old.flags);
-            copy(zones,old.zones);
+    locateRanges(before,codes,prior,run);
+    if (after.stats().layoutHeld) current.ranges=prior.ranges;
+    else locateRanges(after,codes,current,run);
+    for (unsigned i=0;i<rows.size();++i)
+        rows[i]={codes[i],1,prior.ranges[i],current.ranges[i]};
+    if (after.stats().layoutHeld) return;
+    // Each receiver compares its own contiguous root intervals. Old
+    // layouts remain immutable until every comparison has finished.
+    struct Traffic {std::uint64_t leaves=0,bytes=0;};
+    std::vector<Traffic> traffic(after.rankCount());
+    run([&](unsigned r) {
+        std::vector<unsigned char> staging;
+        const auto stop=current.cuts[r+1];
+        for (unsigned i=current.cuts[r];i<stop;) {
+            const auto a=rows[i].before,b=rows[i].after;
+            unsigned end=i+1;
+            while (end<stop && rows[end].before.rank==a.rank) ++end;
+            const int from=before.device(a.rank),to=after.device(b.rank);
+            check(cudaSetDevice(to),"compare changed intervals");
+            auto old=slice(before.view(a.rank),a,rows[end-1].before);
+            const auto now=slice(after.view(b.rank),b,rows[end-1].after);
+            gpu::DeviceArray<MortonCode> imported;
+            gpu::DeviceArray<std::uint8_t> levels,flags,zones;
+            if (from!=to) {
+                const bool peer=peerCapable(to,from,staged);
+                auto copy=[&](auto& buffer,auto& input) {
+                    const auto bytes=old.count*sizeof(*input);
+                    buffer.resizeDiscard(old.count);
+                    transfer(buffer.data(),to,input,from,bytes,peer,staging);
+                    traffic[r].bytes+=bytes;
+                    input=buffer.data();
+                };
+                copy(imported,old.codes);
+                copy(levels,old.levels);
+                copy(flags,old.flags);
+                copy(zones,old.zones);
+            }
+            gpu::DeviceArray<MortonCode> keys;
+            keys.upload(codes.data()+i,end-i);
+            gpu::DeviceArray<Counts> marks(end-i);
+            marks.fillBytes(0);
+            markChanges<<<blocks(old.count),threads>>>(old,now,true,keys.data(),end-i,marks.data());
+            check(cudaGetLastError(),"mark old root changes");
+            markChanges<<<blocks(now.count),threads>>>(now,old,false,keys.data(),end-i,marks.data());
+            check(cudaGetLastError(),"mark new root changes");
+            traffic[r].leaves+=std::uint64_t(old.count)+now.count;
+            const auto result=marks.download();
+            for (unsigned k=i;k<end;++k) {
+                const auto& m=result[k-i];
+                auto& row=rows[k];
+                row.added=m.born;
+                row.removed=m.lost;
+                row.relabeled=m.labels;
+                row.topologyFaces=m.topologyFaces;
+                row.labelFaces=m.labelFaces;
+                if (a.rank!=b.rank) row.ownershipFaces=63;
+            }
+            i=end;
         }
-        gpu::DeviceArray<MortonCode> keys;
-        keys.upload(codes.data()+i,end-i);
-        gpu::DeviceArray<Counts> marks(end-i);
-        marks.fillBytes(0);
-        markChanges<<<blocks(old.count),threads>>>(old,now,true,keys.data(),end-i,marks.data());
-        check(cudaGetLastError(),"mark old root changes");
-        markChanges<<<blocks(now.count),threads>>>(now,old,false,keys.data(),end-i,marks.data());
-        check(cudaGetLastError(),"mark new root changes");
-        changes.comparedLeaves+=std::uint64_t(old.count)+now.count;
-        const auto result=marks.download();
-        for (unsigned k=i;k<end;++k) {
-            const auto& m=result[k-i];
-            auto& row=rows[k];
-            row.added=m.born;
-            row.removed=m.lost;
-            row.relabeled=m.labels;
-            row.topologyFaces=m.topologyFaces;
-            row.labelFaces=m.labelFaces;
-            if (a.rank!=b.rank) row.ownershipFaces=63;
-        }
-        i=end;
+    });
+    for (auto t:traffic) {
+        changes.comparedLeaves+=t.leaves;
+        changes.comparisonBytes+=t.bytes;
     }
 }
 } // namespace octree::partition

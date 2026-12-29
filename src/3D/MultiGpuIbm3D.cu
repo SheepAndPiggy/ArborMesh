@@ -4,6 +4,7 @@
 #include "OcTreeVtuWriter.hpp"
 #include "PartitionOps.hpp"
 #include "PartitionTransfer.hpp"
+#include "WindowChanges3D.cuh"
 #include "SplitClosure.hpp"
 #include "FieldRefinement.cuh"
 #include <thrust/scan.h>
@@ -227,6 +228,7 @@ struct FrameHistory {
     Roots plan;
     std::vector<unsigned> forecast;
     std::vector<std::uint64_t> prefix;
+    RootIndex published;
 };
 
 struct Primary {
@@ -316,6 +318,7 @@ class Workers {
     std::function<void(unsigned)> task_;
 
     void invoke(unsigned r) noexcept {
+        errors_[r]=nullptr;
         try {task_(r);}
         catch (...) {errors_[r]=std::current_exception();}
     }
@@ -348,6 +351,7 @@ public:
         gate_.arrive_and_wait();
         invoke(0);
         gate_.arrive_and_wait();
+        task_={};
         for (const auto& error:errors_) if (error) std::rethrow_exception(error);
     }
 };
@@ -359,7 +363,7 @@ struct MultiGpuIbm3D::State {
     std::vector<std::uint64_t> offsets;
     MultiGpuIbmStats stats;
     std::unique_ptr<FrameHistory> history;
-    std::unique_ptr<Workers> workers;
+    std::shared_ptr<Workers> workers;
 
     explicit State(const std::vector<int>& ids):devices(ids),parts(ids.size()),offsets(ids.size()+1) {}
     ~State() {release();}
@@ -467,7 +471,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         h.wall=surface;
         h.options=options;
     }
-    s.workers=std::make_unique<Workers>(ranks);
+    s.workers=prior ? previous->workers : std::make_shared<Workers>(ranks);
     for (unsigned r=0;r<ranks;++r) {
         s.parts[r]=std::make_shared<Part>();
         if (prior) s.parts[r]->workspace=previous->parts[r]->workspace;
@@ -600,9 +604,11 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     if (!refits.empty() && std::all_of(refits.begin(),refits.end(),[](const Refit& x){return x.same;})) {
         s.history->plan=std::move(plan);
         s.history->prefix=prior->prefix;
+        s.history->published.cuts=prior->published.cuts;
         s.offsets=previous->offsets;
         s.run(stats.refine,[&](unsigned r,Part& p){stats.workspace[r]=p.workspace->finish();});
         s.release();
+        s.workers=previous->workers;
         s.parts=previous->parts;
         stats.layoutHeld=true;
         stats.reusedLeaves=s.offsets.back();
@@ -1009,8 +1015,16 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     });
     if (region) for (const auto& rows:region->shell)
         stats.hostInterfaceBytes+=2*rows.size()*sizeof(HaloLeaf3D);
-    s.workers.reset();
+    if (!s.history) s.workers.reset();
+    else if (region && region->window) s.history->published.cuts=std::move(plan.first);
     stats.total=std::chrono::duration<double>(Clock::now()-start).count();
+}
+
+void MultiGpuIbm3D::comparePrevious(const MultiGpuIbm3D& old,WindowChanges3D& changes) {
+    auto& h=*state_->history;
+    const auto run=[&](auto task) {state_->workers->run(std::move(task));};
+    partition::compareWindow(old,*this,h.plan.codes,old.state_->history->published,h.published,
+                             h.options.forceStaging,run,changes);
 }
 
 void MultiGpuIbm3D::updateGeometry(const mesh::Geometry& wall) {

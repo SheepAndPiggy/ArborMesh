@@ -1,5 +1,4 @@
 #include "WindowIbm3D.hpp"
-#include "WindowChanges3D.cuh"
 #include "OctreeNeighbors.cuh"
 #include "PartitionOps.hpp"
 #include <algorithm>
@@ -206,7 +205,6 @@ struct WindowIbm3D::State {
     Shell shell;
     int zone=-1;
     std::vector<const double4*> fieldLimits;
-    std::vector<MortonCode> reportKeys;
     surface::BoxD interior{};
     std::unique_ptr<Links> links;
     MultiGpuIbmStats stats;
@@ -288,8 +286,7 @@ struct WindowIbm3D::State {
         if (changes) {
             const auto begin=Clock::now();
             DeviceGuard restore;
-            if (reportKeys.empty()) reportKeys=partition::divide(grid,1,&window).codes;
-            partition::compareWindow(*active,*next,reportKeys,options.forceStaging,*changes);
+            next->comparePrevious(*active,*changes);
             markGeometry(grid,previous,*changes);
             markGeometry(grid,wall,*changes);
             adjacentRoots(grid,shell,changes->roots);
@@ -354,7 +351,6 @@ struct WindowIbm3D::State {
                 links.reset();
                 shell.clear();
                 fieldLimits.clear();
-                reportKeys.clear();
             }
             previous=std::move(saved);
         }
