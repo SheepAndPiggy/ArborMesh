@@ -199,7 +199,7 @@ python3 examples/pitch2d.py pitch --steps 64
 
 ## 三维 IBM
 
-建网前可在 CPU 上单独检查 STL 或表面 VTU，不生成网格，也不修改文件。
+建网前可在 CPU 上单独检查 STL 或表面 VTU，不生成网格，也不修改文件。未压缩 VTU 可直接读取 ASCII、内嵌 Base64、附加 Base64 和附加原始二进制，支持大小端和 UInt32、UInt64 数据头。
 
 ```bash
 ./build/arbormesh3d --check-surface examples/wall.vtu --require-closed
@@ -395,7 +395,7 @@ python3 -B examples/flexible_wings.py periodic-wings --modes
 
 ## 三维静态 OverSet
 
-每个物体都需要三份输入。示例的 [wall.vtu](examples/wall.vtu) 是真实物面，[near-wall.vtu](examples/near-wall.vtu) 包含 26 个近壁六面体，[top.vtu](examples/top.vtu) 是近壁层的外壳。Top 必须显式提供。物面和 Top 可用 STL 或表面 VTU，近壁体网格支持 VTU 的 HEX8、HEX27、TET4 和 TET10。VTU 可用 ASCII 或未压缩的 appended raw 编码。
+每个物体都需要三份输入。示例的 [wall.vtu](examples/wall.vtu) 是真实物面，[near-wall.vtu](examples/near-wall.vtu) 包含 26 个近壁六面体，[top.vtu](examples/top.vtu) 是近壁层的外壳。Top 必须显式提供。物面和 Top 可用 STL 或表面 VTU，近壁体网格支持 VTU 的 HEX8、HEX27、TET4 和 TET10。三份文件均支持[三维 IBM](#三维-ibm)列出的 VTU 输入格式。
 
 ```bash
 ./build/arbormesh3d --surface examples/wall.vtu \

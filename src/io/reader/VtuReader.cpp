@@ -116,6 +116,13 @@ struct XmlNode {
     // The input file outlives the parsed document. Most arrays are one span.
     std::vector<std::string_view> text;
     std::vector<XmlNode> children;
+
+    std::string_view content(std::string& joined) const {
+        if (text.size() == 1) return text.front();
+        // Comments and CDATA may split a number or a Base64 quartet.
+        for (auto part : text) joined.append(part);
+        return joined;
+    }
 };
 
 const std::string* findAttribute(const XmlNode& node, std::string_view name) {
@@ -503,8 +510,11 @@ struct ParseContext {
     std::string_view appendedData;
     bool hasAppendedData = false;
     bool hasAsciiArrays = false;
-    bool hasRawArrays = false;
+    bool hasAppendedArrays = false;
+    bool hasInlineArrays = false;
+    bool appendedBase64 = false;
     bool legacyBlockSize = false;
+    std::vector<std::uint64_t> offsets{};
 };
 
 std::uint64_t readUnsignedInteger(
@@ -543,35 +553,72 @@ std::string_view appendedBlock(
             " has an appended-data offset outside the payload");
     }
 
-    const std::size_t blockOffset = static_cast<std::size_t>(offset);
-    if (context.appendedData.size() - blockOffset < context.headerSize) {
-        fail(context.path, std::string(label) +
-            " has a truncated appended-data block header");
-    }
+    // Appended offsets count bytes in the file, including Base64 padding.
+    const auto next = std::upper_bound(context.offsets.begin(), context.offsets.end(), offset);
+    const auto end = next == context.offsets.end() ? context.appendedData.size() : *next;
+    return context.appendedData.substr(offset, end - offset);
+}
 
+std::string decodeBase64(
+    std::string_view encoded, const ParseContext& context, std::string_view label
+) {
+    static constexpr auto table = [] {
+        std::array<unsigned char, 256> t{};
+        t.fill(255);
+        constexpr std::string_view alphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (unsigned i = 0; i < alphabet.size(); ++i) t[alphabet[i]] = i;
+        t['='] = 64;
+        return t;
+    }();
+    auto invalid = [&] { fail(context.path, "invalid Base64 in " + std::string(label)); };
+    std::string bytes;
+    bytes.reserve(encoded.size() / 4 * 3);
+    unsigned q[4], n = 0;
+    bool padded = false;
+    for (unsigned char c : encoded) {
+        if (table[c] == 255) {
+            if (std::isspace(c)) continue;
+            invalid();
+        }
+        // Writers may encode the size word separately from the payload.
+        if (padded && bytes.size() != context.headerSize) invalid();
+        q[n++] = table[c];
+        if (n < 4) continue;
+        if (q[0] == 64 || q[1] == 64 || (q[2] == 64 && q[3] != 64)) invalid();
+        bytes.push_back(static_cast<char>((q[0] << 2) | (q[1] >> 4)));
+        if (q[2] != 64) bytes.push_back(static_cast<char>((q[1] << 4) | (q[2] >> 2)));
+        if (q[3] != 64) bytes.push_back(static_cast<char>((q[2] << 6) | q[3]));
+        padded = q[3] == 64;
+        n = 0;
+    }
+    if (n) invalid();
+    return bytes;
+}
+
+std::string_view uncompressedBlock(
+    std::string_view bytes, const ParseContext& context, std::string_view label, bool encoded
+) {
+    if (bytes.size() < context.headerSize) {
+        fail(context.path, std::string(label) + " has a truncated block header");
+    }
     const std::uint64_t blockSize = readUnsignedInteger(
-        context.appendedData,
-        blockOffset,
+        bytes,
+        0,
         context.headerSize,
         context.littleEndian
     );
-    const std::size_t includedHeader = context.legacyBlockSize ? context.headerSize : 0;
+    const std::size_t includedHeader = !encoded && context.legacyBlockSize ? context.headerSize : 0;
     if (blockSize < includedHeader) {
-        fail(context.path, std::string(label) +
-            " has an invalid appended-data block size");
+        fail(context.path, std::string(label) + " has an invalid block size");
     }
 
     const std::uint64_t dataSize = blockSize - includedHeader;
-    const std::size_t dataBegin = blockOffset + context.headerSize;
-    if (dataSize > context.appendedData.size() - dataBegin) {
-        fail(context.path, std::string(label) +
-            " extends beyond the appended-data payload");
+    bytes.remove_prefix(context.headerSize);
+    if (dataSize > bytes.size() || (encoded && dataSize != bytes.size())) {
+        fail(context.path, std::string(label) + " has an inconsistent binary payload size");
     }
-
-    return context.appendedData.substr(
-        dataBegin,
-        static_cast<std::size_t>(dataSize)
-    );
+    return bytes.substr(0, dataSize);
 }
 
 std::uint64_t parseUnsignedAttribute(
@@ -628,12 +675,8 @@ void parseAsciiValues(
     std::string_view label,
     NumericArray& result
 ) {
-    // Comments and CDATA may split a single array, even inside a number.
     std::string joined;
-    if (node.text.size() != 1) {
-        for (auto part : node.text) joined.append(part);
-    }
-    const auto text = trim(node.text.size() == 1 ? node.text.front() : std::string_view(joined));
+    const auto text = trim(node.content(joined));
     if (text.empty()) {
         return;
     }
@@ -849,34 +892,32 @@ NumericArray parseNumericArray(
     const bool requestsAppended =
         format == "appended" || offsetAttribute != nullptr;
 
-    if (format == "binary") {
-        fail(context.path, name +
-            " uses inline Base64 binary, which is not supported");
+    const bool inlineBinary = format == "binary";
+    if (inlineBinary && requestsAppended) {
+        fail(context.path, name + " cannot be both inline and appended");
     }
-    if (!format.empty() && format != "ascii" && format != "appended") {
+    if (!format.empty() && format != "ascii" && format != "appended" && !inlineBinary) {
         fail(context.path, name + " uses unsupported format '" + format + "'");
     }
 
-    if (requestsAppended) {
-        if (offsetAttribute == nullptr) {
-            fail(context.path, name +
-                " is marked appended but has no offset attribute");
+    if (requestsAppended || inlineBinary) {
+        std::string joined, decoded;
+        std::string_view bytes;
+        if (inlineBinary) {
+            context.hasInlineArrays = true;
+            bytes = node.content(joined);
+        } else {
+            context.hasAppendedArrays = true;
+            const auto offset = parseUnsignedAttribute(node, "offset", context.path, name);
+            bytes = appendedBlock(context, offset, name);
         }
-        context.hasRawArrays = true;
-        const std::uint64_t offset = parseUnsignedAttribute(
-            node,
-            "offset",
-            context.path,
-            name
-        );
-        const std::string_view data = appendedBlock(context, offset, name);
-        parseRawValues(
-            context.path,
-            data,
-            result.type,
-            context.littleEndian,
-            result
-        );
+        const bool encoded = inlineBinary || context.appendedBase64;
+        if (encoded) {
+            decoded = decodeBase64(bytes, context, name);
+            bytes = decoded;
+        }
+        const auto data = uncompressedBlock(bytes, context, name, encoded);
+        parseRawValues(context.path, data, result.type, context.littleEndian, result);
     } else {
         context.hasAsciiArrays = true;
         parseAsciiValues(
@@ -1687,14 +1728,11 @@ void appendVolumePiece(const XmlNode& piece, ParseContext& context, overset::Vol
     }
 }
 
-// Older surface writers counted the header itself in the block size.
-// Standard VTK only counts the payload. The next block starts after both.
-void findNextBlock(const XmlNode& node, const std::string& path, std::uint64_t& next) {
+void collectOffsets(const XmlNode& node, ParseContext& context) {
     if (localName(node.name) == "DataArray" && findAttribute(node, "offset")) {
-        const auto offset = parseUnsignedAttribute(node, "offset", path, "DataArray");
-        if (offset != 0) next = std::min(next, offset);
+        context.offsets.push_back(parseUnsignedAttribute(node, "offset", context.path, "DataArray"));
     }
-    for (const auto& child : node.children) findNextBlock(child, path, next);
+    for (const auto& child : node.children) collectOffsets(child, context);
 }
 
 ParseContext readHeader(const std::string& path, const XmlParser& parser, const XmlNode& root) {
@@ -1735,17 +1773,23 @@ ParseContext readHeader(const std::string& path, const XmlParser& parser, const 
     if (const XmlNode* appended = findChild(root, "AppendedData")) {
         const std::string encoding =
             toLower(trim(attributeOr(*appended, "encoding", "raw")));
-        if (encoding != "raw") {
-            fail(path, "AppendedData encoding '" + encoding +
-                "' is not supported; only raw is supported");
+        context.appendedBase64 = encoding == "base64";
+        if (!context.appendedBase64 && encoding != "raw") {
+            fail(path, "unsupported AppendedData encoding '" + encoding + "'");
         }
-        if (context.appendedData.size() >= context.headerSize) {
-            std::uint64_t next = std::numeric_limits<std::uint64_t>::max();
-            findNextBlock(root, path, next);
+        collectOffsets(root, context);
+        auto& offsets = context.offsets;
+        std::sort(offsets.begin(), offsets.end());
+        if (!offsets.empty() && offsets.back() > context.appendedData.size()) {
+            fail(path, "appended-data offset outside the payload");
+        }
+        // Older raw surface writers counted the size word in each block.
+        if (!context.appendedBase64 && context.appendedData.size() >= context.headerSize) {
+            const auto next = std::upper_bound(offsets.begin(), offsets.end(), 0);
             const auto firstSize = readUnsignedInteger(
                 context.appendedData, 0, context.headerSize, context.littleEndian
             );
-            context.legacyBlockSize = next == firstSize;
+            context.legacyBlockSize = next != offsets.end() && *next == firstSize;
         }
     }
 
@@ -1824,10 +1868,12 @@ MeshIR readVtu(const std::string& path,QuadSplit split,QuadSplitReport* report) 
         }
     }
 
-    if (context.hasAsciiArrays && context.hasRawArrays) {
+    if (context.hasAsciiArrays + context.hasAppendedArrays + context.hasInlineArrays > 1) {
         result.metadata.source_format = "VTU Mixed";
-    } else if (context.hasRawArrays) {
-        result.metadata.source_format = "VTU Appended Raw";
+    } else if (context.hasInlineArrays) {
+        result.metadata.source_format = "VTU Inline Base64";
+    } else if (context.hasAppendedArrays) {
+        result.metadata.source_format = context.appendedBase64 ? "VTU Appended Base64" : "VTU Appended Raw";
     } else {
         result.metadata.source_format = "VTU ASCII";
     }

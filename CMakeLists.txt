@@ -112,6 +112,9 @@ if(BUILD_TESTING)
         add_test(NAME check_surface_cli_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_surface.py $<TARGET_FILE:arbormesh3d>
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/wall.vtu)
+        add_test(NAME vtu_encodings_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/vtu_encodings.py $<TARGET_FILE:arbormesh3d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples)
         add_test(NAME cut_faces2d_cli_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/cut_faces2d.py $<TARGET_FILE:arbormesh2d>)
         add_test(NAME seed_regions_test COMMAND ${Python3_EXECUTABLE} -B
