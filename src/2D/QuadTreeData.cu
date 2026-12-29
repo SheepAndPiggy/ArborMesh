@@ -199,6 +199,10 @@ bool QuadTreeData::splitMarked() {
 }
 void QuadTreeData::refine(const mesh2d::SurfaceData& surface, Level level,
                           mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions) {
+    refineView(surface.view(),level,field,regions);
+}
+void QuadTreeData::refineView(mesh2d::SurfaceView surface, Level level,
+                             mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions) {
     validateLevel(grid_, level);
     for (auto region : regions) validateLevel(grid_, region.level);
     zonesValid_ = false;
@@ -207,7 +211,7 @@ void QuadTreeData::refine(const mesh2d::SurfaceData& surface, Level level,
     deviceRegions.upload(regions);
     do {
         const auto n = codes_.size();
-        surfaceFlags<<<blocks(n), block>>>(deviceView(), surface.view(), flags_.data());
+        surfaceFlags<<<blocks(n), block>>>(deviceView(), surface, flags_.data());
         split_.resizeDiscard(n);
         markRefinement<<<blocks(n), block>>>(deviceView(), level, field, deviceRegions.data(), regions.size(), split_.data());
         // Balance-created children must also be tested against the field.
@@ -215,7 +219,7 @@ void QuadTreeData::refine(const mesh2d::SurfaceData& surface, Level level,
         markBalance<<<blocks(n), block>>>(deviceView(), split_.data());
         gpu::check(cudaGetLastError(), "2D refinement marking");
     } while (splitMarked());
-    balance(surface);
+    balanceView(surface);
 }
 void QuadTreeData::refineToSurface(const mesh2d::SurfaceData& surface, Level level) {
     refine(surface, level, {}, {});
@@ -235,11 +239,14 @@ void QuadTreeData::refineToSizeField(const mesh2d::SurfaceData& surface, const m
     refine(surface, maxLevel, view, {});
 }
 void QuadTreeData::balance(const mesh2d::SurfaceData& surface) {
+    balanceView(surface.view());
+}
+void QuadTreeData::balanceView(mesh2d::SurfaceView surface) {
     zonesValid_ = false;
     surfaceFlagsValid_ = false;
     do {
         const auto n = codes_.size();
-        surfaceFlags<<<blocks(n), block>>>(deviceView(), surface.view(), flags_.data());
+        surfaceFlags<<<blocks(n), block>>>(deviceView(), surface, flags_.data());
         split_.resizeDiscard(n); split_.fillBytes(0);
         markBalance<<<blocks(n), block>>>(deviceView(), split_.data());
         gpu::check(cudaGetLastError(), "2D balance marking");
@@ -250,9 +257,9 @@ void QuadTreeData::refineRegions(const mesh2d::SurfaceData& surface, const std::
     refine(surface, 1, {}, regions);
 }
 void QuadTreeData::refineCutLayers(const mesh2d::SurfaceData& surface, unsigned layers) {
-    propagateLayers(&surface,layers);
+    propagateLayers(surface.view(),layers);
 }
-void QuadTreeData::propagateLayers(const mesh2d::SurfaceData* surface, unsigned layers) {
+void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface, unsigned layers) {
     if (layers == 0) return;
     zonesValid_ = false;
     surfaceFlagsValid_ = false;
@@ -261,7 +268,7 @@ void QuadTreeData::propagateLayers(const mesh2d::SurfaceData* surface, unsigned 
         const auto n = codes_.size();
         // Adaptive motion already has exact flags at the maximum depth.
         // Only non-CUT leaves can split in that case, inheriting a zero flag.
-        if (surface) surfaceFlags<<<blocks(n), block>>>(deviceView(), surface->view(), flags_.data());
+        if (surface.count) surfaceFlags<<<blocks(n), block>>>(deviceView(), surface, flags_.data());
         targets.resizeDiscard(n);
         next.resizeDiscard(n);
         initializeCutLevels<<<blocks(n), block>>>(deviceView(), targets.data());

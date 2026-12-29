@@ -191,8 +191,9 @@ Options parse(int argc, char** argv) {
     if (o.exportEvery && o.motion.empty()) throw std::invalid_argument("--export-every requires --motion");
     if (o.adaptiveMotion && o.motion.empty()) throw std::invalid_argument("--adaptive-motion requires --motion");
     if (o.pivot && o.motion.empty()) throw std::invalid_argument("--pivot requires --motion");
-    if (!o.motion.empty() && (o.feature || !o.regions.empty() || !o.medialOutput.empty()))
-        throw std::invalid_argument("Motion does not support feature fields, regions or medial output");
+    if (!o.motion.empty() && (!o.regions.empty() || !o.medialOutput.empty() ||
+                             !o.medialPoints.empty() || !o.sizeOutput.empty()))
+        throw std::invalid_argument("Motion uses target_size in VTU, without static regions or diagnostic paths");
     if (!o.blocks.empty()) {
         if (!o.sizeOutput.empty() || !o.medialOutput.empty() || !o.medialPoints.empty())
             throw std::invalid_argument("2D OverSet does not export IBM diagnostic files");
@@ -252,7 +253,8 @@ int main(int argc, char** argv) {
         const auto geometry = blocks ? blocks->wall : mesh2d::readGeometry(options.geometry);
         if (!options.motion.empty()) {
             const auto run = options.adaptiveMotion ? runMotion<mesh2d::AdaptiveMotion2D> : runMotion<mesh2d::FixedMotion2D>;
-            run({options.domain,options.root,options.seeds.front(),options.level,{},options.cutLayers,options.periodic},
+            run({options.domain,options.root,options.seeds.front(),options.level,{},options.cutLayers,options.periodic,
+                 options.feature ? std::optional(options.field) : std::nullopt},
                       readMotion(options.motion,options.pivot.value_or(mesh2d::Vec2{})),
                       geometry,blocks.get(),options.output,options.distance,options.tecplot,options.exportEvery,
                       options.checkBackground,options.cutFaces,options.edgeRegions);

@@ -1,4 +1,5 @@
 #include "AdaptiveMotion2D.hpp"
+#include "SurfaceQueries2D.cuh"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -15,6 +16,11 @@ void check(bool ok,const char* what) {
 // Exercise the public view in a consumer kernel, before any host snapshot.
 __global__ void probe(DeviceMesh2D v,DeviceQuad2D* geometry,unsigned* errors) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<v.cellCount() && v.hasSizing()) {
+        const auto q=v.quad(i);
+        const auto h=fieldAt(v.sizing,q[0]*.5+q[2]*.5);
+        if (!(h>=v.sizing.hMin*(1.-1.e-13) && h<=v.sizing.hMax)) atomicOr(errors,128u);
+    }
     if (i<v.leaves.count) {
         const unsigned cell=v.cellId(i);
         if (cell!=UINT32_MAX && (cell>=v.backgroundCount || v.leafId(cell)!=i)) atomicOr(errors,1u);
@@ -78,6 +84,7 @@ void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& p
     for (std::size_t i=0;i<poses.size();++i) {
         const auto& ref=eager.update(poses[i]);
         const auto v=grid.updateDevice(poses[i]);
+        check(v.hasSizing()==bool(cfg.sizing),"unexpected motion size field");
         check(v.cellCount()==ref.mesh.quads.size() && v.linkCount==ref.links.size(),"device counts");
         check(grid.deviceView().leaves.codes==v.leaves.codes,"view changed");
         geometry.resizeDiscard(v.cellCount());
@@ -114,6 +121,7 @@ void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& p
         }
         if (i%4!=2 && i+1!=poses.size()) continue;
         const auto& snap=grid.download();
+        check(snap.mesh.targetSize==ref.mesh.targetSize,"motion size snapshot");
         check(&snap==&grid.download() && snap.mesh.quads==ref.mesh.quads && snap.mesh.zones==ref.mesh.zones &&
               snap.mesh.oversetState==ref.mesh.oversetState && snap.mesh.blockId==ref.mesh.blockId &&
               snap.links.size()==ref.links.size(),"sparse snapshot");
@@ -160,6 +168,13 @@ int main(int argc,char** argv) {
         try { AdaptiveMotion2D(cfg,body).updateDevice({}); }
         catch (const std::invalid_argument&) { rejected=true; }
         check(rejected,"adaptive Top seed accepted");
+        cfg.seed={-1,1};
+        cfg.sizing=SizeFieldOptions{};
+        poses.insert(poses.begin()+1,poses.front());
+        verify<AdaptiveMotion2D>(cfg,wall,poses);
+        verify<AdaptiveMotion2D>(cfg,body,poses);
+        verify<FixedMotion2D>(cfg,wall,poses);
+        verify<FixedMotion2D>(cfg,body,poses);
         std::cout<<"Device geometry, links and sparse downloads verified\n";
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';

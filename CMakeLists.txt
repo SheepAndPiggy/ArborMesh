@@ -192,6 +192,8 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/motion2d.py $<TARGET_FILE:arbormesh2d>
             $<TARGET_FILE:motion2d_test> ${CMAKE_CURRENT_SOURCE_DIR}/examples/pitch2d.py
             $<TARGET_FILE:device_motion2d_test>)
+        add_test(NAME motion_sizing2d_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/motion_sizing2d.py $<TARGET_FILE:arbormesh2d>)
         add_test(NAME overset2d_test COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/overset2d.py $<TARGET_FILE:arbormesh2d>
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/overset2d.xy)

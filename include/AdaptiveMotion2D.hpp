@@ -52,6 +52,8 @@ private:
     bool ready_ = false, downloaded_ = false, priorOnHost_ = false;
     std::vector<unsigned> previous_;
     std::shared_ptr<motion::Donors> donors_;
+    std::shared_ptr<motion::Sizing> sizing_;
+    void fitSizing(const Pose2D& pose);
     unsigned hitCapacity_ = 0;
     gpu::DeviceArray<Segment> deviceSegments_;
     gpu::DeviceArray<unsigned> neighbors_, parents_;

@@ -14,6 +14,7 @@ void validate(const Mesh& mesh) {
     if (mesh.oversetState.size() != mesh.blockId.size() ||
         (!mesh.oversetState.empty() && mesh.oversetState.size() != n) ||
         mesh.levels.size() != n || mesh.zones.size() != n || mesh.boundaryMask.size() != n ||
+        (!mesh.targetSize.empty() && mesh.targetSize.size()!=n) ||
         (!mesh.pointDistance.empty() && mesh.pointDistance.size() != mesh.points.size())) {
         throw std::invalid_argument("Inconsistent 2D mesh arrays");
     }
@@ -120,6 +121,11 @@ void Mesh::writeVtu(const std::string& path) const {
         out << "</DataArray>\n";
     };
     field("level", levels); field("zone", zones); field("boundary_mask", boundaryMask);
+    if (!targetSize.empty()) {
+        out << "<DataArray type=\"Float64\" Name=\"target_size\" format=\"ascii\">\n";
+        for (auto h:targetSize) out << h << ' ';
+        out << "</DataArray>\n";
+    }
     if (!oversetState.empty()) {
         field("overset_state", oversetState);
         field("block_id", blockId);

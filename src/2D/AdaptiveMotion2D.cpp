@@ -1,4 +1,5 @@
 #include "AdaptiveMotion2D.hpp"
+#include "MotionSizing.hpp"
 
 namespace mesh2d {
 using namespace quadtree;
@@ -36,6 +37,9 @@ void AdaptiveMotion2D::initialize() {
     if (!(bound < UINT32_MAX)) throw std::length_error("Motion raster exceeds index range");
     hitCapacity_ = static_cast<unsigned>(bound);
     deviceSegments_.upload(segments);
+    if (config_.sizing)
+        sizing_=std::make_shared<motion::Sizing>(config_,tree_.deviceView(),
+            blocks_ ? blocks_->wall : reference_,blocks_ ? &reference_ : nullptr);
 }
 
 const OversetMesh& AdaptiveMotion2D::update(const Pose2D& pose) {
@@ -75,10 +79,12 @@ void AdaptiveMotion2D::advance(const Pose2D& pose) {
         }
     }
     if (i!=deviceSegments_.size() || inside) throw std::invalid_argument("Invalid moving interface or interior seed");
-    adapt(pose);
-    // Wider belts can cross several coarse levels. Use the existing exact
-    // graph propagation on the updated base, never accumulating old belts.
-    if (config_.layers>2) tree_.propagateLayers(nullptr,config_.layers);
+    if (sizing_) fitSizing(pose);
+    else {
+        adapt(pose);
+        // Wider belts can cross several coarse levels.
+        if (config_.layers>2) tree_.propagateLayers({},config_.layers);
+    }
     classify();
     DeviceMesh2D next;
     next.leaves=tree_.deviceView();
@@ -86,6 +92,7 @@ void AdaptiveMotion2D::advance(const Pose2D& pose) {
     next.neighbors=neighbors_.data();
     next.previous=devicePrevious_.data();
     next.backgroundCount=next.leaves.count;
+    if (sizing_) next.sizing=sizing_->view;
     if (blocks_) reconnect(pose,next);
     lastCount_=view_.leaves.count;
     priorOnHost_=downloaded_;
@@ -145,6 +152,7 @@ const OversetMesh& AdaptiveMotion2D::download() {
     try {
         if (blocks_) frame_=downloadOverset();
         else frame_.mesh=materialize(layout_);
+        if (sizing_) sizing_->sample(view_,frame_.mesh);
     } catch (...) {
         // Keep the last valid layout paired with its donor history.
         std::swap(layout_,current);

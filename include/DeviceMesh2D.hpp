@@ -42,6 +42,8 @@ struct DeviceMesh2D {
     const DeviceTransfer2D* links = nullptr;
     unsigned backgroundCount = 0, nearCount = 0, linkCount = 0;
     unsigned reusedLinks = 0, cachedEdges = 0, searchedEdges = 0;
+    SizeFieldView sizing{}; // current physical wall, even for OverSet
+    MESH2D_HD bool hasSizing() const { return sizing.sizedSegments!=nullptr; }
 
     MESH2D_HD unsigned cellCount() const { return backgroundCount+nearCount; }
     MESH2D_HD unsigned leafId(unsigned background) const {

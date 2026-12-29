@@ -199,8 +199,11 @@ private:
     friend class mesh2d::AdaptiveMotion2D;
     void refine(const mesh2d::SurfaceData& surface, Level level,
                 mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions);
+    void refineView(mesh2d::SurfaceView surface, Level level,
+                    mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions);
+    void balanceView(mesh2d::SurfaceView surface);
     bool splitMarked();
-    void propagateLayers(const mesh2d::SurfaceData* surface, unsigned layers);
+    void propagateLayers(mesh2d::SurfaceView surface, unsigned layers);
     GridGeometry grid_;
     gpu::DeviceArray<MortonCode> codes_, nextCodes_;
     gpu::DeviceArray<Level> levels_, nextLevels_;

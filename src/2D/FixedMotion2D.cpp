@@ -1,4 +1,5 @@
 #include "FixedMotion2D.hpp"
+#include "MotionSizing.hpp"
 #include "VolumeMesh.hpp"
 
 namespace mesh2d {
@@ -53,7 +54,19 @@ void FixedMotion2D::initialize() {
     // Refine independently of the initial body pose. The extra ring keeps
     // every CUT neighbor at the requested resolution, even at a grid vertex.
     SurfaceData surface(reference_);
-    tree_.refineRegions(surface,{region});
+    std::vector<quadtree::RefineRegion> regions{region};
+    if (config_.sizing) {
+        sizing_=std::make_shared<motion::Sizing>(config_,tree_.deviceView(),
+            blocks_ ? blocks_->wall : reference_);
+        const auto bulk=std::max(grid.rootSize.x,grid.rootSize.y);
+        const auto minimum=std::ldexp(bulk,1-int(config_.level));
+        for (int k=2;k<=config_.level;++k) {
+            const double r=(std::ldexp(bulk,2-k)-minimum)/(config_.sizing->gradation-1);
+            const auto lo=config_.envelope.lo-Vec2{r,r},hi=config_.envelope.hi+Vec2{r,r};
+            regions.push_back(quadtree::RefineRegion::box({lo,hi},k));
+        }
+    }
+    tree_.refineRegions(surface,regions);
     layout_ = tree_.download();
     layout_.zones.assign(tree_.leafCount(),mesh::FLUID_ZONE);
     frame_.mesh = makeMesh(grid,layout_);
@@ -95,7 +108,7 @@ void FixedMotion2D::prepare(const Pose2D& pose,bool device) {
 }
 
 const OversetMesh& FixedMotion2D::update(const Pose2D& pose) {
-    if (view_.leaves.count) {
+    if (sizing_ || view_.leaves.count) {
         updateDevice(pose);
         return download();
     }
@@ -144,6 +157,7 @@ DeviceMesh2D FixedMotion2D::updateDevice(const Pose2D& pose) {
     next.neighbors=neighbors_.data();
     next.previous=devicePrevious_.data();
     next.backgroundCount=next.leaves.count;
+    if (sizing_) next.sizing=sizing_->update(pose);
     if (blocks_) connectDevice(pose,next);
     skipped_=view_.leaves.count && !downloaded_;
     zones_.swap(nextDeviceZones_);
@@ -177,6 +191,7 @@ const OversetMesh& FixedMotion2D::download() {
         downloadOverset();
     }
     commitZones();
+    if (sizing_) sizing_->sample(view_,frame_.mesh);
     downloaded_=true;
     return frame_;
 }

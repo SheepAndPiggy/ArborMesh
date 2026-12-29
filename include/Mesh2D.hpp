@@ -8,6 +8,7 @@ struct Mesh {
     std::vector<std::uint8_t> levels, zones, boundaryMask;
     std::vector<double> pointDistance;
     std::vector<std::uint8_t> oversetState, blockId;
+    std::vector<double> targetSize;
     void writeVtu(const std::string& path) const;
     void writeTecplot(const std::string& path) const;
     void writePeriodic(const std::string& path,quadtree::PeriodicAxes axes) const;

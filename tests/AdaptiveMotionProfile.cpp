@@ -10,15 +10,17 @@
 int main(int argc,char** argv) {
     using namespace mesh2d;
     using Clock=std::chrono::steady_clock;
-    if (argc<4 || argc>7 || (std::string(argv[1])!="ibm" && std::string(argv[1])!="ov")) {
-        std::cerr<<"usage: profile ibm|ov level repeats [fixed] [device|stride=N] [trace]\n";
+    if (argc<4 || argc>9 || (std::string(argv[1])!="ibm" && std::string(argv[1])!="ov")) {
+        std::cerr<<"usage: profile ibm|ov level repeats [fixed] [device|stride=N] [trace] [sizing] [hold]\n";
         return 1;
     }
-    bool trace=false, device=false, fixed=false;
+    bool trace=false, device=false, fixed=false, sizing=false, hold=false;
     unsigned stride=0;
     for (int i=4;i<argc;++i) {
         const std::string arg=argv[i];
         if (arg=="trace") trace=true;
+        else if (arg=="sizing") sizing=true;
+        else if (arg=="hold") hold=true;
         else if (arg=="fixed") fixed=true;
         else if (arg=="device") device=true;
         else if (arg.starts_with("stride=")) {
@@ -31,8 +33,9 @@ int main(int argc,char** argv) {
     const bool overset=std::string(argv[1])=="ov";
     const int level=std::stoi(argv[2]), repeats=std::stoi(argv[3]);
     if (level<1 || level>32 || repeats<1) return 1;
-    const MotionGrid cfg{{{-1.5,-1.5},{2.5,1.5}}, {.25,.25}, {-1,1},
-                         static_cast<quadtree::Level>(level), {{-.15,-.34},{1.15,.34}}, 2};
+    MotionGrid cfg{{{-1.5,-1.5},{2.5,1.5}}, {.25,.25}, {-1,1},
+                   static_cast<quadtree::Level>(level), {{-.15,-.34},{1.15,.34}}, 2};
+    if (sizing) cfg.sizing=SizeFieldOptions{};
     const auto wall=readGeometry("pitch/wall.xy");
     const OversetInput blocks({"pitch/layers.xy"});
     std::ifstream file("pitch/poses.txt");
@@ -40,6 +43,7 @@ int main(int argc,char** argv) {
     double t,a,x,y;
     while (file>>t>>a>>x>>y) path.push_back({{.25,0},a*(std::numbers::pi/180),{x,y}});
     if (path.size()<2 || !file.eof()) return 1;
+    if (hold) std::fill(path.begin(),path.end(),path.front());
     std::cout<<"run,frame,setup,ms,n,output,links,reused,cache,search\n";
     auto measure=[&]<class Grid>() {
         for (int r=-1;r<repeats;++r) {

@@ -145,6 +145,23 @@ mkdir -p results
 
 下方任一运动命令均可追加 `--export-every 8`，保留首尾帧并每 8 步导出一次。中间步骤照常计算，不下载整帧数组。默认仍导出全部帧。详见 [CUDA 调用示例、指针有效期和性能对照](docs/device-motion-2d.md)。
 
+## 二维动态尺寸场
+
+先准备参考轮廓和运动轨迹，再添加 `--feature-size`。以下命令生成 33 帧二维网格。
+
+```bash
+python3 examples/pitch2d.py pitch --steps 32
+./build/arbormesh2d --geometry pitch/wall.xy --domain -1.5 -1.5 2.5 1.5 \
+  --root .25 .25 --level 7 --seed -1 1 --cut-layers 2 \
+  --motion pitch/poses.txt --pivot .25 0 --adaptive-motion \
+  --feature-size --circle-points 20 --gap-layers 4 --gradation 1.3 \
+  --check-background --out pitch/adaptive-sizes
+```
+
+用 ParaView 打开 `pitch/adaptive-sizes/motion.pvd`，按 `target_size` 显示每帧的单元中心目标边长，按 `level` 查看实际加密。去掉 `--adaptive-motion` 可保持背景编号，固定背景可能需要更多显存。使用 OverSet 时将 `--geometry pitch/wall.xy` 改为 `--overset-block pitch/layers.xy`。目标尺寸取自真实壁面，近壁块跟随刚体运动。每次重跑请更换输出目录。
+
+可追加 `--export-every 4` 减少写出帧。运动模式的尺寸结果随 VTU 保存，单文件 `--size-field-csv`、中轴输出及局部加密区域只用于静态命令。多条轮廓共用同一刚体姿态。
+
 ## 二维 GPU 流场转移
 
 需要在运动步之间保留单元平均值时，可在 C++ 中使用 [FlowField2D](include/FlowField2D.hpp)。首次网格调用 `field.initialize(mesh)`，随后每次 `grid.updateDevice(pose)` 后调用 `field.transfer(mesh)`，可直接从 CUDA 核函数读写返回的设备视图。支持固定背景和自适应 IBM、OverSet。原有网格命令不会自动分配流场。

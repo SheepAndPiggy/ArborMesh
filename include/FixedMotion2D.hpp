@@ -5,7 +5,7 @@
 #include <optional>
 
 namespace mesh2d {
-namespace motion { struct Donors; }
+namespace motion { struct Donors; class Sizing; }
 // Absolute rigid transform, not an increment from the preceding frame.
 struct Pose2D {
     Vec2 pivot;
@@ -19,6 +19,7 @@ struct MotionGrid {
     Box envelope; // contains every posed wall (IBM) or Top (OverSet)
     unsigned layers = 0;
     quadtree::PeriodicAxes periodic = quadtree::PeriodicAxes::None;
+    std::optional<SizeFieldOptions> sizing{};
 };
 
 void transform(Geometry& geometry, const Pose2D& pose);
@@ -64,6 +65,7 @@ private:
     gpu::DeviceArray<std::uint8_t> zones_, nextDeviceZones_, deviceFlags_;
     gpu::DeviceArray<unsigned> devicePrevious_;
     std::shared_ptr<motion::Donors> donors_;
+    std::shared_ptr<motion::Sizing> sizing_;
     DeviceMesh2D view_;
     Pose2D pose_;
     bool ready_=false, downloaded_=false, skipped_=false;
