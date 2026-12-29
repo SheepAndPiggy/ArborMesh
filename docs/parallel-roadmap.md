@@ -28,33 +28,41 @@ OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保�
 - 分开记录读取、LBVH、加密、粗化、平衡、分类、挖洞、邻接、供体、交换和迁移、文件输出、整次时间、各卡同时存活的峰值分配以及进程峰值 RSS。没有执行的阶段标为未涉及。并行阶段用墙钟，重叠区间不能相加。先预热，正式运行至少三次保留原始观测和中位数。运动按首帧和稳态分列。
 - 强扩展用相同问题的单卡耗时除以多卡耗时，效率再除以卡数。弱扩展保持每卡工作量相当，列出实际最大与平均负载、交换占比和耗时。没有同条件单卡基线时不报加速比。
 
-## 双卡静态 IBM 验收
+## 多卡静态 IBM 验收
 
-**状态为已编译的实验路径，尚无实体双卡结果。** 只支持一份静态三维物面、指定层级、一个或多个流体种子、平移周期。每台设备构建自己的几何 LBVH。分区粒度为完整根单元，当前按数量对半分，不能拆分单个热根。各设备只持有本区叶，跨界一层叶另存。尚未接入尺寸场、CUT 附加层、动态迁移或 OverSet。
+**状态为已编译的实验路径，尚无实体多卡结果。** 只支持一份静态三维物面、指定层级、一个或多个流体种子、平移周期。每台设备构建自己的几何 LBVH。分区粒度为完整根单元，按根数量划分为与设备列表等长的连续区间，不能拆分单个热根。各设备只持有本区叶，跨界一层叶另存。尚未接入尺寸场、CUT 附加层、动态迁移或 OverSet。
 
 先在各候选计算节点运行只读资源检查，记录 UUID、型号、显存、进程、驱动、编译器和互联矩阵。仅使用与编译架构匹配的空闲设备。示例的设备号是占位示例，须换成已协调的空闲卡。脚本默认只打印状态，显式指定设备才启动测试。它不覆盖已有的受限 CUDA 掩码，检查无法替代调度器预留。
 
 ```bash
-python3 tests/dual_gpu_check.py
+python3 tests/multi_gpu_check.py
 cmake -S . -B build -G Ninja -DBUILD_TESTING=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j 2 --target partition3d_test dual_ibm_test arbormesh_dual3d
+cmake --build build -j 2 --target partition3d_test multi_ibm_test arbormesh_multi3d
 ./build/partition3d_test
-python3 tests/dual_gpu_check.py --devices 0 1 --bin build
+python3 tests/multi_gpu_check.py --devices 0 1 2 --bin build
 ```
 
-`dual_ibm_test` 要求恰好两张可见卡。先在设备 0 生成一次原始单卡参考，释放该网格后再生成同一双卡网格。检查全部叶键、晶格、标志、区域、幽灵副本、两侧寻址与面片集合。预定 8 种周期组合各做两种位置和传输策略，再对三轴周期增加内外双种子，总计 17 次。只以最后的通过行和退出码 0 判定成功。这个对照会保存小网格的完整主机参考，不用于测量容量。
+`multi_ibm_test` 使用全部可见卡，要求至少两张。先在设备 0 生成一次原始单卡参考，释放该网格后再用指定设备共同生成同一网格。检查全部叶键、晶格、标志、区域、幽灵副本、两侧寻址与面片集合。预定 8 种周期组合各做两种位置和传输策略，再反转设备顺序，对三轴周期增加内外双种子，总计 17 次。只以最后的通过行和退出码 0 判定成功。这个对照会保存小网格的完整主机参考，不用于测量容量。
 
-`DualIbm3D` 的 `view(r)` 只在该实例存活时有效。消费者须先选择 `device(r)`，结束访问后再销毁实例。单个分区不能交给要求完整背景的例程。对 `interface(i,d)` 返回范围内每个面，`ghosts[f.ghost].local` 是对侧局部号，`peerBase` 加该值是对侧当步全局号，`f.reverse` 指向另一侧的面表。两侧 `key(f)` 相同，`rectangle(f)` 在当前侧坐标中，邻侧需加 `f.shift(grid)`。周期自配对若未越过分区，不占跨区面表。
+链接独立目标 `arbormesh_multigpu` 并包含 `MultiGpuIbm3D.hpp`。构造时传入至少两个互异的可见设备号。每个分区至少需要一个完整根，设备数没有固定为 2、4 或 8。根区间的面邻和棱邻决定可能的通信对象。平衡时只从已压缩的跨区叶列表提取每条通道的数据。最终按接收区去重面邻幽灵叶，跨棱平衡的临时副本会释放。每条有向通道分别查询 peer 能力。交换汇总报告 peer API 和主机中转的字节数，混合时显示 `transport=mixed`。
 
-计时用同一进程的同一组可见设备，每次执行一个命令。先分别预热，再轮换顺序运行。通过调度器限定两张卡，以下编号为限定后的逻辑编号。省略输出目录时只测建网。若测文件写入，各次指定不同的新目录。
+### 读取分区和反向表
+
+- `MultiGpuIbm3D::view(r)` 只在该实例存活时有效。先选择 `device(r)`，结束访问后再销毁实例。单个分区不能交给要求完整背景的例程。旧的两卡构造入口转发到同一实现。
+- `rank`、`f.peer` 是设备列表内从 0 起的分区号。用 `device(f.peer)` 取得对应的 CUDA 逻辑设备号。设备号可以不连续、非升序。各表指针只在所属设备上借用，跨卡访问须通过显式通信。
+- 对 `interface(i,d)` 范围内每个面，`f.reverse` 指向对侧整张跨区面表的行号。面表按本区叶、方向、象限排序。方向 0–5 为 −X、+X、−Y、+Y、−Z、+Z。等层整面象限为 4，粗细子面为 0–3。
+- `f.ghost` 索引本卡紧凑幽灵表，`ghosts[f.ghost].local` 是远端局部号。`remoteId(f)` 返回 `offsets[f.peer] + ghosts[f.ghost].local`。本区叶号加 `base` 是当前布局的全局序号。旧 `peerBase` 仅两区有意义。静态对象不原位变更，重建后须重新获取视图。
+- 两侧 `key(f)` 相同，`rectangle(f)` 在当前侧坐标中，邻侧需加 `f.shift(grid)`。周期自配对若未越过分区，不占跨区面表。分区所有权随重分区改变，键依赖晶格与当前叶划分。
+
+计时用同一进程的同一组可见设备，每次执行一个命令。先分别预热，再轮换顺序运行。通过调度器限定实际可用的卡，以下编号为限定后的逻辑编号。省略输出目录时只测建网。若测文件写入，各次指定不同的新目录。
 
 ```bash
 args=(--surface examples/wall.vtu --domain -2 -1.5 -1 2 1.5 1 --root-count 4 2 2 --level 5 --seed -1.9 -1.4 -.97 --periodic xz)
-./build/arbormesh_dual3d --device 0 "${args[@]}"
-./build/arbormesh_dual3d --devices 0 1 "${args[@]}"
-./build/arbormesh_dual3d --devices 0 1 --host-staging "${args[@]}" --out example-dual
+./build/arbormesh_multi3d --device 0 "${args[@]}"
+./build/arbormesh_multi3d --devices 0 1 "${args[@]}"
+./build/arbormesh_multi3d --devices 0 1 2 --host-staging "${args[@]}" --out example-multi
 ```
 
-- `roots_s` 含设备选择和根网格准备。`balance_s` 含边界筛选与标记。`exchange_s` 是平衡轮次的传输墙钟，`halo_bytes` 是两个方向的逻辑有效载荷，主机中转需两段传输。`transport=peer-api` 只说明调用 peer API，驱动可能中转。代码不改全局 peer 开关。
-- `adjacency_s` 为双卡局部面缓存构造，单卡沿用分类内查找。`classification_s` 包括边界标号、主机合并、上传最终幽灵叶与面表。`interface_host_bytes` 仅统计此步骤中主机边界数组数据量，不含种子和运行库开销。`build_s` 为建网，`total_s` 含读文件、可选写出和析构。
+- `roots_s` 含设备选择和根网格准备。`balance_s` 含边界筛选与标记。`exchange_s` 是平衡轮次的传输墙钟，`halo_bytes` 是所有通道的逻辑有效载荷，主机中转需两段传输。`transport=peer-api` 只说明调用 peer API，驱动可能中转。代码不改全局 peer 开关。
+- `adjacency_s` 为多卡局部面缓存构造，单卡沿用分类内查找。`classification_s` 包括边界标号、主机合并、上传最终幽灵叶与面表。`interface_host_bytes` 仅统计此步骤中主机边界数组数据量，不含种子和运行库开销。`build_s` 为建网，`total_s` 含读文件、可选写出和析构。
 - Linux GNU/Clang 测试构建报告 `explicit_peak_bytes` 和 `allocation_calls`，只覆盖链接器可见的 cudaMalloc/cudaFree。该值不含驱动、上下文和库内部隐式申请。进程峰值 RSS 单位为 KiB。单卡结果不额外构造跨卡表，多卡额外成本保留在时间内。

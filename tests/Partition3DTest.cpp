@@ -56,7 +56,7 @@ struct DSU {
 };
 
 using Pair=std::tuple<unsigned,unsigned,unsigned>;
-void verify(unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false) {
+void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false) {
     GridGeometry g;
     g.periodic=PeriodicAxes(axes);
     g.unitLevel=4;
@@ -70,28 +70,35 @@ void verify(unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false
         g.unitCount[a]=shape[a]*8;
         size*=g.unitCount[a];
     }
-    const auto roots=divide(g);
-    std::array<Forest,2> trees;
+    const auto roots=divide(g,ranks);
+    std::vector<Forest> trees(ranks);
     for (auto code:roots.codes) {
-        auto& t=trees[roots.ranges[1].owns(code)];
+        auto& t=trees[owner(roots.ranges,code)];
         if (uniform) t.emit(code,1,false);
         else t.refine(g,code,1);
     }
     for (unsigned pass=0;pass<8;++pass) {
-        const unsigned base=trees[0].data.codes.size(),total=base+trees[1].data.codes.size();
-        std::array<Border,2> border;
+        std::vector<std::uint64_t> offsets{0};
+        std::vector<unsigned> rank;
+        for (unsigned r=0;r<ranks;++r) {
+            const auto n=trees[r].data.codes.size();
+            offsets.push_back(offsets.back()+n);
+            rank.insert(rank.end(),n,r);
+        }
+        const unsigned total=offsets.back();
+        std::vector<Border> border(ranks);
         std::vector<unsigned> raster(size,UINT32_MAX);
         std::vector<unsigned> cut(total),levels(total),expected(total);
         auto slot=[&](int x,int y,int z) {
             return (z*g.unitCount[1]+y)*g.unitCount[0]+x;
         };
-        for (unsigned r=0;r<2;++r) {
+        for (unsigned r=0;r<ranks;++r) {
             const auto t=trees[r].view(g);
             for (unsigned i=0;i<t.count;++i) {
-                auto id=i+r*base;
+                auto id=i+offsets[r];
                 cut[id]=t.flags[i];
                 levels[id]=t.levels[i];
-                if (exportLeaf(t,roots.ranges[1-r],i))
+                if (exportLeaf(t,roots.ranges[r],i,true))
                     border[r].leaves.push_back({t.codes[i],i,t.levels[i],t.flags[i],0});
                 unsigned u[3];
                 morton::decode(t.codes[i],u[0],u[1],u[2]);
@@ -134,26 +141,31 @@ void verify(unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false
                 if (dist!=1) continue;
                 if (!cut[i] && !cut[j]) {
                     full.join(i,j);
-                    if ((i<base)==(j<base)) local.join(i,j);
+                    if (rank[i]==rank[j]) local.join(i,j);
                 }
-                if (i<base && j>=base)
-                    interfaces.emplace(i,j-base,dx ? (dx>0) : dy ? 2+(dy>0) : 4+(dz>0));
+                if (rank[i]!=rank[j])
+                    interfaces.emplace(i,j,dx ? (dx>0) : dy ? 2+(dy>0) : 4+(dz>0));
             }
         }
         bool changed=false;
-        for (unsigned r=0;r<2;++r) {
+        std::vector<Forest> nextTrees(ranks);
+        for (unsigned r=0;r<ranks;++r) {
             const auto t=trees[r].view(g);
             std::vector<unsigned> bits((t.count+31)/32);
             for (unsigned i=0;i<t.count;++i)
                 mark(t,roots.ranges[r],t.codes[i],t.levels[i],t.flags[i],bits.data());
             const auto initial=bits;
-            for (const auto& leaf:border[1-r].leaves)
-                mark(t,roots.ranges[r],leaf.code,leaf.level,leaf.flags,bits.data());
+            for (auto peer:roots.peers[r]) {
+                const auto other=trees[peer].view(g);
+                for (const auto& leaf:border[peer].leaves)
+                    if (exportLeaf(other,roots.ranges[r],leaf.local))
+                        mark(t,roots.ranges[r],leaf.code,leaf.level,leaf.flags,bits.data());
+            }
             Forest next;
             for (unsigned i=0;i<t.count;++i) {
                 const auto split=(bits[i/32]>>(i%32))&1;
                 if (split && !(initial[i/32]&(1u<<(i%32)))) ++remoteSplits;
-                check(split==expected[i+r*base],"split mask differs from raster");
+                check(split==expected[i+offsets[r]],"split mask differs from raster");
                 if (split) {
                     check(!t.flags[i],"split CUT");
                     changed=true;
@@ -161,56 +173,66 @@ void verify(unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false
                         next.emit(childCode(g,t.codes[i],t.levels[i],k),t.levels[i]+1,false);
                 } else next.emit(t.codes[i],t.levels[i],t.flags[i]);
             }
-            trees[r]=std::move(next);
+            nextTrees[r]=std::move(next);
         }
-        if (changed) continue;
-        for (unsigned r=0;r<2;++r)
+        if (changed) {trees.swap(nextTrees); continue;}
+        for (unsigned r=0;r<ranks;++r)
             for (const auto& leaf:border[r].leaves)
-                border[r].labels.push_back(local.get(r*base+leaf.local)-r*base);
+                border[r].labels.push_back(local.get(offsets[r]+leaf.local)-offsets[r]);
         border[0].seeds.push_back(local.get(0));
         const auto merged=stitch(g,roots.ranges,border);
-        PartitionView3D views[2];
-        for (unsigned r=0;r<2;++r) {
-            const auto& labels=merged[r].fluidLabels;
+        std::vector<PartitionView3D> views(ranks);
+        for (unsigned r=0;r<ranks;++r) {
+            const auto& m=merged[r];
             const auto t=trees[r].view(g);
             for (unsigned i=0;i<t.count;++i) if (!t.flags[i]) {
-                const auto id=i+r*base;
-                check(std::binary_search(labels.begin(),labels.end(),local.get(id)-r*base)==
+                const auto id=i+offsets[r];
+                check(std::binary_search(m.fluidLabels.begin(),m.fluidLabels.end(),local.get(id)-offsets[r])==
                       (full.get(id)==full.get(0)),"disconnected fluid");
             }
-            views[r]={g,t.codes,t.levels,t.flags,nullptr,border[1-r].leaves.data(),merged[r].faces.data(),
-                      t.count,unsigned(border[1-r].leaves.size()),unsigned(merged[r].faces.size()),r,
-                      r*base,(1-r)*base};
+            views[r]={g,t.codes,t.levels,t.flags,nullptr,m.ghosts.data(),m.faces.data(),
+                      t.count,unsigned(m.ghosts.size()),unsigned(m.faces.size()),r,
+                      offsets[r],ranks==2 ? offsets[1-r] : UINT64_MAX,offsets.data(),ranks};
         }
-        for (unsigned i=0;i<views[0].faceCount;++i) {
-            auto a=views[0].faces[i];
-            const auto b=merged[1].faces.at(a.reverse);
-            const auto row=views[0].interface(a.local,a.direction);
-            check(row.first<=i && row.first+row.count>i && row.count==(a.owner && a.quadrant!=4 ? 4u:1u),
-                  "interface row");
-            check(b.reverse==i && a.owner!=b.owner && a.direction==(b.direction^1),"reverse");
-            check(views[0].key(a)==views[1].key(b),"face key");
-            check(interfaces.erase({a.local,b.local,a.direction})==1,"extra pair");
-            const auto box=views[0].rectangle(a),other=views[1].rectangle(b);
-            for (int d=0;d<3;++d) {
-                double shift=d==a.direction/2 ? a.shift(g) : 0;
-                check(box.lo[d]==other.lo[d]+shift && box.hi[d]==other.hi[d]+shift,"shifted rectangle");
-            }
-            check(a.shift(g)==-b.shift(g),"reverse shift");
-            if (a.periodic) ++wrapped;
-            if (a.quadrant!=4) {
-                ++fans;
-                unsigned u[3];
-                auto fine=a.owner ? views[1].codes[b.local] : views[0].codes[a.local];
-                morton::decode(fine,u[0],u[1],u[2]);
-                const auto h=cellUnits(g,a.owner ? views[1].levels[b.local] : views[0].levels[a.local]);
-                unsigned q=0,bit=1;
-                for (int d=0;d<3;++d) if (d!=a.direction/2) {
-                    if (u[d]&h) q|=bit;
-                    bit*=2;
+        for (auto v:views) {
+            std::set<std::uint64_t> unique;
+            for (unsigned i=0;i<v.faceCount;++i) {
+                auto a=v.faces[i];
+                check(std::binary_search(roots.peers[v.rank].begin(),roots.peers[v.rank].end(),a.peer),
+                      "undiscovered peer");
+                const auto& peer=views.at(a.peer);
+                const auto b=merged[a.peer].faces.at(a.reverse);
+                const auto row=v.interface(a.local,a.direction);
+                check(row.first<=i && row.first+row.count>i && row.count==(a.owner && a.quadrant!=4 ? 4u:1u),
+                      "interface row");
+                check(b.reverse==i && b.peer==v.rank && a.owner!=b.owner && a.direction==(b.direction^1),
+                      "reverse");
+                check(v.key(a)==peer.key(b),"face key");
+                const auto gid=v.remoteId(a);
+                unique.insert(gid);
+                check(gid==peer.base+b.local && peer.remoteId(b)==v.base+a.local,"ghost global ID");
+                check(interfaces.erase({unsigned(v.base)+a.local,unsigned(gid),a.direction})==1,"extra pair");
+                const auto box=v.rectangle(a),other=peer.rectangle(b);
+                for (int d=0;d<3;++d) {
+                    const double shift=d==a.direction/2 ? a.shift(g) : 0;
+                    check(box.lo[d]==other.lo[d]+shift && box.hi[d]==other.hi[d]+shift,"shifted rectangle");
                 }
-                check(q==a.quadrant,"quadrant");
+                check(a.shift(g)==-b.shift(g),"reverse shift");
+                if (a.periodic && a.owner) ++wrapped;
+                if (a.quadrant!=4 && a.owner) {
+                    ++fans;
+                    unsigned u[3];
+                    morton::decode(peer.codes[b.local],u[0],u[1],u[2]);
+                    const auto h=cellUnits(g,peer.levels[b.local]);
+                    unsigned q=0,bit=1;
+                    for (int d=0;d<3;++d) if (d!=a.direction/2) {
+                        if (u[d]&h) q|=bit;
+                        bit*=2;
+                    }
+                    check(q==a.quadrant,"quadrant");
+                }
             }
+            check(unique.size()==v.ghostCount,"duplicate or unused ghosts");
         }
         check(interfaces.empty(),"missing cross-partition faces");
         check(!border[0].leaves.empty(),"empty border");
@@ -226,13 +248,16 @@ void verify(unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false
 
 int main() {
     try {
-        for (unsigned axes=0;axes<8;++axes) {
-            verify(axes,3,2,2);
-            verify(axes,4,1,1);
-            verify(axes,2,2,2);
-            verify(axes,1,1,2,true);
+        unsigned cases=0;
+        for (unsigned ranks:{2,3,4,5,8,12}) {
+            for (unsigned axes=0;axes<8;++axes) {
+                verify(ranks,axes,3,2,2); ++cases;
+                if (ranks<=4) {verify(ranks,axes,4,1,1); ++cases;}
+                if (ranks<=8) {verify(ranks,axes,2,2,2); ++cases;}
+                if (ranks==2) {verify(ranks,axes,1,1,2,true); ++cases;}
+            }
         }
-        std::cout<<"32 CPU comparisons, hanging patches "<<fans<<", periodic "<<wrapped
+        std::cout<<cases<<" CPU comparisons, hanging patches "<<fans<<", periodic "<<wrapped
                  <<", splits requiring remote leaves "<<remoteSplits<<'\n';
         check(fans && wrapped && remoteSplits,"missing interface coverage");
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}

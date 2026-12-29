@@ -11,10 +11,12 @@ struct Range {
 
 struct Roots {
     std::vector<MortonCode> codes;
-    unsigned cut;
-    Range ranges[2];
+    std::vector<unsigned> first;
+    std::vector<Range> ranges;
+    std::vector<std::vector<unsigned>> peers;
 };
-Roots divide(const GridGeometry& grid);
+Roots divide(const GridGeometry& grid,unsigned ranks);
+unsigned owner(std::span<const Range> ranges,MortonCode key);
 
 // Probe a point on the other side of a face. A whole root belongs to one
 // rank, so all quadrants across a face have the same destination.
@@ -40,16 +42,19 @@ OCTREE_HD MortonCode edgeProbe(const GridGeometry& g,const unsigned u[3],unsigne
     return morton::encode(p[0],p[1],p[2]);
 }
 
-OCTREE_HD bool exportLeaf(OcTreeDeviceView t,Range peer,unsigned i) {
+OCTREE_HD bool matches(Range range,MortonCode p,bool outside) {
+    return p!=UINT64_MAX && range.owns(p)!=outside;
+}
+OCTREE_HD bool exportLeaf(OcTreeDeviceView t,Range range,unsigned i,bool outside=false) {
     unsigned u[3];
     morton::decode(t.codes[i],u[0],u[1],u[2]);
     const auto h=cellUnits(t.grid,t.levels[i]), mask=unitsPerRoot(t.grid)-1;
     for (int a=0;a<3;++a) {
-        if (!(u[a]&mask) && peer.owns(probe(t.grid,u,h,2*a))) return true;
-        if (!((u[a]+h)&mask) && peer.owns(probe(t.grid,u,h,2*a+1))) return true;
+        if (!(u[a]&mask) && matches(range,probe(t.grid,u,h,2*a),outside)) return true;
+        if (!((u[a]+h)&mask) && matches(range,probe(t.grid,u,h,2*a+1),outside)) return true;
     }
     if (t.flags[i]&LeafSurface)
-        for (int a=0;a<3;++a) if (peer.owns(edgeProbe(t.grid,u,h,a))) return true;
+        for (int a=0;a<3;++a) if (matches(range,edgeProbe(t.grid,u,h,a),outside)) return true;
     return false;
 }
 
@@ -99,9 +104,10 @@ struct Border {
 };
 struct Stitch {
     std::vector<InterfaceFace3D> faces;
+    std::vector<HaloLeaf3D> ghosts;
     std::vector<unsigned> fluidLabels;
 };
-std::array<Stitch,2> stitch(const GridGeometry& grid,const Range (&ranges)[2],
-                            std::array<Border,2>& border);
+std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> ranges,
+                           std::span<Border> border);
 
 } // namespace octree::partition

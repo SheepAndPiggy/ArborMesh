@@ -1,8 +1,9 @@
 // Opt-in static IBM generator and matched one-device timing baseline.
-#include "DualIbm3D.hpp"
+#include "MultiGpuIbm3D.hpp"
 #include "OcTreeVtuWriter.hpp"
 #include "RootSpacing.hpp"
 #include "SurfaceMesh.hpp"
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <iostream>
@@ -54,7 +55,7 @@ double elapsed(Clock::time_point start) {
     return std::chrono::duration<double>(Clock::now()-start).count();
 }
 struct Options {
-    std::array<int,2> devices{-1,-1};
+    std::vector<int> devices;
     std::string surface,out;
     octree::Domain domain{};
     unsigned roots[3]{};
@@ -82,13 +83,16 @@ Options parse(int argc,char** argv) {
     while (++i<argc) {
         const std::string_view key=argv[i];
         if (key=="--devices" || key=="--device") {
-            if (o.devices[0]!=-1) throw std::invalid_argument("select devices only once");
-            number(o.devices[0]);
-            if (key=="--devices") {
-                number(o.devices[1]);
-                if (o.devices[1]<0 || o.devices[0]==o.devices[1])
-                    throw std::invalid_argument("two distinct devices required");
-            }
+            if (!o.devices.empty()) throw std::invalid_argument("select devices only once");
+            do {
+                int id;
+                number(id);
+                if (id<0 || std::find(o.devices.begin(),o.devices.end(),id)!=o.devices.end())
+                    throw std::invalid_argument("device ordinals must be nonnegative and unique");
+                o.devices.push_back(id);
+            } while (key=="--devices" && i+1<argc && !std::string_view(argv[i+1]).starts_with("--"));
+            if (key=="--devices" && o.devices.size()<2)
+                throw std::invalid_argument("specify two or more devices");
         } else if (key=="--surface") o.surface=next();
         else if (key=="--domain") {point(o.domain.min);point(o.domain.max);}
         else if (key=="--root-count") {for (auto& count:o.roots) number(count);}
@@ -103,8 +107,8 @@ Options parse(int argc,char** argv) {
             }
         } else throw std::invalid_argument("unknown option "+std::string(key));
     }
-    if (o.devices[0]<0 || o.surface.empty() || !o.level || o.level>22 || o.seeds.empty() ||
-        (o.stage && o.devices[1]<0)) throw std::invalid_argument("invalid static IBM options, see --help");
+    if (o.devices.empty() || o.surface.empty() || !o.level || o.level>22 || o.seeds.empty() ||
+        (o.stage && o.devices.size()==1)) throw std::invalid_argument("invalid static IBM options, see --help");
     if (!o.out.empty() && std::filesystem::exists(o.out))
         throw std::invalid_argument("use a new output directory");
     return o;
@@ -119,13 +123,13 @@ void run(const Options& o) {
     const mesh::SurfaceMesh surface(o.surface);
     const auto read=elapsed(start);
     const auto build=Clock::now();
-    octree::DualIbmStats s;
+    octree::MultiGpuIbmStats s;
     double write=0;
     std::uint64_t count=0;
-    if (o.devices[1]>=0) {
-        octree::DualIbm3D result(o.devices,o.domain,size,surface.geometry(),o.level,o.seeds,axes,o.stage);
+    if (o.devices.size()>1) {
+        octree::MultiGpuIbm3D result(o.devices,o.domain,size,surface.geometry(),o.level,o.seeds,axes,o.stage);
         s=result.stats();
-        for (unsigned r=0;r<2;++r) {
+        for (unsigned r=0;r<result.rankCount();++r) {
             auto v=result.view(r);
             count+=v.count;
             std::cout<<"rank="<<r<<" device="<<result.device(r)<<" base="<<v.base<<" owned="<<v.count
@@ -172,7 +176,8 @@ void run(const Options& o) {
              <<" refine_s="<<s.refine<<" balance_s="<<s.balance<<" adjacency_s="<<s.adjacency
              <<" classification_s="<<s.classification<<" exchange_s="<<s.exchange
              <<" waves="<<s.waves<<" halo_bytes="<<s.waveBytes<<" interface_host_bytes="<<s.hostInterfaceBytes
-             <<" transport="<<(o.devices[1]<0 ? "none" : s.peerCopy ? "peer-api" : "host")
+             <<" peer_bytes="<<s.peerBytes<<" staged_bytes="<<s.stagedBytes
+             <<" transport="<<(o.devices.size()==1 ? "none" : !s.peerBytes ? "host" : s.stagedBytes ? "mixed" : "peer-api")
              <<" build_s="<<s.total<<" write_s="<<write<<" total_s="<<total<<" rss_kib="<<rss.ru_maxrss<<'\n';
 #ifdef ARBORMESH_TRACE_ALLOCATIONS
     for (auto [device,info]:usage)
@@ -184,10 +189,10 @@ void run(const Options& o) {
 int main(int argc,char** argv) {
     try {
         if (argc==2 && std::string_view(argv[1])=="--help") {
-            std::cout<<"arbormesh_dual3d (--devices i j [--host-staging] | --device i) --surface file\n"
+            std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] | --device i) --surface file\n"
                        "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory]\n"
-                       "  Without --out report timings only. Dual mode requires at least two roots.\n";
+                       "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";
             return 0;
         }
         run(parse(argc,argv));

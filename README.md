@@ -388,6 +388,19 @@ python3 -B examples/flexible_wings.py periodic-wings --modes
 
 新增接口的耗时、显存、逐帧核对与复现命令见[三维网格接入验证](docs/mesh-access-validation-3d.md)，包括共享采样、有限线段可见性、外部加密与材料点映射。
 
+## 单机多 GPU 静态 IBM（实验）
+
+该版本已通过编译和 CPU 分区对照，实体多卡结果待验证。显式构建独立程序。先确认可用设备，使用 `--devices` 列出参与同一网格的两张或更多可见卡。下面示例需要四张空闲卡，设备编号按实际分配修改。
+
+```bash
+cmake --build build -j 2 --target arbormesh_multi3d
+./build/arbormesh_multi3d --devices 0 1 2 3 --surface examples/wall.vtu \
+  --domain -2 -1.5 -1 2 1.5 1 --root-count 4 2 2 --level 5 \
+  --seed -1.9 -1.4 -.97 --periodic xz --out results/parallel
+```
+
+在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格、尺寸场和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
+
 ## 三维近壁体网格预检
 
 可单独检查 HEX8、HEX27、TET4 和 TET10。只读取文件，无需 GPU。第二条命令另外要求最小归一化 Jacobian 达到 0.1，阈值按项目要求选择。

@@ -1,10 +1,13 @@
 // Explicit hardware acceptance. Never run as part of an ordinary CTest suite.
-#include "DualIbm3D.hpp"
+#include "MultiGpuIbm3D.hpp"
 #include "FacePatches3D.hpp"
 #include "BackgroundQuality.hpp"
+#include "RootSpacing.hpp"
 #include <cmath>
 #include <iostream>
 #include <set>
+#include <numeric>
+#include <algorithm>
 #include <tuple>
 
 namespace {
@@ -33,22 +36,24 @@ __global__ void consume(PartitionView3D v,unsigned* errors) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=v.faceCount) return;
     const auto f=v.faces[i];
-    if (f.local>=v.count || f.ghost>=v.ghostCount || f.direction>=6) {
+    if (f.local>=v.count || f.ghost>=v.ghostCount || f.direction>=6 || f.peer>=v.rankCount || f.peer==v.rank) {
         atomicAdd(errors,1u);
         return;
     }
     const auto row=v.interface(f.local,f.direction);
     const auto rect=v.rectangle(f);
     bool valid=i>=row.first && i-row.first<row.count;
+    valid &= v.remoteId(f)>=v.offsets[f.peer] && v.remoteId(f)<v.offsets[f.peer+1];
     valid &= row.count==(f.owner && f.quadrant!=4 ? 4 : 1);
     for (int a=0;a<3;++a)
         valid &= a==f.direction/2 ? rect.hi[a]==rect.lo[a] : rect.hi[a]>rect.lo[a];
     if (!valid) atomicAdd(errors,1u);
 }
 
-void verify(PeriodicAxes axes,bool staged,double dz,bool inner) {
+void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double dz,bool inner) {
     const Domain domain{{-2,-1.5,-1},{2,1.5,1}};
-    const mesh::Vec3d spacing{1.,1.5,1.};
+    const unsigned ranks=devices.size();
+    const mesh::Vec3d spacing{1.,1.5,mesh::rootSpacing(2.,std::max(2u,(ranks+7)/8))};
     auto geom=box(dz);
     std::vector<mesh::Vec3d> seeds{{-1.9,-1.4,-.97}};
     if (inner) seeds.push_back({0,0,dz});
@@ -70,22 +75,25 @@ void verify(PeriodicAxes axes,bool staged,double dz,bool inner) {
         const auto v=table.build(t.deviceView());
         patches=read(v.patches,v.count);
     }
-    DualIbm3D result({0,1},domain,spacing,geom,level,seeds,axes,staged);
+    MultiGpuIbm3D result(devices,domain,spacing,geom,level,seeds,axes,staged);
     int active=-1;
     gpu::check(cudaGetDevice(&active),"check restored CUDA device");
-    require(active==0 && result.device(0)!=result.device(1),"device mismatch");
+    require(active==0 && result.rankCount()==ranks,"device mismatch");
     const auto& stats=result.stats();
     require(stats.waveBytes && stats.hostInterfaceBytes && (!staged || !stats.peerCopy),"no exchange");
-    std::array<PartitionView3D,2> views;
-    std::array<std::vector<InterfaceFace3D>,2> faces;
-    std::array<std::vector<HaloLeaf3D>,2> ghosts;
-    const unsigned cut=result.view(0).count;
-    require(cut && cut+result.view(1).count==reference.codes.size(),"total leaves");
-    for (unsigned r=0;r<2;++r) {
+    require(stats.waveBytes==stats.peerBytes+stats.stagedBytes,"missing communication counts");
+    std::vector<PartitionView3D> views(ranks);
+    std::vector<std::vector<InterfaceFace3D>> faces(ranks);
+    std::vector<std::vector<HaloLeaf3D>> ghosts(ranks);
+    std::vector<std::uint64_t> offsets{0};
+    for (unsigned r=0;r<ranks;++r) offsets.push_back(offsets.back()+result.view(r).count);
+    require(offsets.back()==reference.codes.size(),"total leaves");
+    for (unsigned r=0;r<ranks;++r) {
         const auto owned=result.download(r);
         gpu::check(cudaSetDevice(result.device(r)),"select test device");
         auto v=result.view(r);
-        require(v.grid==grid && v.base==r*cut && v.peerBase==(1-r)*cut && v.faceCount,"global numbering");
+        require(v.grid==grid && v.base==offsets[r] && v.faceCount && v.rankCount==ranks &&
+                devices[r]==result.device(r) && read(v.offsets,ranks+1)==offsets,"global numbering");
         gpu::DeviceArray<unsigned> errors(1);
         errors.fillBytes(0);
         consume<<<(v.faceCount+127)/128,128>>>(v,errors.data());
@@ -99,12 +107,7 @@ void verify(PeriodicAxes axes,bool staged,double dz,bool inner) {
         }
         ghosts[r]=read(v.ghosts,v.ghostCount);
         faces[r]=read(v.faces,v.faceCount);
-        for (auto leaf:ghosts[r]) {
-            const auto i=v.peerBase+leaf.local;
-            require(leaf.local<result.view(1-r).count && leaf.code==reference.codes.at(i) &&
-                    leaf.level==reference.levels[i] && leaf.flags==reference.flags[i] &&
-                    leaf.zone==reference.zones[i],"stale or misrouted ghost");
-        }
+        v.offsets=offsets.data();
         v.codes=reference.codes.data()+v.base;
         v.levels=reference.levels.data()+v.base;
         v.ghosts=ghosts[r].data();
@@ -113,31 +116,40 @@ void verify(PeriodicAxes axes,bool staged,double dz,bool inner) {
     }
     using Key=std::tuple<unsigned,unsigned,unsigned,unsigned,bool>;
     std::set<Key> expected;
+    auto rank=[&](unsigned i) {return std::upper_bound(offsets.begin(),offsets.end(),i)-offsets.begin()-1;};
     for (auto p:patches) {
-        if (p.neighbor==mesh3d::missing || (p.owner<cut)==(p.neighbor<cut)) continue;
+        if (p.neighbor==mesh3d::missing || rank(p.owner)==rank(p.neighbor)) continue;
         expected.emplace(p.owner,p.neighbor,p.direction,p.ownerPart,p.boundary==mesh3d::Boundary::Periodic);
     }
-    for (unsigned r=0;r<2;++r) {
+    const auto pairCount=expected.size();
+    for (unsigned r=0;r<ranks;++r) {
         const auto& v=views[r];
-        const auto& peer=views[1-r];
+        std::set<std::uint64_t> ghostIds;
         for (unsigned i=0;i<v.faceCount;++i) {
             auto f=v.faces[i];
-            const auto other=faces[1-r].at(f.reverse);
+            const auto& peer=views.at(f.peer);
+            const auto other=faces[f.peer].at(f.reverse);
             const auto leaf=ghosts[r].at(f.ghost);
-            require(other.reverse==i && f.owner!=other.owner && other.local==leaf.local &&
+            const auto gid=v.remoteId(f);
+            ghostIds.insert(gid);
+            require(leaf.local<peer.count && leaf.code==reference.codes.at(gid) &&
+                    leaf.level==reference.levels[gid] && leaf.flags==reference.flags[gid] &&
+                    leaf.zone==reference.zones[gid],"stale or misrouted ghost");
+            require(other.peer==r && other.reverse==i && f.owner!=other.owner && other.local==leaf.local &&
                     (other.direction^1)==f.direction && v.key(f)==peer.key(other),"bad reverse index");
             const auto a=v.rectangle(f),b=peer.rectangle(other);
             for (int d=0;d<3;++d) {
                 const double shift=d==f.direction/2 ? f.shift(grid) : 0;
                 require(a.lo[d]==b.lo[d]+shift && a.hi[d]==b.hi[d]+shift,"subface coordinates");
             }
-            if (f.owner) require(expected.erase({v.base+f.local,v.peerBase+leaf.local,f.direction,
+            if (f.owner) require(expected.erase({v.base+f.local,gid,f.direction,
                                                  f.quadrant,f.periodic})==1,"unexpected partition face");
         }
+        require(ghostIds.size()==v.ghostCount,"duplicate ghosts");
     }
     require(expected.empty(),"missing partition face");
     std::cout<<"axes="<<unsigned(axes)<<" host="<<staged<<" dz="<<dz<<" inner="<<inner
-             <<" leaves="<<reference.codes.size()<<" patches="<<views[0].faceCount
+             <<" leaves="<<reference.codes.size()<<" ranks="<<ranks<<" patches="<<pairCount
              <<" waves="<<stats.waves<<" halo_bytes="<<stats.waveBytes<<'\n';
 }
 }
@@ -146,12 +158,15 @@ int main() {
     try {
         int n=0;
         gpu::check(cudaGetDeviceCount(&n),"enumerate CUDA devices");
-        require(n==2,"set CUDA_VISIBLE_DEVICES to exactly two free GPUs");
+        require(n>=2,"set CUDA_VISIBLE_DEVICES to at least two free GPUs");
+        std::vector<int> devices(n);
+        std::iota(devices.begin(),devices.end(),0);
         for (unsigned axes=0;axes<8;++axes) {
-            verify(PeriodicAxes(axes),false,0.,false);
-            verify(PeriodicAxes(axes),true,-.41,false);
+            verify(devices,PeriodicAxes(axes),false,0.,false);
+            verify(devices,PeriodicAxes(axes),true,-.41,false);
         }
-        verify(PeriodicAxes::All,true,0.,true);
+        std::reverse(devices.begin(),devices.end());
+        verify(devices,PeriodicAxes::All,true,0.,true);
         std::cout<<"17 same-mesh comparisons passed\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

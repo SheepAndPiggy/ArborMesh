@@ -31,6 +31,7 @@ struct InterfaceFace3D {
     unsigned local, ghost, reverse; // reverse indexes the other device's face table
     std::uint8_t direction, quadrant;
     bool owner, periodic;
+    unsigned peer; // rank in the device list, not a CUDA ordinal
 
     OCTREE_HD double shift(const GridGeometry& grid) const {
         const auto a=direction/2;
@@ -49,7 +50,13 @@ struct PartitionView3D {
     const HaloLeaf3D* ghosts=nullptr;
     const InterfaceFace3D* faces=nullptr;
     unsigned count=0, ghostCount=0, faceCount=0, rank=0;
-    std::uint64_t base=0, peerBase=0;
+    std::uint64_t base=0, peerBase=0; // peerBase only for two ranks
+    const std::uint64_t* offsets=nullptr; // rankCount+1 global leaf prefixes
+    unsigned rankCount=0;
+
+    OCTREE_HD std::uint64_t remoteId(const InterfaceFace3D& f) const {
+        return offsets[f.peer]+ghosts[f.ghost].local;
+    }
 
     // The returned range is empty for non-interface faces.
     struct Range {unsigned first,count;};

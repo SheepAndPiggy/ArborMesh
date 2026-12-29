@@ -1,4 +1,4 @@
-#include "DualIbm3D.hpp"
+#include "MultiGpuIbm3D.hpp"
 #include "LocalPartition.cuh"
 #include "OctreeNeighbors.cuh"
 #include "OcTreeVtuWriter.hpp"
@@ -6,9 +6,12 @@
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <future>
+#include <map>
+#include <set>
 
 namespace octree {
 namespace {
@@ -25,8 +28,9 @@ struct RestoreDevice {
 };
 struct Export {
     OcTreeDeviceView tree;
-    Range peer;
-    __device__ bool operator()(unsigned i) const {return exportLeaf(tree,peer,i);}
+    Range range;
+    bool outside=false;
+    __device__ bool operator()(unsigned i) const {return exportLeaf(tree,range,i,outside);}
 };
 
 __global__ void pack(OcTreeDeviceView t,const unsigned* ids,unsigned n,HaloLeaf3D* out) {
@@ -81,34 +85,46 @@ __global__ void assignZones(OcTreeDeviceView t,const unsigned* labels,const unsi
              lo<n && fluid[lo]==label ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
 }
 
+struct Channel {
+    bool peerCopy=false;
+    gpu::DeviceArray<HaloLeaf3D> send;
+    std::vector<HaloLeaf3D> staging;
+};
+
 struct Part {
     OcTreeData tree;
     surface::SurfaceData geometry;
-    gpu::DeviceArray<HaloLeaf3D> send,ghosts;
+    std::map<unsigned,Channel> to;
+    gpu::DeviceArray<HaloLeaf3D> border,ghosts;
     gpu::DeviceArray<unsigned> bits;
     gpu::DeviceArray<InterfaceFace3D> faces;
-    std::vector<HaloLeaf3D> staging;
+    gpu::DeviceArray<std::uint64_t> offsets;
     std::size_t splits=0;
+
+    const gpu::DeviceArray<HaloLeaf3D>& outgoing(unsigned peer) const {
+        return to.size()==1 ? border : to.at(peer).send;
+    }
 };
 } // namespace
 
-struct DualIbm3D::State {
-    std::array<int,2> devices;
-    std::array<std::unique_ptr<Part>,2> parts;
-    DualIbmStats stats;
+struct MultiGpuIbm3D::State {
+    std::vector<int> devices;
+    std::vector<std::unique_ptr<Part>> parts;
+    std::vector<std::uint64_t> offsets;
+    MultiGpuIbmStats stats;
 
-    explicit State(std::array<int,2> ids):devices(ids) {}
+    explicit State(const std::vector<int>& ids):devices(ids),parts(ids.size()),offsets(ids.size()+1) {}
     ~State() {
         int previous;
         const bool restore=cudaGetDevice(&previous)==cudaSuccess;
-        for (unsigned r=0;r<2;++r) if (parts[r]) {
+        for (unsigned r=0;r<parts.size();++r) if (parts[r]) {
             cudaSetDevice(devices[r]);
             parts[r].reset();
         }
         if (restore) cudaSetDevice(previous);
     }
 
-    // Each phase joins both workers before an input buffer is recycled.
+    // Each phase joins all workers before an input buffer is recycled.
     template<class F>
     void run(double& seconds,F fn) {
         const auto start=Clock::now();
@@ -117,53 +133,61 @@ struct DualIbm3D::State {
             fn(r,*parts[r]);
             check(cudaStreamSynchronize(nullptr),"complete IBM phase");
         };
-        auto other=std::async(std::launch::async,worker,1);
+        std::vector<std::future<void>> others;
+        for (unsigned r=1;r<parts.size();++r)
+            others.push_back(std::async(std::launch::async,worker,r));
         worker(0);
-        other.get();
+        for (auto& task:others) task.get();
         seconds+=std::chrono::duration<double>(Clock::now()-start).count();
     }
 };
 
-DualIbm3D::~DualIbm3D()=default;
+MultiGpuIbm3D::~MultiGpuIbm3D()=default;
 
-DualIbm3D::DualIbm3D(std::array<int,2> devices,const Domain& domain,const mesh::Vec3d& spacing,
+MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
                      const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
                      PeriodicAxes axes,bool forceStaging) {
-    if (devices[0]<0 || devices[1]<0 || devices[0]==devices[1])
-        throw std::invalid_argument("two distinct device ordinals required");
+    const std::set<int> unique(devices.begin(),devices.end());
+    if (devices.size()<2 || devices.size()>UINT32_MAX || unique.size()!=devices.size() || *unique.begin()<0)
+        throw std::invalid_argument("at least two distinct device ordinals required");
+    const unsigned ranks=devices.size();
     const auto start=Clock::now();
     const auto g=OcTreeData::describeGrid(domain,spacing,false,axes);
     if (surface.triangles.empty()) throw std::invalid_argument("static IBM needs a surface");
     if (level<kBaseLevel || level>g.unitLevel || seeds.empty() || seeds.size()>UINT32_MAX)
         throw std::invalid_argument("invalid static IBM depth or seeds");
-    const auto plan=partition::divide(g);
-    std::array<std::vector<mesh::Vec3d>,2> points;
+    const auto plan=partition::divide(g,ranks);
+    std::vector<std::vector<mesh::Vec3d>> points(ranks);
     for (auto p:seeds) {
         MortonCode key;
         if (!pointCode(g,p,key)) throw std::invalid_argument("IBM seed outside domain");
-        points[plan.ranges[1].owns(key)].push_back(p);
+        points[partition::owner(plan.ranges,key)].push_back(p);
     }
     int count;
     check(cudaGetDeviceCount(&count),"enumerate CUDA devices");
-    if (std::max(devices[0],devices[1])>=count)
-        throw std::invalid_argument("two visible CUDA devices required");
+    if (*unique.rbegin()>=count)
+        throw std::invalid_argument("requested CUDA device is not visible");
     RestoreDevice restore;
     state_=std::make_unique<State>(devices);
     auto& s=*state_;
     auto& stats=s.stats;
-    stats.peerCopy=!forceStaging;
-    for (int r=0;r<2;++r) {
-        int capable=0;
-        check(cudaDeviceCanAccessPeer(&capable,devices[r],devices[1-r]),"query CUDA peer access");
-        stats.peerCopy&=capable!=0;
+    bool stageAny=false;
+    for (unsigned r=0;r<ranks;++r) {
         s.parts[r]=std::make_unique<Part>();
+        for (auto peer:plan.peers[r]) {
+            int capable=0;
+            if (!forceStaging)
+                check(cudaDeviceCanAccessPeer(&capable,devices[peer],devices[r]),"query CUDA peer access");
+            s.parts[r]->to[peer].peerCopy=capable!=0;
+            stageAny|=!capable;
+        }
     }
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
     s.run(stats.roots,[&](unsigned r,Part& p) {
         auto& t=p.tree;
         t.grid_=g;
-        const unsigned first=r ? plan.cut : 0;
-        const unsigned n=(r ? unsigned(plan.codes.size()) : plan.cut)-first;
+        const unsigned first=plan.first[r];
+        const unsigned n=plan.first[r+1]-first;
         t.codes_.upload(plan.codes.data()+first,n);
         t.levels_.resizeDiscard(n);
         t.levels_.fillBytes(kBaseLevel);
@@ -185,26 +209,66 @@ DualIbm3D::DualIbm3D(std::array<int,2> devices,const Domain& domain,const mesh::
             ids.resizeDiscard(t.count);
             auto first=thrust::make_counting_iterator(0u);
             auto end=thrust::copy_if(thrust::device,first,first+t.count,ids.data(),
-                                     Export{t,plan.ranges[1-r]});
-            p.send.resizeDiscard(end-ids.data());
-            if (p.send.empty()) throw std::logic_error("empty partition interface");
-            pack<<<blocks(p.send.size()),threads>>>(t,ids.data(),p.send.size(),p.send.data());
+                                     Export{t,plan.ranges[r],true});
+            const unsigned borderCount=end-ids.data();
+            if (!borderCount) throw std::logic_error("empty partition interface");
+            p.border.resizeDiscard(borderCount);
+            pack<<<blocks(borderCount),threads>>>(t,ids.data(),borderCount,p.border.data());
             check(cudaGetLastError(),"pack partition interface");
+            // Re-filter just the compact boundary, not every local leaf for
+            // every possible peer. Edge-only neighbors may receive no data.
+            if (p.to.size()>1) {
+                p.bits.resizeDiscard(borderCount);
+                for (auto& [peer,channel]:p.to) {
+                    const auto stop=thrust::copy_if(thrust::device,ids.data(),end,p.bits.data(),
+                                                    Export{t,plan.ranges[peer]});
+                    const unsigned n=stop-p.bits.data();
+                    channel.send.resizeDiscard(n);
+                    if (!n) continue;
+                    pack<<<blocks(n),threads>>>(t,p.bits.data(),n,channel.send.data());
+                    check(cudaGetLastError(),"pack peer leaves");
+                }
+            }
         });
         ++stats.waves;
-        for (auto& p:s.parts) stats.waveBytes+=p->send.size()*sizeof(HaloLeaf3D);
-        if (!stats.peerCopy) s.run(stats.exchange,[](unsigned,Part& p) {
-            p.staging.resize(p.send.size());
-            check(cudaMemcpy(p.staging.data(),p.send.data(),p.send.size()*sizeof(HaloLeaf3D),
-                             cudaMemcpyDeviceToHost),"stage boundary leaves");
+        for (auto& p:s.parts) for (const auto& [peer,channel]:p->to) {
+            const auto bytes=p->outgoing(peer).size()*sizeof(HaloLeaf3D);
+            stats.waveBytes+=bytes;
+            if (channel.peerCopy) stats.peerBytes+=bytes;
+            else stats.stagedBytes+=bytes;
+        }
+        stats.peerCopy=stats.peerBytes!=0;
+        if (stageAny) s.run(stats.exchange,[](unsigned,Part& p) {
+            for (auto& [peer,channel]:p.to) {
+                if (channel.peerCopy) continue;
+                const auto& send=p.outgoing(peer);
+                channel.staging.resize(send.size());
+                if (!send.empty())
+                    check(cudaMemcpy(channel.staging.data(),send.data(),send.size()*sizeof(HaloLeaf3D),
+                                     cudaMemcpyDeviceToHost),"stage boundary leaves");
+            }
         });
         s.run(stats.exchange,[&](unsigned r,Part& p) {
-            const auto& peer=*s.parts[1-r];
-            if (!stats.peerCopy) p.ghosts.upload(peer.staging);
-            else {
-                p.ghosts.resizeDiscard(peer.send.size());
-                check(cudaMemcpyPeerAsync(p.ghosts.data(),devices[r],peer.send.data(),devices[1-r],
-                                          peer.send.size()*sizeof(HaloLeaf3D),nullptr),"copy partition halo");
+            std::size_t total=0;
+            for (auto peer:plan.peers[r]) total+=s.parts[peer]->outgoing(r).size();
+            if (total>UINT32_MAX) throw std::length_error("too many received boundary leaves");
+            p.ghosts.resizeDiscard(total);
+            unsigned first=0;
+            for (auto peer:plan.peers[r]) {
+                const auto& src=*s.parts[peer];
+                const auto& send=src.outgoing(r);
+                if (send.empty()) continue;
+                const auto& channel=src.to.at(r);
+                auto* dest=p.ghosts.data()+first;
+                const auto bytes=send.size()*sizeof(HaloLeaf3D);
+                if (channel.peerCopy) {
+                    check(cudaMemcpyPeerAsync(dest,devices[r],send.data(),devices[peer],bytes,nullptr),
+                          "copy partition halo");
+                } else {
+                    check(cudaMemcpy(dest,channel.staging.data(),bytes,cudaMemcpyHostToDevice),
+                          "load staged boundary leaves");
+                }
+                first+=send.size();
             }
         });
         s.run(stats.balance,[&](unsigned r,Part& p) {
@@ -220,11 +284,14 @@ DualIbm3D::DualIbm3D(std::array<int,2> devices,const Domain& domain,const mesh::
             check(cudaGetLastError(),"expand partition split mask");
             p.splits=p.tree.splitLeaves(split.data());
         });
-        if (!s.parts[0]->splits && !s.parts[1]->splits) break;
+        if (std::none_of(s.parts.begin(),s.parts.end(),[](const auto& p){return p->splits!=0;})) break;
     }
 
-    std::array<partition::Border,2> borders;
+    for (unsigned r=0;r<ranks;++r) s.offsets[r+1]=s.offsets[r]+s.parts[r]->tree.leafCount();
+    std::vector<partition::Border> borders(ranks);
     s.run(stats.adjacency,[&](unsigned r,Part& p) {
+        p.to.clear();
+        p.ghosts.reset();
         p.tree.clearFlags(LeafFresh|LeafPending);
         LocalPartition::finishSetup(p.tree);
         const auto t=p.tree.deviceView();
@@ -237,12 +304,12 @@ DualIbm3D::DualIbm3D(std::array<int,2> devices,const Domain& domain,const mesh::
         const auto t=p.tree.deviceView();
         const auto* labels=p.tree.labelComponents(t.flags,p.bits.data());
         p.bits.reset();
-        gpu::DeviceArray<unsigned> gathered(p.send.size());
-        gatherLabels<<<blocks(p.send.size()),threads>>>(labels,p.send.data(),p.send.size(),gathered.data());
+        gpu::DeviceArray<unsigned> gathered(p.border.size());
+        gatherLabels<<<blocks(p.border.size()),threads>>>(labels,p.border.data(),p.border.size(),gathered.data());
         check(cudaGetLastError(),"gather interface labels");
         b.labels=gathered.download();
-        b.leaves=p.send.download();
-        p.send.reset();
+        b.leaves=p.border.download();
+        p.border.reset();
         for (auto seed:points[r]) {
             const auto i=p.tree.locateSeed(seed);
             std::uint8_t flags;
@@ -255,15 +322,16 @@ DualIbm3D::DualIbm3D(std::array<int,2> devices,const Domain& domain,const mesh::
     });
     const auto reconcile=Clock::now();
     const auto result=partition::stitch(g,plan.ranges,borders);
-    for (unsigned r=0;r<2;++r) {
-        stats.hostInterfaceBytes+=borders[r].leaves.size()*(2*sizeof(HaloLeaf3D)+sizeof(unsigned))+
+    for (unsigned r=0;r<ranks;++r) {
+        stats.hostInterfaceBytes+=borders[r].leaves.size()*(sizeof(HaloLeaf3D)+sizeof(unsigned))+
+            result[r].ghosts.size()*sizeof(HaloLeaf3D)+s.offsets.size()*sizeof(std::uint64_t)+
             result[r].faces.size()*sizeof(InterfaceFace3D)+result[r].fluidLabels.size()*sizeof(unsigned);
     }
     stats.classification+=std::chrono::duration<double>(Clock::now()-reconcile).count();
     s.run(stats.classification,[&](unsigned r,Part& p) {
-        p.ghosts.upload(borders[1-r].leaves);
+        p.ghosts.upload(result[r].ghosts);
+        p.offsets.upload(s.offsets);
         p.faces.upload(result[r].faces);
-        std::vector<HaloLeaf3D>().swap(p.staging);
         gpu::DeviceArray<unsigned> selected;
         selected.upload(result[r].fluidLabels);
         auto& t=p.tree;
@@ -277,27 +345,29 @@ DualIbm3D::DualIbm3D(std::array<int,2> devices,const Domain& domain,const mesh::
     stats.total=std::chrono::duration<double>(Clock::now()-start).count();
 }
 
-int DualIbm3D::device(unsigned rank) const {return state_->devices.at(rank);}
-const DualIbmStats& DualIbm3D::stats() const {return state_->stats;}
-PartitionView3D DualIbm3D::view(unsigned rank) const {
+unsigned MultiGpuIbm3D::rankCount() const {return state_->devices.size();}
+int MultiGpuIbm3D::device(unsigned rank) const {return state_->devices.at(rank);}
+const MultiGpuIbmStats& MultiGpuIbm3D::stats() const {return state_->stats;}
+PartitionView3D MultiGpuIbm3D::view(unsigned rank) const {
     const auto& p=*state_->parts.at(rank);
     const auto t=p.tree.deviceView();
-    const std::uint64_t cut=state_->parts[0]->tree.leafCount();
+    const auto& offsets=state_->offsets;
     return {t.grid,t.codes,t.levels,t.flags,t.zones,p.ghosts.data(),p.faces.data(),
-            t.count,unsigned(p.ghosts.size()),unsigned(p.faces.size()),rank,rank ? cut : 0,rank ? 0 : cut};
+            t.count,unsigned(p.ghosts.size()),unsigned(p.faces.size()),rank,offsets[rank],
+            rankCount()==2 ? offsets[1-rank] : UINT64_MAX,p.offsets.data(),rankCount()};
 }
 
-OcTreeHostData DualIbm3D::download(unsigned rank) const {
+OcTreeHostData MultiGpuIbm3D::download(unsigned rank) const {
     RestoreDevice restore;
     check(cudaSetDevice(device(rank)),"download IBM partition");
     return state_->parts[rank]->tree.download();
 }
 
-void DualIbm3D::write(const std::filesystem::path& dir) const {
+void MultiGpuIbm3D::write(const std::filesystem::path& dir) const {
     if (!std::filesystem::create_directory(dir))
         throw std::invalid_argument("partition output requires a new directory");
     RestoreDevice restore;
-    for (int r=0;r<2;++r) {
+    for (unsigned r=0;r<rankCount();++r) {
         check(cudaSetDevice(device(r)),"write IBM partition");
         writeVtu((dir/("part"+std::to_string(r)+".vtu")).string(),state_->parts[r]->tree);
     }
@@ -311,9 +381,10 @@ void DualIbm3D::write(const std::filesystem::path& dir) const {
 <PDataArray type="UInt8" Name="zone"/>
 </PCellData>
 <PPoints><PDataArray type="Float64" Name="Points" NumberOfComponents="3"/></PPoints>
-<Piece Source="part0.vtu"/>
-<Piece Source="part1.vtu"/>
-</PUnstructuredGrid>
+)";
+    for (unsigned r=0;r<rankCount();++r)
+        out<<"<Piece Source=\"part"<<r<<".vtu\"/>\n";
+    out<<R"(</PUnstructuredGrid>
 </VTKFile>
 )";
     out.close();

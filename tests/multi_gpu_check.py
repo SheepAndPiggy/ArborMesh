@@ -31,24 +31,24 @@ def inventory():
         print('nvcc not on PATH')
 
 
-def available(pair):
+def available(devices):
     busy = {row[0] for row in rows('--query-compute-apps=gpu_uuid')}
     known = rows('--query-gpu=index,uuid,memory.used,utilization.gpu')
     idle = {int(i):uuid for i,uuid,used,load in known
             if uuid not in busy and int(used)<128 and int(load)==0}
-    if len(set(pair))!=2 or not all(i in idle for i in pair):
-        raise RuntimeError('two distinct idle devices required')
-    ids = [idle[i] for i in pair]
+    if len(devices)<2 or len(set(devices))!=len(devices) or not all(i in idle for i in devices):
+        raise RuntimeError('select at least two distinct idle devices')
+    ids = [idle[i] for i in devices]
     if 'CUDA_VISIBLE_DEVICES' in os.environ:
         allowed = os.environ['CUDA_VISIBLE_DEVICES'].split(',')
         if not all(uuid in allowed for uuid in ids):
-            raise RuntimeError('existing CUDA mask must explicitly allow both UUIDs')
+            raise RuntimeError('existing CUDA mask must explicitly allow all UUIDs')
     return ','.join(ids)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--devices',type=int,nargs=2,metavar=('GPU_A','GPU_B'))
+    parser.add_argument('--devices',type=int,nargs='+',metavar='GPU')
     parser.add_argument('--bin',type=Path,default=Path('build'))
     args = parser.parse_args()
     inventory()
@@ -58,9 +58,9 @@ def main():
     time.sleep(2)
     if mask != available(args.devices):
         raise RuntimeError('device selection changed')
-    print('checking pair',mask,flush=True)
+    print('checking devices',mask,flush=True)
     env = dict(os.environ,CUDA_VISIBLE_DEVICES=mask,CUDA_DEVICE_ORDER='PCI_BUS_ID')
-    subprocess.run([args.bin/'dual_ibm_test'],check=True,env=env)
+    subprocess.run([args.bin/'multi_ibm_test'],check=True,env=env)
 
 
 if __name__=='__main__':
