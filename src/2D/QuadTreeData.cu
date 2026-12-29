@@ -19,25 +19,6 @@ unsigned blocks(std::size_t n) { return static_cast<unsigned>((n + block - 1) / 
 struct ChildCount {
     __host__ __device__ std::uint64_t operator()(std::uint32_t split) const { return split ? 4 : 1; }
 };
-__device__ unsigned findLeaf(DeviceView view, MortonCode code) {
-    unsigned lo = 0, hi = view.count;
-    while (lo < hi) {
-        const unsigned mid = lo + (hi - lo) / 2;
-        if (view.codes[mid] <= code) lo = mid + 1;
-        else hi = mid;
-    }
-    return lo - 1;
-}
-// The eight points just outside a leaf include its face and corner neighbors.
-// Fine leaves visit their coarse neighbors, covering arbitrarily large gaps.
-__device__ bool neighbor(DeviceView view, unsigned x, unsigned y, unsigned size,
-                           int dx, int dy, unsigned& index) {
-    const long long px = dx < 0 ? static_cast<long long>(x) - 1 : (dx > 0 ? x + size : x);
-    const long long py = dy < 0 ? static_cast<long long>(y) - 1 : (dy > 0 ? y + size : y);
-    if (px < 0 || py < 0 || px >= view.grid.unitCount[0] || py >= view.grid.unitCount[1]) return false;
-    index = findLeaf(view, encode(px, py));
-    return true;
-}
 __global__ void roots(GridGeometry grid, unsigned n, MortonCode* codes, Level* levels) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -168,15 +149,18 @@ __global__ void markCutLevels(DeviceView tree, const unsigned* targets, std::uin
 void validateLevel(GridGeometry grid, Level level) {
     if (level < kBaseLevel || level > grid.unitLevel) throw std::invalid_argument("2D level exceeds Morton lattice");
     const double stepX = ldexp(grid.rootSize.x, 1 - level), stepY = ldexp(grid.rootSize.y, 1 - level);
-    const double highX = grid.origin.x + grid.rootCount[0] * grid.rootSize.x;
-    const double highY = grid.origin.y + grid.rootCount[1] * grid.rootSize.y;
+    const double highX = grid.upper.x;
+    const double highY = grid.upper.y;
     if (grid.origin.x + stepX == grid.origin.x || highX - stepX == highX ||
         grid.origin.y + stepY == grid.origin.y || highY - stepY == highY) {
         throw std::invalid_argument("2D cell size is below world-coordinate precision");
     }
 }
 }
-QuadTreeData::QuadTreeData(Domain domain, mesh2d::Vec2 baseSize) {
+QuadTreeData::QuadTreeData(Domain domain, mesh2d::Vec2 baseSize,PeriodicAxes axes) {
+    if (unsigned(axes)>3) throw std::invalid_argument("Invalid 2D periodic axes");
+    grid_.periodic=axes;
+    grid_.upper=domain.max;
     const double lo[2] = {domain.min.x, domain.min.y}, hi[2] = {domain.max.x, domain.max.y};
     const double base[2] = {baseSize.x, baseSize.y};
     grid_.origin = domain.min;
@@ -310,14 +294,12 @@ void QuadTreeData::propagateLayers(const mesh2d::SurfaceData* surface, unsigned 
 ZoneStats QuadTreeData::classifyZones(mesh2d::Vec2 seed) {
     if (!surfaceFlagsValid_) throw std::logic_error("Refine or balance against 2D geometry before classification");
     const auto n = codes_.size();
-    const double highX = grid_.origin.x + grid_.rootSize.x * grid_.rootCount[0];
-    const double highY = grid_.origin.y + grid_.rootSize.y * grid_.rootCount[1];
+    const double highX = grid_.upper.x;
+    const double highY = grid_.upper.y;
     if (!(seed.x >= grid_.origin.x && seed.x < highX && seed.y >= grid_.origin.y && seed.y < highY)) {
         throw std::invalid_argument("Seed must lie inside the half-open 2D domain");
     }
-    const double units = cellUnits(grid_, 1);
-    const auto code = encode(static_cast<unsigned>((seed.x - grid_.origin.x) / grid_.rootSize.x * units),
-                             static_cast<unsigned>((seed.y - grid_.origin.y) / grid_.rootSize.y * units));
+    const auto code = grid_.pointKey(seed);
     const auto leaf = thrust::upper_bound(thrust::device, codes_.data(), codes_.data() + n, code) - codes_.data() - 1;
     std::uint8_t flag;
     gpu::check(cudaMemcpy(&flag, flags_.data() + leaf, sizeof(flag), cudaMemcpyDeviceToHost), "2D seed flag");

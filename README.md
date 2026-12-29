@@ -103,6 +103,18 @@ IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个�
 - `results/overset2d.vtu` 包含全部保留单元。按 `overset_state` 着色，1 为外部背景，2 为与 Top 相交的背景，3 为近壁层。公共背景的 `block_id` 为 0，其余从 1 开始按输入顺序编号。近壁单元的 `level` 为 0。可用 `--tecplot` 同时输出 DAT。
 - `results/overset2d_links.csv` 每行对应接收边上的一段。单元编号与 VTU 一致，从 0 开始。`receiver` 的 `edge=i` 从局部节点 i 指向 (i+1) mod 4。`t0,t1` 是该段在边上的归一化区间。用 `w0..w3` 加权 `donor` 的四个节点值，可得到区间中点的双线性插值。背景孔边和近壁 Top 双向查找供体。此文件不包含守恒通量修正。
 
+## 二维周期边界
+
+二维 IBM 和 OverSet 都可以加 `--periodic x`、`--periodic y` 或 `--periodic xy`，也适用于固定背景和自适应运动。
+
+```bash
+./build/arbormesh2d --geometry examples/square.xy \
+  --domain -2 -2 2 2 --root 1 1 --level 5 --seed -1.8 1.8 \
+  --region-box -2 -0.4 -1.9 0.4 5 volume --periodic x --out results/channel
+```
+
+在 `results/channel_periodic.csv` 查找 VTU 两端的配对边。每一行给出一个公共区间，两边的单元编号均从 0 开始。动网格读取同帧的 `frame_N_periodic.csv`。周期选项处理平移邻接、跨边加密和平衡、流体连通性。物面和 Top 仍应留在域内，程序不会复制周期几何或设置物理通量。详见[配对列及设备接口](docs/2d-meshing.md#平移周期边)。
+
 ## 二维 GPU 原生访问与按需导出
 
 固定背景和自适应动网格均提供 [DeviceMesh2D](include/DeviceMesh2D.hpp) 只读视图。调用 `updateDevice(pose)` 后，可直接将视图传入 CUDA 核函数读取背景叶子、邻接、近壁单元及供体插值数据。需要主机网格时调用 `download()`。原有 `update(pose)` 仍逐帧返回主机网格。

@@ -94,6 +94,8 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
             write(output);
         } else write(frame.mesh);
         if (blocks) frame.writeLinks(prefix+"_links.csv");
+        if (config.periodic!=quadtree::PeriodicAxes::None)
+            frame.mesh.writePeriodic(prefix+"_periodic.csv",config.periodic);
         pvd << "<DataSet timestep=\"" << step.time << "\" part=\"0\" file=\"" << name << ".vtu\"/>\n";
         log << i << ',' << step.time << ',' << ms << ',';
         if constexpr (adaptive) {

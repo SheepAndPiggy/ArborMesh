@@ -25,7 +25,7 @@ struct Requirements {
     }
     __device__ void add(unsigned k, unsigned x, unsigned y, unsigned flags, unsigned sub=0) {
         const auto h=cellUnits(grid,k);
-        if (x>=grid.unitCount[0]/h || y>=grid.unitCount[1]/h) return;
+        if (!grid.wrap(x,grid.unitCount[0]/h,0) || !grid.wrap(y,grid.unitCount[1]/h,1)) return;
         const auto key=marker(k)|encode(x,y);
         unsigned slot=hash(key);
         for (unsigned attempt=0;attempt<128;++attempt) {

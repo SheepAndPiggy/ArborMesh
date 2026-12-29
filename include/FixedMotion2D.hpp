@@ -18,6 +18,7 @@ struct MotionGrid {
     quadtree::Level level;
     Box envelope; // contains every posed wall (IBM) or Top (OverSet)
     unsigned layers = 0;
+    quadtree::PeriodicAxes periodic = quadtree::PeriodicAxes::None;
 };
 
 void transform(Geometry& geometry, const Pose2D& pose);

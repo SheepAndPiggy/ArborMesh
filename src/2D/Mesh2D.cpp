@@ -4,6 +4,7 @@
 #include <iomanip>
 #include <limits>
 #include <locale>
+#include <sstream>
 #include <unordered_map>
 
 namespace mesh2d {
@@ -48,7 +49,6 @@ static Mesh buildMesh(const quadtree::GridGeometry& grid, const quadtree::HostDa
     mesh.quads.reserve(leaves.codes.size());
     mesh.boundaryMask.reserve(leaves.codes.size());
     mesh.points.reserve(leaves.codes.size());
-    const double units = quadtree::cellUnits(grid, 1);
     for (std::size_t i = 0; i < leaves.codes.size(); ++i) {
         unsigned x, y;
         quadtree::decode(leaves.codes[i], x, y);
@@ -61,13 +61,11 @@ static Mesh buildMesh(const quadtree::GridGeometry& grid, const quadtree::HostDa
             const auto key = (std::uint64_t{xs[c]} << 32) | ys[c];
             if (mesh.points.size() >= std::numeric_limits<std::uint32_t>::max()) throw std::length_error("Too many 2D vertices");
             auto [id, inserted] = lookup(key, static_cast<std::uint32_t>(mesh.points.size()));
-            if (inserted) mesh.points.push_back({grid.origin.x + xs[c] * (grid.rootSize.x / units),
-                                                grid.origin.y + ys[c] * (grid.rootSize.y / units)});
+            if (inserted) mesh.points.push_back({grid.coordinate(0,xs[c]),grid.coordinate(1,ys[c])});
             quad[c] = id;
         }
         mesh.quads.push_back(quad);
-        mesh.boundaryMask.push_back((x == 0 ? 1 : 0) | (x + size == grid.unitCount[0] ? 2 : 0) |
-                                     (y == 0 ? 4 : 0) | (y + size == grid.unitCount[1] ? 8 : 0));
+        mesh.boundaryMask.push_back(quadtree::boundaryMask(grid,leaves.codes[i],leaves.levels[i]));
     }
     validate(mesh);
     return mesh;
@@ -141,6 +139,50 @@ void Mesh::writeVtu(const std::string& path) const {
     out << "</PointData></Piece></UnstructuredGrid></VTKFile>\n";
     finish(out, path);
 }
+void Mesh::writePeriodic(const std::string& path,quadtree::PeriodicAxes axes) const {
+    if (!unsigned(axes) || unsigned(axes)>3) throw std::invalid_argument("Invalid 2D periodic axes");
+    validate(*this);
+    std::ostringstream rows;
+    rows.imbue(std::locale::classic());
+    rows<<std::setprecision(17);
+    for (unsigned a=0;a<2;++a) if (unsigned(axes)&(1u<<a)) {
+        // On a fixed domain edge Morton order is increasing tangent order.
+        // Work in exported IDs, including compact OverSet numbering.
+        std::vector<std::size_t> low,high;
+        for (std::size_t i=0;i<quads.size();++i) {
+            if (boundaryMask[i]&(1u<<(2*a))) low.push_back(i);
+            if (boundaryMask[i]&(2u<<(2*a))) high.push_back(i);
+        }
+        if (low.empty() || high.empty()) throw std::invalid_argument("Missing periodic edge");
+        const auto tangent=[&](std::size_t i,int corner) {
+            auto p=points[quads[i][corner]];
+            return a ? p.x : p.y;
+        };
+        const auto delta=points[quads[high.front()][2]]-points[quads[low.front()][0]];
+        const double period=a ? delta.y : delta.x;
+        double cursor=tangent(low.front(),0);
+        std::size_t l=0,h=0;
+        while (l<low.size() && h<high.size()) {
+            const auto i=low[l],j=high[h];
+            const double x=tangent(i,0),y=tangent(i,2),u=tangent(j,0),v=tangent(j,2);
+            const double begin=std::max(x,u),end=std::min(y,v);
+            if (begin!=cursor || !(begin<end) || std::abs(int(levels[i])-levels[j])>1)
+                throw std::invalid_argument("Discontinuous or unbalanced periodic edge");
+            const unsigned left=levels[i]<levels[j] ? unsigned(begin>x) : 2;
+            const unsigned right=levels[j]<levels[i] ? unsigned(begin>u) : 2;
+            rows<<(a ? 'y':'x')<<','<<i<<','<<j<<','<<(a ? 0:3)<<','<<(a ? 2:1)
+                <<','<<left<<','<<right<<','<<begin<<','<<end<<','<<period<<'\n';
+            cursor=end;
+            l+=y==end;
+            h+=v==end;
+        }
+        if (l!=low.size() || h!=high.size()) throw std::invalid_argument("Incomplete periodic edge");
+    }
+    auto out=openOutput(path);
+    out<<"axis,low_cell,high_cell,low_edge,high_edge,low_part,high_part,begin,end,period\n"<<rows.view();
+    finish(out,path);
+}
+
 void Mesh::writeTecplot(const std::string& path) const {
     validate(*this);
     auto out = openOutput(path);

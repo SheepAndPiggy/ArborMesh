@@ -4,13 +4,13 @@ namespace mesh2d {
 using namespace quadtree;
 
 AdaptiveMotion2D::AdaptiveMotion2D(MotionGrid config, Geometry wall)
-    : config_(config), reference_(std::move(wall)), tree_(config.domain,config.root) {
+    : config_(config), reference_(std::move(wall)), tree_(config.domain,config.root,config.periodic) {
     initialize();
 }
 
 AdaptiveMotion2D::AdaptiveMotion2D(MotionGrid config, OversetInput blocks)
     : config_(config), reference_(blocks.top), blocks_(std::move(blocks)),
-      tree_(config.domain,config.root) {
+      tree_(config.domain,config.root,config.periodic) {
     initialize();
 }
 

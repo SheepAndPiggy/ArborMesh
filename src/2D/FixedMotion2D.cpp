@@ -34,12 +34,12 @@ quadtree::RefineRegion motionRegion(const MotionGrid& cfg, quadtree::GridGeometr
 }
 
 FixedMotion2D::FixedMotion2D(MotionGrid config, Geometry wall)
-    : config_(config), reference_(std::move(wall)), tree_(config.domain,config.root) {
+    : config_(config), reference_(std::move(wall)), tree_(config.domain,config.root,config.periodic) {
     initialize();
 }
 FixedMotion2D::FixedMotion2D(MotionGrid config, OversetInput blocks)
     : config_(config), reference_(blocks.top), blocks_(std::move(blocks)),
-      tree_(config.domain,config.root) {
+      tree_(config.domain,config.root,config.periodic) {
     initialize();
 }
 
@@ -59,9 +59,7 @@ void FixedMotion2D::initialize() {
     frame_.mesh = makeMesh(grid,layout_);
     fixedPoints_ = frame_.mesh.points.size();
     nextZones_.resize(tree_.leafCount());
-    const double units = quadtree::cellUnits(grid,1);
-    const auto key = quadtree::encode((seed.x-grid.origin.x)/grid.rootSize.x*units,
-                                      (seed.y-grid.origin.y)/grid.rootSize.y*units);
+    const auto key = grid.pointKey(seed);
     seed_ = std::upper_bound(layout_.codes.begin(),layout_.codes.end(),key)-layout_.codes.begin()-1;
     segments_ = surface.hostSegments();
 }

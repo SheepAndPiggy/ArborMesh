@@ -46,7 +46,7 @@ void advance(mesh2d::AdaptiveMotion2D& motion, const mesh2d::Pose2D& pose,
 ## 索引与拓扑
 
 - `leaves.count` 是未挖洞的背景叶数。`leaves.codes`、`leaves.levels`、`leaves.flags`、`zones`、`previous` 都按完整叶号访问。分区为 0 外流、1 CUT 或 Top、2 几何或孔洞。`previous[i]` 是上一帧同位置同层级的完整叶号；首帧或没有匹配时为 UINT32_MAX。
-- `neighbor(i,dir,high)` 返回完整叶号。方向依次为 x−、x+、y−、y+，域边界返回自身。相邻侧更细时分别以 false 和 true 取得低、高切向半边的邻居。
+- `neighbor(i,dir,high)` 返回完整叶号。方向依次为 x−、x+、y−、y+，物理域边界返回自身。相邻侧更细时分别以 false 和 true 取得低、高切向半边的邻居。[平移周期边](2d-meshing.md#平移周期边)使用 `shift(i,dir)` 区分自配对与物理边。
 - `cellCount()` 是输出网格单元数。前 `backgroundCount` 个是背景，余下为近壁单元。`cellId(leaf)` 返回当前输出编号，自适应 OverSet 已挖除的叶子返回 UINT32_MAX。`leafId(background)` 做反向映射。固定 OverSet 保留隐藏单元，可用 `masked(cell)` 识别。IBM 则直接检查 `zones`。
 - `quad(cell)` 依 VTU 局部顺序返回四个角点，背景由 Morton 码解析，不需要另建全域浮点顶点表。`nodeKey(cell,k)` 标识共享角点，不能作为连续点号。近壁单元按 `cell-backgroundCount` 访问，`adjacent` 为近壁数组内的局部编号，在物面及 Top 处取 UINT32_MAX。
 - `links[i]` 提供接收单元、局部边、供体、物体编号、覆盖参数区间和中点的双线性坐标。接收与供体均按当前输出单元编号访问，`weight(k)` 返回对应角点权重。调用方仍需处理物理量插值、守恒要求与新生流体初始化。这里的验证只覆盖几何和网格连接。

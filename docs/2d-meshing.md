@@ -10,6 +10,16 @@ ArborMesh 以闭合折线为输入，通过 Morton 四叉树生成四边形背�
 - `Mesh2D` 输出去重顶点与 VTK_QUAD 单元，保留 level、zone、外边界标志和可选有符号壁面距离。VTU 文件容器中 z 恒为 0，Tecplot 保存 x/y，几何算法只用 x/y。
 - 三维计算源码移到 `src/3D`，输入输出及通用 CUDA 容器继续共享。既有三维头文件名称和调用接口保持兼容。二维头文件用 `2D` 后缀或 `QuadTree` 区分。
 
+## 平移周期边
+
+二维树的第三个构造参数是 `quadtree::PeriodicAxes`，默认 `None`，可用 `X`、`Y`、`X|Y` 或 `All`。运动使用 `mesh2d::MotionGrid::periodic`。更新后请用同一版本的头文件和库重新编译调用方。
+
+在 GPU 上对完整背景调用 `quadtree::adjacent(tree.deviceView(), leaf, dir)`，其中 `deviceView()` 由主机取得后传给核函数。方向 0–3 依次是 −x、+x、−y、+y。物理边界返回 count=0，跨周期边返回非零 shift，即使邻居恰好是自身。将对侧坐标沿法向坐标轴加上 shift 即落在当前侧。平衡后 count 为 1 或 2，两个邻居按切向从小到大排列。coarsePart 表示当前边覆盖对面粗边的低半段 0、高半段 1 或完整边 2。固定或自适应运动可直接使用已缓存的 `DeviceMesh2D::neighbor` 与 `shift`。流场转移的线性重构使用平移后的邻居中心，改变周期方向需要重新初始化。
+
+导出时 `boundary_mask` 仍标记几何端点。CSV 的 low_cell、high_cell 是同一帧 VTU 的低端和高端单元号，已考虑 OverSet 压缩编号。局部边号 low_edge、high_edge 按四边形节点 k 到 (k+1) mod 4 编号。X 两端为 3、1，Y 两端为 0、2。begin 和 end 始终按切向坐标递增排列，与局部边的绕向无关。low_part、high_part 用 0、1、2 表示低半、高半、整边。将低端沿 axis 加上 period 即得到高端。每个公共区间只写一行。
+
+种子点使用原始半开域。周期只连接背景边，物面查询、距离和尺寸场不生成额外的周期镜像。Top 相交单元必须与外边界有间隔。跨缝移动的几何需要使用方另行处理。验证见 [GPU 邻接和重建对照](../tests/Periodic2DTest.cu)、[VTU 实际边段回读](../tests/periodic2d.py)和[跨缝线性重构](../tests/FlowField2DTest.cu)。
+
 ## 执行与验证
 
 1. 完成旧会话的三维接触弦长修复，补充偏离法向接触和大半径短弦长回归。

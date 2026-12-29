@@ -11,14 +11,7 @@ using quadtree::DeviceView;
 constexpr unsigned threads = 128;
 
 __device__ unsigned locate(DeviceView tree, unsigned x, unsigned y) {
-    const auto key = quadtree::encode(x,y);
-    unsigned lo = 0, hi = tree.count;
-    while (lo < hi) {
-        const unsigned mid = lo+(hi-lo)/2;
-        if (tree.codes[mid] <= key) lo = mid+1;
-        else hi = mid;
-    }
-    return lo-1;
+    return quadtree::findLeaf(tree,quadtree::encode(x,y));
 }
 
 __global__ void cacheFaces(DeviceView tree, unsigned* neighbors) {
@@ -28,10 +21,12 @@ __global__ void cacheFaces(DeviceView tree, unsigned* neighbors) {
     quadtree::decode(tree.codes[i],x,y);
     const auto size = quadtree::cellUnits(tree.grid,tree.levels[i]);
     const std::size_t n = tree.count;
-    neighbors[i] = x ? locate(tree,x-1,y) : i;
-    neighbors[n+i] = x+size < tree.grid.unitCount[0] ? locate(tree,x+size,y) : i;
-    neighbors[2*n+i] = y ? locate(tree,x,y-1) : i;
-    neighbors[3*n+i] = y+size < tree.grid.unitCount[1] ? locate(tree,x,y+size) : i;
+    for (unsigned d=0;d<4;++d) {
+        unsigned j=i;
+        const int sign=d%2 ? 1 : -1;
+        quadtree::neighbor(tree,x,y,size,d<2 ? sign : 0,d<2 ? 0 : sign,j);
+        neighbors[d*n+i]=j;
+    }
 }
 
 // Only inspect the segment footprint, padded by one bin for contacts on
@@ -139,9 +134,7 @@ static void reserve(gpu::DeviceArray<T>& buf,std::size_t n) {
 
 void AdaptiveMotion2D::adapt(const Pose2D& pose) {
     const auto old=tree_.deviceView();
-    const double units=quadtree::cellUnits(old.grid,1);
-    const auto seed=quadtree::encode((config_.seed.x-old.grid.origin.x)/old.grid.rootSize.x*units,
-                                     (config_.seed.y-old.grid.origin.y)/old.grid.rootSize.y*units);
+    const auto seed=old.grid.pointKey(config_.seed);
     const std::size_t n=old.count;
     counters_.resizeDiscard(motion::overflow+1);
     reserve(tree_.offsets_,n+1);
@@ -211,9 +204,7 @@ __global__ void packZones(DeviceView tree, const unsigned* seed, unsigned* paren
 void AdaptiveMotion2D::classify() {
     const auto grid=tree_.grid();
     const auto p=config_.seed;
-    const double units=quadtree::cellUnits(grid,1);
-    const unsigned x=(p.x-grid.origin.x)/grid.rootSize.x*units;
-    const unsigned y=(p.y-grid.origin.y)/grid.rootSize.y*units;
+    const unsigned x=grid.unitIndex(0,p.x),y=grid.unitIndex(1,p.y);
     const auto n=tree_.leafCount();
     const unsigned blocks=(n+threads-1)/threads;
     reserve(neighbors_,4*n);

@@ -141,6 +141,9 @@ if(BUILD_TESTING)
         add_test(NAME overset2d_test COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/overset2d.py $<TARGET_FILE:arbormesh2d>
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/overset2d.xy)
+        add_test(NAME periodic_cli2d_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/periodic2d.py $<TARGET_FILE:arbormesh2d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples)
     endif()
     if(TARGET arbormesh_foundation)
         arbormesh_executable(export_dmh_test tests/ExportDmhTest.cu)
@@ -151,6 +154,7 @@ if(BUILD_TESTING)
         mesh_access3d_test:tests/MeshAccess3DTest.cu
         face_patches3d_test:tests/FacePatches3DTest.cu
         periodic3d_test:tests/Periodic3DTest.cu
+        periodic2d_test:tests/Periodic2DTest.cu
         leaf_map3d_test:tests/LeafMap3DTest.cu
         segment_hit3d_test:tests/SegmentHit3DTest.cu
         refinement3d_test:tests/Refinement3DTest.cu

@@ -143,10 +143,11 @@ __global__ void countCells(Work w,Prefix* offsets) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=w.tree.count) return;
     unsigned edges=0;
-    if (w.zones[i]==mesh::CUT_ZONE) for (int side=0;side<4;++side) {
-        const auto j=w.adjacent(i,side);
-        if (j==i) atomicOr(&w.totals->errors,Boundary);
-        edges+=w.zones[j]==mesh::GEOM_ZONE;
+    if (w.zones[i]==mesh::CUT_ZONE) {
+        // Periodic adjacency can conceal contact with the geometric domain end.
+        if (quadtree::boundaryMask(w.tree.grid,w.tree.codes[i],w.tree.levels[i]))
+            atomicOr(&w.totals->errors,Boundary);
+        for (int side=0;side<4;++side) edges+=w.zones[w.adjacent(i,side)]==mesh::GEOM_ZONE;
     }
     offsets[i]=(Prefix(edges)<<32)|(w.fixed || w.zones[i]!=mesh::GEOM_ZONE);
 }

@@ -25,6 +25,7 @@ struct Options {
     unsigned exportEvery = 0;
     std::optional<mesh2d::Vec2> pivot;
     quadtree::Domain domain;
+    quadtree::PeriodicAxes periodic=quadtree::PeriodicAxes::None;
     mesh2d::Vec2 root, seed;
     quadtree::Level level = 1;
     mesh2d::SizeFieldOptions field;
@@ -35,6 +36,7 @@ struct Options {
 void usage() {
     std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
                  "  --root dx dy --level L --seed x y --out prefix\n"
+                 "  [--periodic x|y|xy]  pair translational edges in prefix_periodic.csv\n"
                  "  [--export-every N]  with --motion, export every N steps plus the first and last frames\n"
                  "  [--adaptive-motion]  locally refine/coarsen with --motion; reuse validated OverSet donors\n"
                  "  [--motion poses.txt --pivot x y]  rigid frames: time degrees dx dy; --out is a directory\n"
@@ -85,6 +87,15 @@ Options parse(int argc, char** argv) {
     while (index < argc) {
         const auto option = token();
         if (option == "--geometry") o.geometry = token();
+        else if (option == "--periodic") {
+            const auto axes=token();
+            if (axes.empty()) throw std::invalid_argument("Empty --periodic axes");
+            for (char c:axes) {
+                if ((c!='x' && c!='y') || (unsigned(o.periodic)&(1u<<(c-'x'))))
+                    throw std::invalid_argument("--periodic expects distinct axes x, y");
+                o.periodic=o.periodic|quadtree::PeriodicAxes(1u<<(c-'x'));
+            }
+        }
         else if (option == "--overset-block") o.blocks.push_back(token());
         else if (option == "--adaptive-motion") o.adaptiveMotion = true;
         else if (option == "--export-every") {
@@ -153,6 +164,11 @@ Options parse(int argc, char** argv) {
         std::vector<std::filesystem::path> outputs{o.output+".vtu",o.medialOutput,o.sizeOutput,o.medialPoints};
         if (!o.blocks.empty()) outputs.emplace_back(o.output+"_links.csv");
         if (o.tecplot) outputs.emplace_back(o.output+".dat");
+        if (o.periodic!=quadtree::PeriodicAxes::None) {
+            outputs.emplace_back(o.output+"_periodic.csv");
+            if (std::filesystem::exists(std::filesystem::symlink_status(outputs.back())))
+                throw std::invalid_argument("Periodic edge CSV already exists");
+        }
         mesh_io::checkOutputs(inputs,outputs);
     }
     if (!o.sizeOutput.empty() && !o.feature) {
@@ -191,14 +207,14 @@ int main(int argc, char** argv) {
         const auto geometry = blocks ? blocks->wall : mesh2d::readGeometry(options.geometry);
         if (!options.motion.empty()) {
             const auto run = options.adaptiveMotion ? runMotion<mesh2d::AdaptiveMotion2D> : runMotion<mesh2d::FixedMotion2D>;
-            run({options.domain,options.root,options.seed,options.level,{},options.cutLayers},
+            run({options.domain,options.root,options.seed,options.level,{},options.cutLayers,options.periodic},
                       readMotion(options.motion,options.pivot.value_or(mesh2d::Vec2{})),
                       geometry,blocks.get(),options.output,options.distance,options.tecplot,options.exportEvery);
             return 0;
         }
         const auto readEnd = std::chrono::steady_clock::now();
         mesh2d::SurfaceData surface(geometry);
-        quadtree::QuadTreeData tree(options.domain, options.root);
+        quadtree::QuadTreeData tree(options.domain, options.root,options.periodic);
         const auto buildEnd = std::chrono::steady_clock::now();
         std::unique_ptr<mesh2d::SizeField> field;
         if (options.feature) {
@@ -216,6 +232,8 @@ int main(int argc, char** argv) {
             tree.refineCutLayers(top, options.cutLayers);
             tree.classifyZones(options.seed);
             auto result = mesh2d::assembleOverset(*blocks, tree);
+            if (options.periodic!=quadtree::PeriodicAxes::None)
+                result.mesh.writePeriodic(options.output+"_periodic.csv",options.periodic);
             if (options.distance) mesh2d::computeWallDistance(surface, result.mesh);
             result.mesh.writeVtu(options.output+".vtu");
             result.writeLinks(options.output+"_links.csv");
@@ -231,6 +249,8 @@ int main(int argc, char** argv) {
         const auto stats = tree.classifyZones(options.seed);
         const auto refineEnd = std::chrono::steady_clock::now();
         auto mesh = mesh2d::makeMesh(tree);
+        if (options.periodic!=quadtree::PeriodicAxes::None)
+            mesh.writePeriodic(options.output+"_periodic.csv",options.periodic);
         const auto meshEnd = std::chrono::steady_clock::now();
         if (options.distance) mesh2d::computeWallDistance(surface, mesh);
         const auto distanceEnd = std::chrono::steady_clock::now();

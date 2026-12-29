@@ -79,12 +79,16 @@ struct DeviceMesh2D {
         return nearCount && cell<backgroundCount && zones[leafId(cell)]==mesh::GEOM_ZONE;
     }
     // Low tangential corner by default, optional other half of a 2:1 face.
-    // Returns full leaf indices, self on domain boundary.
+    // Returns full leaf indices, self on physical boundaries. A periodic
+    // self-pair has nonzero shift, even if there is just one root.
     MESH2D_HD unsigned neighbor(unsigned leaf,unsigned direction,bool high=false) const {
         const auto j=neighbors[std::size_t(direction)*leaves.count+leaf];
         if (high && leaves.levels[j]>leaves.levels[leaf])
             return neighbors[std::size_t(direction<2 ? 3 : 1)*leaves.count+j];
         return j;
+    }
+    MESH2D_HD double shift(unsigned leaf,unsigned direction) const {
+        return quadtree::edgeShift(leaves.grid,leaves.codes[leaf],leaves.levels[leaf],direction);
     }
 };
 static_assert(std::is_trivially_copyable_v<DeviceMesh2D>);

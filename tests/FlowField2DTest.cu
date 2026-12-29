@@ -16,10 +16,11 @@ struct Fixture {
     gpu::DeviceArray<unsigned> neighbors;
     gpu::DeviceArray<std::uint8_t> zones;
     DeviceMesh2D v;
-    explicit Fixture(unsigned depth,bool mask=false) {
+    explicit Fixture(unsigned depth,bool mask=false,PeriodicAxes axes=PeriodicAxes::None) {
         const unsigned n=1u<<depth, total=n*n;
         const unsigned step=256/n;
         GridGeometry g{{0,0},{1,1},{1,1},{256,256},9};
+        g.periodic=axes;
         std::vector<MortonCode> c(total);
         std::vector<unsigned> nb(4*total);
         std::vector<std::uint8_t> z(total,mesh::FLUID_ZONE);
@@ -31,6 +32,14 @@ struct Fixture {
             nb[total+i]=x+1<n ? encode(x+1,y) : i;
             nb[2*total+i]=y ? encode(x,y-1) : i;
             nb[3*total+i]=y+1<n ? encode(x,y+1) : i;
+            if (g.isPeriodic(0)) {
+                nb[i]=encode((x+n-1)%n,y);
+                nb[total+i]=encode((x+1)%n,y);
+            }
+            if (g.isPeriodic(1)) {
+                nb[2*total+i]=encode(x,(y+n-1)%n);
+                nb[3*total+i]=encode(x,(y+1)%n);
+            }
         }
         if (mask) z.front()=mesh::GEOM_ZONE;
         codes.upload(c);
@@ -48,7 +57,32 @@ void upload(DeviceFlow2D f,const std::vector<double>& q) {
     gpu::check(cudaMemcpy(f.values,q.data(),q.size()*sizeof(double),cudaMemcpyHostToDevice),"seed fixture");
 }
 
+void periodicTransfer() {
+    Fixture old(2,false,PeriodicAxes::All), fine(3,false,PeriodicAxes::All);
+    FlowField2D flow({0},Reconstruction::Linear);
+    std::vector<double> q(16);
+    for (unsigned j=0;j<4;++j) for (unsigned i=0;i<4;++i)
+        q[encode(i,j)]=(i+1)%4+3*((j+1)%4);
+    upload(flow.initialize(old.v),q);
+    flow.transfer(fine.v);
+    auto values=flow.download();
+    for (unsigned j=0;j<8;++j) for (unsigned i=0;i<8;++i) {
+        const auto x=i/2,y=j/2;
+        const double dx=q[encode((x+1)%4,y)]-q[encode((x+3)%4,y)];
+        const double dy=q[encode(x,(y+1)%4)]-q[encode(x,(y+3)%4)];
+        const double expected=q[encode(x,y)]+(i%2 ? .125:-.125)*dx+(j%2 ? .125:-.125)*dy;
+        check(std::abs(values[encode(i,j)]-expected)<1.e-13,"periodic reconstruction distance");
+    }
+    flow.transfer(old.v);
+    check(flow.download()==q,"periodic integral round trip");
+    auto wrong=old.v;
+    wrong.leaves.grid.periodic=PeriodicAxes::X;
+    try {flow.transfer(wrong);} catch (const std::invalid_argument&) {return;}
+    throw std::runtime_error("transfer accepted changed periodic axes");
+}
+
 void run() {
+    periodicTransfer();
     Fixture coarse(2), fine(5), one(0), hole(1,true);
     for (auto mode : {Reconstruction::Constant,Reconstruction::Linear,Reconstruction::LimitedLinear}) {
         FlowField2D flow({7,2},mode);

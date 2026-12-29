@@ -182,11 +182,15 @@ __device__ double reconstruct(const Old& old,Donor donor,Vec2 p,unsigned k,
         center=old.center(i);
         for (unsigned d=0;d<4;++d) {
             unsigned j=old.neighbor(i,d);
+            const double shift=edgeShift(old.grid,old.codes[i],old.levels[i],d);
             const int parts=old.levels[j]>old.levels[i] ? 2 : 1;
             for (int part=0;part<parts;++part) {
                 if (part) j=old.neighbor(j,d<2 ? 3 : 1);
-                if (j!=i && old.active[j]!=none)
-                    slope.add(old.center(j)-center,old.get(k,old.active[j]));
+                if ((j!=i || shift!=0) && old.active[j]!=none) {
+                    auto delta=old.center(j)-center;
+                    (d<2 ? delta.x : delta.y)+=shift;
+                    slope.add(delta,old.get(k,old.active[j]));
+                }
             }
         }
     }
@@ -299,7 +303,8 @@ void preserve(gpu::DeviceArray<T>& buf,const T* src,std::size_t n) {
 }
 
 bool sameGrid(GridGeometry a,GridGeometry b) {
-    return a.origin.x==b.origin.x && a.origin.y==b.origin.y &&
+    return a.periodic==b.periodic && a.period(0)==b.period(0) && a.period(1)==b.period(1) &&
+           a.origin.x==b.origin.x && a.origin.y==b.origin.y &&
            a.rootSize.x==b.rootSize.x && a.rootSize.y==b.rootSize.y &&
            a.unitLevel==b.unitLevel && a.unitCount[0]==b.unitCount[0] && a.unitCount[1]==b.unitCount[1];
 }
