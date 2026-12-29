@@ -8,11 +8,13 @@
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <algorithm>
+#include <barrier>
 #include <chrono>
 #include <fstream>
-#include <future>
+#include <functional>
 #include <map>
 #include <set>
+#include <thread>
 
 namespace octree {
 namespace {
@@ -135,6 +137,51 @@ struct Part {
         return to.size()==1 ? border : to.at(peer).send;
     }
 };
+
+// Keep the same host worker and CUDA context for a rank across waves.
+// A failed rank must still reach the end barrier before its error is raised.
+class Workers {
+    std::barrier<> gate_;
+    std::vector<std::thread> threads_;
+    std::vector<std::exception_ptr> errors_;
+    std::function<void(unsigned)> task_;
+
+    void invoke(unsigned r) noexcept {
+        try {task_(r);}
+        catch (...) {errors_[r]=std::current_exception();}
+    }
+    void stop() {
+        task_={};
+        gate_.arrive_and_wait();
+        for (auto& thread:threads_) thread.join();
+    }
+public:
+    explicit Workers(unsigned ranks):gate_(ranks),errors_(ranks) {
+        threads_.reserve(ranks-1);
+        try {
+            for (unsigned r=1;r<ranks;++r) threads_.emplace_back([this,r] {
+                for (;;) {
+                    gate_.arrive_and_wait();
+                    if (!task_) return;
+                    invoke(r);
+                    gate_.arrive_and_wait();
+                }
+            });
+        } catch (...) {
+            for (auto r=threads_.size()+1;r<ranks;++r) gate_.arrive_and_drop();
+            stop();
+            throw;
+        }
+    }
+    ~Workers() {stop();}
+    void run(std::function<void(unsigned)> task) {
+        task_=std::move(task);
+        gate_.arrive_and_wait();
+        invoke(0);
+        gate_.arrive_and_wait();
+        for (const auto& error:errors_) if (error) std::rethrow_exception(error);
+    }
+};
 } // namespace
 
 struct MultiGpuIbm3D::State {
@@ -142,9 +189,11 @@ struct MultiGpuIbm3D::State {
     std::vector<std::unique_ptr<Part>> parts;
     std::vector<std::uint64_t> offsets;
     MultiGpuIbmStats stats;
+    std::unique_ptr<Workers> workers;
 
     explicit State(const std::vector<int>& ids):devices(ids),parts(ids.size()),offsets(ids.size()+1) {}
     ~State() {
+        workers.reset();
         int previous;
         const bool restore=cudaGetDevice(&previous)==cudaSuccess;
         for (unsigned r=0;r<parts.size();++r) if (parts[r]) {
@@ -163,11 +212,7 @@ struct MultiGpuIbm3D::State {
             fn(r,*parts[r]);
             check(cudaStreamSynchronize(nullptr),"complete IBM phase");
         };
-        std::vector<std::future<void>> others;
-        for (unsigned r=1;r<parts.size();++r)
-            others.push_back(std::async(std::launch::async,worker,r));
-        worker(0);
-        for (auto& task:others) task.get();
+        workers->run(worker);
         seconds+=std::chrono::duration<double>(Clock::now()-start).count();
     }
 };
@@ -201,6 +246,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     state_=std::make_unique<State>(devices);
     auto& s=*state_;
     auto& stats=s.stats;
+    s.workers=std::make_unique<Workers>(ranks);
     for (auto& part:s.parts) part=std::make_unique<Part>();
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
     s.run(stats.roots,[&](unsigned r,Part& p) {
@@ -421,7 +467,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             result[r].ghosts.size()*sizeof(HaloLeaf3D)+s.offsets.size()*sizeof(std::uint64_t)+
             result[r].faces.size()*sizeof(InterfaceFace3D)+result[r].fluidLabels.size()*sizeof(unsigned);
     }
-    stats.classification+=std::chrono::duration<double>(Clock::now()-reconcile).count();
+    stats.merge=std::chrono::duration<double>(Clock::now()-reconcile).count();
+    stats.classification+=stats.merge;
     s.run(stats.classification,[&](unsigned r,Part& p) {
         p.ghosts.upload(result[r].ghosts);
         p.offsets.upload(s.offsets);
@@ -436,6 +483,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         t.zonesValid_=true;
         t.labels_.reset();
     });
+    s.workers.reset();
     stats.total=std::chrono::duration<double>(Clock::now()-start).count();
 }
 

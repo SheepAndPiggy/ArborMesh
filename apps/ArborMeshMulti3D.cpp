@@ -191,6 +191,7 @@ void run(const Options& o) {
     std::cout<<"leaves="<<count<<" read_s="<<read<<" roots_s="<<s.roots<<" lbvh_s="<<s.geometry
              <<" refine_s="<<s.refine<<" balance_s="<<s.balance<<" adjacency_s="<<s.adjacency
              <<" classification_s="<<s.classification<<" exchange_s="<<s.exchange
+             <<" host_merge_s="<<s.merge
              <<" waves="<<s.waves<<" halo_bytes="<<s.waveBytes<<" interface_host_bytes="<<s.hostInterfaceBytes
              <<" repartition_s="<<s.repartition<<" max_refined_before="<<s.maxBefore
              <<" max_refined_after="<<s.maxAfter<<" migrated_leaves="<<s.migratedLeaves

@@ -11,6 +11,7 @@ struct MultiGpuIbmStats {
     std::uint64_t waveBytes=0,hostInterfaceBytes=0;
     std::uint64_t peerBytes=0,stagedBytes=0;
     double repartition=0;
+    double merge=0; // host reconciliation, included in classification
     std::uint64_t migratedLeaves=0,migrationPeerBytes=0,migrationStagedBytes=0;
     unsigned maxBefore=0,maxAfter=0; // refined loads, before 2:1 closure
     unsigned waves=0;
