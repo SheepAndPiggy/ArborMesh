@@ -10,6 +10,12 @@
 
 namespace gpu {
 
+// Only a mesh worker executing on the current device's default stream
+// can opt into its private pool. No change to CUDA's process-wide pools.
+namespace detail {
+inline thread_local cudaMemPool_t workerPool=nullptr;
+}
+
 inline void check(cudaError_t status, const char* operation) {
     if (status != cudaSuccess) {
         throw std::runtime_error(
@@ -55,10 +61,11 @@ public:
         if (count > capacity_) {
             reset();
             if (count > 0) {
-                check(
-                    cudaMalloc(reinterpret_cast<void**>(&data_), count * sizeof(T)),
-                    "cudaMalloc"
-                );
+                auto** ptr=reinterpret_cast<void**>(&data_);
+                if (detail::workerPool)
+                    check(cudaMallocFromPoolAsync(ptr,count*sizeof(T),detail::workerPool,nullptr),
+                          "allocate mesh workspace");
+                else check(cudaMalloc(ptr,count*sizeof(T)),"cudaMalloc");
             }
             capacity_ = count;
         }
@@ -67,7 +74,8 @@ public:
 
     void reset() noexcept {
         if (data_ != nullptr) {
-            cudaFree(data_);
+            if (detail::workerPool) cudaFreeAsync(data_,nullptr);
+            else cudaFree(data_);
         }
         data_ = nullptr;
         size_ = 0;

@@ -230,8 +230,11 @@ struct WindowIbm3D::State {
                 std::uint64_t retained=0;
                 for (auto* part:{background.get(),active.get()}) if (part)
                     for (unsigned r=0;r<part->rankCount();++r) retained+=part->view(r).count;
+                auto memory=std::move(stats.workspace);
                 stats={};
-                stats.held=held=true;
+                stats.workspace=std::move(memory);
+                stats.held=true;
+                held=true;
                 stats.rootCount=roots;
                 stats.reusedLeaves=retained;
             } else local &= contained(changes.before) && contained(changes.after);

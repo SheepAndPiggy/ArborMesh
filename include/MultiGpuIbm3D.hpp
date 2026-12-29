@@ -35,6 +35,8 @@ struct MultiGpuIbmStats {
     // count separately. Assembly counts the pre-balance old/new splice.
     std::uint64_t assembledLeaves=0,balanceVisits=0,classifiedLeaves=0,balanceWrites=0;
     bool directBalance=false;
+    struct WorkspaceMemory {std::uint64_t reserved=0,peak=0,demand=0;};
+    std::vector<WorkspaceMemory> workspace; // private pool bytes, in rank order
 };
 
 // IBM on two or more distinct CUDA devices. Each device owns contiguous

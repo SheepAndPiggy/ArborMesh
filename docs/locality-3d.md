@@ -136,3 +136,21 @@ CPU 先验收。216 组分区算例逐叶对照栅格约束和旧版波次平衡
 | 105,506,864 | 345.98 | 156.72 | 124.07 | 137.99 |
 
 最大规模从两卡到四卡加速 1.26 倍，相对效率 63%。六卡受根子树分配粒度和新增界面影响，最大单卡负载没有继续下降。下一步应分别测量跨区合并、分配同步和每卡实际工作量。
+
+## 动态工作区复用
+
+按照 [NVIDIA 流顺序分配说明](https://developer.nvidia.com/blog/using-cuda-stream-ordered-memory-allocator-part-1/)和 [CUDA 内存池接口](https://docs.nvidia.com/cuda/archive/12.9.1/cuda-runtime-api/group__CUDART__MEMORY__POOLS.html)，在支持该能力的动态分区中，为每个设备单独创建私有池。只在该分区工作的默认流作用域内切换 DeviceArray 的分配与释放。跨卡读取结束后才能复用源数组。常规单卡、静态分区和其他使用者的默认池保持原状。活动区的工作区随帧保留，背景在首次构建完后不保留临时池。
+
+计数器 pool_peak_bytes 为私有池保留显存的历史峰值，pool_reserved_bytes 为本次统计时仍保留的字节数，pool_demand_bytes 是从上次清零以来的实际使用高水位，可能包括上一次发布的数组。三个值与 explicit_peak_bytes 统计范围重叠，不能相加。pool_calls 是显式申请中通过私有池的累计次数。通常仍有 Thrust 内部申请。
+
+相对 5486910，四卡 1m 场景按 L9、L11、L12 提高活动区分辨率。每组先跑复用版再跑对照，保持 24 个计时步。整步中位数依次由 7.70、23.15、44.27 ms 降到 6.62、13.36、25.07 ms。小网格每卡也会占用至少 32 MiB 池空间。这组测试中主机峰值额外约 22–25 MiB。固定 L9 放大远场的四档中位数为 6.75、7.96、7.46、6.81 ms。
+
+收缩测试使用相同的 fixed 输入目录，重新运行本节开头的输入生成脚本可获得 shape.txt 和 dilate.disp。
+
+```sh
+./build/arbormesh_multi3d --devices 0 1 2 3 --surface examples/wall.vtu \
+  --deform fixed/shape.txt --domain -4 -4 -4 4 4 4 --root-count 8 8 8 \
+  --level 9 --seed -3.5 -3.5 -3.5 --periodic xz --predict-load
+```
+
+初试用同步释放旧帧，显式存活量已下降，池的需求计数仍上升，池保留量一直为 480 MiB。将旧帧也放回原设备的流顺序释放路径，需求降到历史参考一半以下时，同步并尝试归还空闲块，再设置新的需求参考。11 帧中网格两次收缩，四张卡保留量均从 480 降至 64 MiB，重新放大到 448 MiB，再降至 32 MiB。每步叶数、分类量和交换量与初试一致。实际归还量受分配粒度和仍在使用的块影响。

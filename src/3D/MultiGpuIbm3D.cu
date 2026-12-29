@@ -230,7 +230,59 @@ struct Primary {
     gpu::DeviceArray<std::uint8_t> flags;
 };
 
+struct Workspace {
+    cudaMemPool_t pool=nullptr;
+    std::uint64_t high=0;
+    ~Workspace() {if (pool) cudaMemPoolDestroy(pool);}
+
+    void create(int device,const std::vector<int>& devices,bool staged) {
+        int supported=0;
+        check(cudaDeviceGetAttribute(&supported,cudaDevAttrMemoryPoolsSupported,device),
+              "query memory pool support");
+        if (!supported) return;
+        cudaMemPoolProps props{};
+        props.allocType=cudaMemAllocationTypePinned;
+        props.location={cudaMemLocationTypeDevice,device};
+        check(cudaMemPoolCreate(&pool,&props),"create motion workspace");
+        std::uint64_t threshold=UINT64_MAX;
+        check(cudaMemPoolSetAttribute(pool,cudaMemPoolAttrReleaseThreshold,&threshold),
+              "retain motion workspace across phases");
+        for (const int other:devices) if (other!=device && peerCapable(other,device,staged)) {
+            cudaMemAccessDesc access{};
+            access.location={cudaMemLocationTypeDevice,other};
+            access.flags=cudaMemAccessFlagsProtReadWrite;
+            check(cudaMemPoolSetAccess(pool,&access,1),"allow access to motion workspace");
+        }
+    }
+
+    MultiGpuIbmStats::WorkspaceMemory finish() {
+        MultiGpuIbmStats::WorkspaceMemory info;
+        if (!pool) return info;
+        auto& used=info.demand;
+        std::uint64_t zero=0;
+        check(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrUsedMemHigh,&used),"read motion workspace demand");
+        check(cudaMemPoolSetAttribute(pool,cudaMemPoolAttrUsedMemHigh,&zero),"reset motion demand counter");
+        // Avoid trimming on small oscillations. Large contractions should
+        // not pin an earlier high-resolution frame for the whole sequence.
+        if (used<high/2) {
+            check(cudaStreamSynchronize(nullptr),"finish contracted mesh");
+            check(cudaMemPoolTrimTo(pool,0),"release excess motion workspace");
+            high=used;
+        } else high=std::max(high,used);
+        check(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrReservedMemCurrent,&info.reserved),"read retained bytes");
+        check(cudaMemPoolGetAttribute(pool,cudaMemPoolAttrReservedMemHigh,&info.peak),"read peak reserved bytes");
+        return info;
+    }
+};
+
+struct UseWorkspace {
+    cudaMemPool_t previous;
+    explicit UseWorkspace(cudaMemPool_t pool):previous(std::exchange(gpu::detail::workerPool,pool)) {}
+    ~UseWorkspace() {gpu::detail::workerPool=previous;}
+};
+
 struct Part {
+    std::shared_ptr<Workspace> workspace;
     OcTreeData tree;
     surface::SurfaceData geometry;
     std::optional<feature::SizeField> sizing;
@@ -310,7 +362,10 @@ struct MultiGpuIbm3D::State {
         const bool restore=cudaGetDevice(&previous)==cudaSuccess;
         for (unsigned r=0;r<parts.size();++r) if (parts[r]) {
             cudaSetDevice(devices[r]);
+            const auto owner=parts[r]->workspace;
+            UseWorkspace scope(owner ? owner->pool : nullptr);
             parts[r].reset();
+            if (owner && owner->pool) cudaStreamSynchronize(nullptr);
         }
         if (restore) cudaSetDevice(previous);
     }
@@ -321,7 +376,19 @@ struct MultiGpuIbm3D::State {
         const auto start=Clock::now();
         auto worker=[&](unsigned r) {
             check(cudaSetDevice(devices[r]),"bind IBM partition");
-            fn(r,*parts[r]);
+            auto& p=*parts[r];
+            if (history && !p.workspace) {
+                p.workspace=std::make_shared<Workspace>();
+                p.workspace->create(devices[r],devices,history->options.forceStaging);
+            }
+            UseWorkspace scope(p.workspace ? p.workspace->pool : nullptr);
+            try {
+                fn(r,p);
+            } catch (...) {
+                cudaSetDevice(devices[r]);
+                cudaStreamSynchronize(nullptr);
+                throw;
+            }
             check(cudaStreamSynchronize(nullptr),"complete IBM phase");
         };
         workers->run(worker);
@@ -383,6 +450,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     stats.rootCount=plan.codes.size();
     stats.changedRoots=std::count(dirty.begin(),dirty.end(),1);
     if (options.trackMotion) {
+        stats.workspace.resize(ranks);
         s.history=std::make_unique<FrameHistory>();
         auto& h=*s.history;
         h.domain=domain;
@@ -393,7 +461,10 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         h.options=options;
     }
     s.workers=std::make_unique<Workers>(ranks);
-    for (auto& part:s.parts) part=std::make_unique<Part>();
+    for (unsigned r=0;r<ranks;++r) {
+        s.parts[r]=std::make_unique<Part>();
+        if (prior) s.parts[r]->workspace=previous->parts[r]->workspace;
+    }
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
     s.run(stats.geometry,[&](unsigned,Part& p) {
         p.geometry.build(surface,{},bool(options.sizing));
@@ -862,6 +933,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             rows=p.border.download();
             p.border.reset();
         }
+        if (p.workspace) stats.workspace[r]=p.workspace->finish();
     });
     if (region) for (const auto& rows:region->shell)
         stats.hostInterfaceBytes+=2*rows.size()*sizeof(HaloLeaf3D);
@@ -881,8 +953,10 @@ void MultiGpuIbm3D::updateGeometry(const mesh::Geometry& wall) {
             [](auto a,auto b){return a.v0==b.v0 && a.v1==b.v1 && a.v2==b.v2;});
     if (same) {
         const auto frame=state_->stats.frame;
+        auto memory=std::move(state_->stats.workspace);
         state_->stats={};
         auto& stats=state_->stats;
+        stats.workspace=std::move(memory);
         stats.held=true;
         stats.frame=frame+1;
         stats.rootCount=h.plan.codes.size();

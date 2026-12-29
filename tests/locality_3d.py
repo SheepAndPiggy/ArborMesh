@@ -32,6 +32,15 @@ def inputs(folder, template, cycles):
         print('@mode flex.disp -', file=out)
         for i in range(1 + 8*(cycles+1)):
             print(i, math.sin((i%8)*math.pi/4), file=out)
+    # Drive examples/wall.vtu through two abrupt size reductions to
+    # distinguish live arrays from memory retained by the allocator.
+    with (folder/'dilate.disp').open('x') as out:
+        for i in range(0,len(xyz),3):
+            print(*xyz[i:i+3], file=out)
+    with (folder/'shape.txt').open('x') as out:
+        print('@mode dilate.disp', file=out)
+        for i, c in enumerate((4, 4.1, .2, .1, .15, .1, .12, 4, .1, .12, .13)):
+            print(i, c, file=out)
 
 
 def samples(path, cycles):
@@ -41,17 +50,21 @@ def samples(path, cycles):
             row = dict(item.split('=', 1) for item in line.split())
             if int(row['frame']) != len(records) or int(row['held']) or float(row['write_s']):
                 raise ValueError(f'invalid timing frame in {path}')
-            records.append(dict(case=path.stem, **row, peak={}, live={}, calls={}))
+            records.append(dict(case=path.stem, **row, peak={}, live={}, calls={},
+                                pool_peak={}, pool_reserved={}, pool_demand={}, pool_calls={}))
         elif line.startswith('device='):
             fields = dict(item.split('=', 1) for item in line.split())
-            for key, name in [('peak','explicit_peak_bytes'), ('live','live_bytes'), ('calls','allocation_calls')]:
-                records[-1][key][int(fields['device'])] = fields[name]
+            for key, name in [('peak','explicit_peak_bytes'), ('live','live_bytes'), ('calls','allocation_calls'),
+                              ('pool_peak','pool_peak_bytes'), ('pool_reserved','pool_reserved_bytes'),
+                              ('pool_demand','pool_demand_bytes'), ('pool_calls','pool_calls')]:
+                if name in fields:
+                    records[-1][key][int(fields['device'])] = fields[name]
     if len(records) != 1 + 8*(cycles+1):
         raise ValueError(f'incomplete timing series in {path}')
     for i, row in enumerate(records):
         if i >= 8 and row['leaves'] != records[i-8]['leaves']:
             raise ValueError(f'inconsistent cycle in {path}')
-        for key in ('peak','live','calls'):
+        for key in ('peak','live','calls','pool_peak','pool_reserved','pool_demand','pool_calls'):
             row[key] = '|'.join(row[key][k] for k in sorted(row[key]))
     return records[9:]  # discard construction and one complete period
 
