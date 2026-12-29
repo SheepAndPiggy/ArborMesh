@@ -3,6 +3,9 @@
 #include "DeviceMesh2D.hpp"
 
 namespace mesh2d {
+struct SizeWork2D {
+    unsigned long long queries=0,reused=0,outside=0;
+};
 struct AdaptiveStats {
     std::size_t splits = 0, merges = 0, retained = 0;
     std::size_t reusedLinks = 0, cachedEdges = 0, searchedEdges = 0;
@@ -21,6 +24,8 @@ public:
     const OversetMesh& update(const Pose2D& pose);
     const quadtree::HostData& layout() const noexcept { return layout_; }
     const AdaptiveStats& stats() const noexcept { return stats_; }
+    // Optional synchronous diagnostic. Counts decisions, not individual BVH nodes.
+    SizeWork2D sizeWork() const;
     // Previous unperforated leaf index for matching (Morton,level), UINT32_MAX otherwise.
     const std::vector<unsigned>& previousIds() const noexcept { return previous_; }
 private:

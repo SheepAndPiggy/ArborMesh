@@ -44,7 +44,9 @@ int main(int argc,char** argv) {
     while (file>>t>>a>>x>>y) path.push_back({{.25,0},a*(std::numbers::pi/180),{x,y}});
     if (path.size()<2 || !file.eof()) return 1;
     if (hold) std::fill(path.begin(),path.end(),path.front());
-    std::cout<<"run,frame,setup,ms,n,output,links,reused,cache,search\n";
+    std::cout<<"run,frame,setup,ms,n,output,links,reused,cache,search";
+    if (sizing && !fixed) std::cout<<",size_queries,certified,outside";
+    std::cout<<'\n';
     auto measure=[&]<class Grid>() {
         for (int r=-1;r<repeats;++r) {
             const auto start=Clock::now();
@@ -65,9 +67,15 @@ int main(int argc,char** argv) {
                     if constexpr (std::is_same_v<Grid,AdaptiveMotion2D>) s=grid.deviceView();
                 }
                 const double ms=std::chrono::duration<double,std::milli>(Clock::now()-t0).count();
-                if (r>=0) std::cout<<r<<','<<i<<','<<setup<<','<<ms<<','<<s.leaves.count
+                if (r<0) continue;
+                std::cout<<r<<','<<i<<','<<setup<<','<<ms<<','<<s.leaves.count
                     <<','<<s.cellCount()<<','<<s.linkCount<<','<<s.reusedLinks
-                    <<','<<s.cachedEdges<<','<<s.searchedEdges<<'\n';
+                    <<','<<s.cachedEdges<<','<<s.searchedEdges;
+                if constexpr (std::is_same_v<Grid,AdaptiveMotion2D>) if (sizing) {
+                    const auto work=grid.sizeWork();
+                    std::cout<<','<<work.queries<<','<<work.reused<<','<<work.outside;
+                }
+                std::cout<<'\n';
             }
             if (r==0 && trace) gpu::check(cudaProfilerStop(),"stop capture");
         }

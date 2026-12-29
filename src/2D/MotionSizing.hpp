@@ -1,5 +1,5 @@
 #pragma once
-#include "FixedMotion2D.hpp"
+#include "AdaptiveMotion2D.hpp"
 
 namespace mesh2d::motion {
 
@@ -22,7 +22,20 @@ class Sizing {
     Posed wall_,boundary_;
     gpu::DeviceArray<double> samples_;
     gpu::DeviceArray<unsigned> identity_;
+    Box referenceBox_{};
+    Pose2D last_{};
 public:
+    struct Decision {
+        quadtree::MortonCode key;
+        double margin;
+    };
+    std::vector<gpu::DeviceArray<Decision>> history;
+    gpu::DeviceArray<Decision> scratch;
+    gpu::DeviceArray<unsigned> fresh;
+    gpu::DeviceArray<SizeWork2D> work;
+    double change=0;
+    bool valid=false;
+    void begin(const Pose2D& pose);
     Sizing(const MotionGrid& config,quadtree::DeviceView roots,const Geometry& wall,
            const Geometry* top=nullptr);
     SizeFieldView update(const Pose2D& pose);

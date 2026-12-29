@@ -3,6 +3,7 @@
 #include "../tools/SeedZones.cuh"
 #include "VolumeMesh.hpp"
 #include "SurfaceQueries2D.cuh"
+#include "MotionSizing.hpp"
 #include <thrust/count.h>
 #include <cfloat>
 #include <thrust/execution_policy.h>
@@ -79,7 +80,7 @@ __global__ void markBalance(DeviceView tree, std::uint32_t* split) {
     }
 }
 __global__ void scatter(DeviceView tree, const std::uint32_t* split, const std::uint64_t* offsets,
-                         MortonCode* codes, Level* levels, std::uint8_t* flags) {
+                         MortonCode* codes, Level* levels, std::uint8_t* flags,unsigned* fresh) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
     const auto start = offsets[i];
@@ -91,7 +92,66 @@ __global__ void scatter(DeviceView tree, const std::uint32_t* split, const std::
         codes[start + c] = tree.codes[i] | (MortonCode{c} << (2 * (tree.grid.unitLevel - tree.levels[i] - 1)));
         levels[start + c] = tree.levels[i] + 1;
         flags[start + c] = tree.flags[i];
+        if (fresh) fresh[4*((start-i)/3)+c]=start+c;
     }
+}
+
+using Decision=mesh2d::motion::Sizing::Decision;
+__global__ void movingFront(DeviceView tree,mesh2d::SurfaceView surface,mesh2d::SizeFieldView field,
+                            Level limit,const unsigned* fresh,unsigned n,std::uint8_t* flags,
+                            unsigned* split,const Decision* prior,unsigned count,Decision* saved,
+                            double change,mesh2d::SizeWork2D* work) {
+    const unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
+    if (j>=n) return;
+    const unsigned i=fresh ? fresh[j] : j;
+    const auto code=tree.codes[i];
+    const auto level=tree.levels[i];
+    const auto box=cellBox(tree.grid,code,level);
+    const bool cut=(!fresh || (flags[i]&LeafSurface)) && mesh2d::intersectsSurface(surface,box);
+    flags[i]=cut;
+    if (!saved) {
+        split[i]=cut && level<limit;
+        return;
+    }
+    const auto key=(code<<1)|(1ull<<(2*(tree.grid.unitLevel-level)));
+    saved[j]={key,0};
+    if (level>=limit) return;
+    const double edge=ldexp(fmax(tree.grid.rootSize.x,tree.grid.rootSize.y),1-level);
+    constexpr double factor=1+8*DBL_EPSILON;
+    if (cut) {
+        // Clipping does not have the same continuity bound as a fixed
+        // point. Always test current CUTs, stopping at the first witness.
+        atomicAdd(&work->queries,1ull);
+        double h=mesh2d::fieldInBox(field,box);
+        for (int k=0;k<4 && !(edge>h*factor);++k)
+            h=fmin(h,mesh2d::fieldAt(field,{k&1 ? box.hi.x : box.lo.x,k&2 ? box.hi.y : box.lo.y}));
+        split[i]=edge>h*factor;
+        return;
+    }
+    const auto point=box.lo*.5+box.hi*.5;
+    if (field.hMin+field.gradient*mesh2d::boxDistance(surface.boxes[0],point)>edge*factor) {
+        atomicAdd(&work->outside,1ull);
+        return;
+    }
+    // Exact lattice key including depth. Reduce the previous certificate
+    // on every use so many small movements cannot accumulate stale slack.
+    unsigned lo=0,hi=count;
+    while (lo<hi) {
+        const auto mid=lo+(hi-lo)/2;
+        if (prior[mid].key<key) lo=mid+1;
+        else hi=mid;
+    }
+    if (lo<count && prior[lo].key==key && fabs(prior[lo].margin)>change) {
+        const auto margin=prior[lo].margin;
+        saved[j].margin=margin-copysign(change,margin);
+        split[i]=margin<0;
+        atomicAdd(&work->reused,1ull);
+        return;
+    }
+    atomicAdd(&work->queries,1ull);
+    const double target=mesh2d::fieldAt(field,point);
+    saved[j].margin=target-edge/factor;
+    split[i]=edge>target*factor;
 }
 __global__ void initParents(unsigned count, unsigned* parent) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -181,7 +241,7 @@ DeviceView QuadTreeData::deviceView() const noexcept {
 HostData QuadTreeData::download() const {
     return {codes_.download(), levels_.download(), flags_.download(), zonesValid_ ? zones_.download() : std::vector<std::uint8_t>{}};
 }
-bool QuadTreeData::splitMarked() {
+bool QuadTreeData::splitMarked(gpu::DeviceArray<unsigned>* fresh) {
     const auto n = codes_.size();
     const auto count = thrust::count(thrust::device, split_.data(), split_.data() + n, 1u);
     if (count == 0) return false;
@@ -191,11 +251,40 @@ bool QuadTreeData::splitMarked() {
     thrust::transform_exclusive_scan(thrust::device, split_.data(), split_.data() + n, offsets_.data(),
                                      ChildCount{}, std::uint64_t{0}, thrust::plus<std::uint64_t>{});
     nextCodes_.resizeDiscard(next); nextLevels_.resizeDiscard(next); nextFlags_.resizeDiscard(next);
-    scatter<<<blocks(n), block>>>(deviceView(), split_.data(), offsets_.data(), nextCodes_.data(), nextLevels_.data(), nextFlags_.data());
+    if (fresh) fresh->resizeDiscard(4ull*count);
+    scatter<<<blocks(n), block>>>(deviceView(), split_.data(), offsets_.data(), nextCodes_.data(),
+                                   nextLevels_.data(), nextFlags_.data(),fresh ? fresh->data() : nullptr);
     gpu::check(cudaGetLastError(), "2D leaf split");
     codes_.swap(nextCodes_); levels_.swap(nextLevels_); flags_.swap(nextFlags_);
     zonesValid_ = false;
     return true;
+}
+
+void QuadTreeData::refineMoving(mesh2d::motion::Sizing& s,Level level,bool top) {
+    validateLevel(grid_,level);
+    zonesValid_=surfaceFlagsValid_=false;
+    const auto surface=top ? s.interface : s.view.surface;
+    unsigned pass=0;
+    for (;;) {
+        const auto n=leafCount();
+        const auto active=pass ? s.fresh.size() : n;
+        split_.resizeDiscard(n);
+        split_.fillBytes(0);
+        if (!top && pass>=s.history.size()) s.history.emplace_back();
+        auto* prior=top ? nullptr : &s.history[pass];
+        if (prior) s.scratch.resizeDiscard(active);
+        movingFront<<<blocks(active),block>>>(deviceView(),surface,s.view,level,pass ? s.fresh.data() : nullptr,
+            active,flags_.data(),split_.data(),prior ? prior->data() : nullptr,prior ? prior->size() : 0,
+            prior ? s.scratch.data() : nullptr,s.change,s.work.data());
+        gpu::check(cudaGetLastError(),"2D moving size front");
+        if (prior) prior->swap(s.scratch);
+        markBalance<<<blocks(n),block>>>(deviceView(),split_.data());
+        gpu::check(cudaGetLastError(),"2D motion size balance");
+        ++pass;
+        if (!splitMarked(&s.fresh)) break;
+    }
+    if (!top) s.history.resize(pass);
+    surfaceFlagsValid_=true;
 }
 void QuadTreeData::refine(const mesh2d::SurfaceData& surface, Level level,
                           mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions) {

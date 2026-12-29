@@ -2,7 +2,7 @@
 #include "SurfaceData2D.hpp"
 #include <cstdint>
 #include <span>
-namespace mesh2d { class AdaptiveMotion2D; }
+namespace mesh2d { class AdaptiveMotion2D; namespace motion {class Sizing;} }
 namespace quadtree {
 using MortonCode = std::uint64_t;
 using Level = std::uint8_t;
@@ -202,7 +202,8 @@ private:
     void refineView(mesh2d::SurfaceView surface, Level level,
                     mesh2d::SizeFieldView field, const std::vector<RefineRegion>& regions);
     void balanceView(mesh2d::SurfaceView surface);
-    bool splitMarked();
+    void refineMoving(mesh2d::motion::Sizing& sizing,Level level,bool top);
+    bool splitMarked(gpu::DeviceArray<unsigned>* fresh=nullptr);
     void propagateLayers(mesh2d::SurfaceView surface, unsigned layers);
     GridGeometry grid_;
     gpu::DeviceArray<MortonCode> codes_, nextCodes_;

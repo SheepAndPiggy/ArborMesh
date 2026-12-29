@@ -4,6 +4,7 @@
 #include "SurfaceQueries2D.cuh"
 #include <thrust/execution_policy.h>
 #include <thrust/sequence.h>
+#include <limits>
 
 namespace mesh2d {
 namespace {
@@ -48,9 +49,42 @@ motion::Sizing::Sizing(const MotionGrid& cfg,quadtree::DeviceView base,const Geo
         std::ldexp(std::max(base.grid.rootSize.x,base.grid.rootSize.y),1-int(cfg.level)),
         std::max(base.grid.rootSize.x,base.grid.rootSize.y),*cfg.sizing) {
     if (top) top_.emplace(*top);
+    referenceBox_=bounds(reference_.hostSegments().front());
+    for (const auto& edge:reference_.hostSegments()) {
+        const auto b=bounds(edge);
+        referenceBox_.lo={std::min(referenceBox_.lo.x,b.lo.x),std::min(referenceBox_.lo.y,b.lo.y)};
+        referenceBox_.hi={std::max(referenceBox_.hi.x,b.hi.x),std::max(referenceBox_.hi.y,b.hi.y)};
+    }
     roots.resizeDiscard(base.count);
     gpu::check(cudaMemcpy(roots.data(),base.codes,base.count*sizeof(*base.codes),
                           cudaMemcpyDeviceToDevice),"keep motion roots");
+}
+
+void motion::Sizing::begin(const Pose2D& pose) {
+    work.resizeDiscard(1);
+    work.fillBytes(0);
+    change=std::numeric_limits<double>::infinity();
+    if (valid) {
+        // Rigid displacement is affine. Its maximum norm on the bounding
+        // rectangle is attained at a corner, even for a changed pivot.
+        auto moved=[](const DevicePose& t,Vec2 p) {
+            const auto u=p-t.pivot;
+            return t.pivot+Vec2{t.cosine*u.x-t.sine*u.y,t.sine*u.x+t.cosine*u.y}+t.shift;
+        };
+        const DevicePose a(last_),b(pose);
+        double d=0,scale=view.hMax;
+        for (unsigned k=0;k<4;++k) {
+            const auto& box=referenceBox_;
+            const Vec2 p{k&1 ? box.hi.x : box.lo.x,k&2 ? box.hi.y : box.lo.y};
+            const auto x=moved(a,p),y=moved(b,p);
+            d=std::max(d,length(y-x));
+            scale=std::max({scale,length(p),length(x),length(y),length(a.pivot),length(b.pivot),
+                            length(a.shift),length(b.shift)});
+        }
+        change=view.gradient*d+8192*std::numeric_limits<double>::epsilon()*scale*(1+view.gradient);
+    }
+    valid=false;
+    last_=pose;
 }
 
 SurfaceView motion::Sizing::Posed::update(SurfaceView ref,const Pose2D& pose) {
@@ -85,7 +119,8 @@ void motion::Sizing::reserveIdentity(unsigned count) {
 }
 
 void AdaptiveMotion2D::fitSizing(const Pose2D& pose) {
-    const auto field=sizing_->update(pose);
+    sizing_->update(pose);
+    sizing_->begin(pose);
     const auto n=sizing_->roots.size();
     tree_.codes_.resizeDiscard(n);
     tree_.levels_.resizeDiscard(n);
@@ -93,13 +128,23 @@ void AdaptiveMotion2D::fitSizing(const Pose2D& pose) {
     gpu::check(cudaMemcpyAsync(tree_.codes_.data(),sizing_->roots.data(),n*sizeof(Code),
                                cudaMemcpyDeviceToDevice),"reset adaptive size roots");
     tree_.levels_.fillBytes(quadtree::kBaseLevel);
-    tree_.refineView(field.surface,config_.level,field,{});
-    if (blocks_) tree_.refineView(sizing_->interface,config_.level,{},{});
+    tree_.refineMoving(*sizing_,config_.level,false);
+    if (blocks_) tree_.refineMoving(*sizing_,config_.level,true);
     tree_.propagateLayers(sizing_->interface,config_.layers);
     counters_.resizeDiscard(1);
     const auto t=tree_.deviceView();
     checkSeed<<<1,1>>>(t,t.grid.pointKey(config_.seed),counters_.data());
     gpu::check(cudaGetLastError(),"check sized motion seed");
     if (counters_.download()[0]) throw std::invalid_argument("Moving interface crossed seed");
+    sizing_->valid=true;
+}
+
+SizeWork2D AdaptiveMotion2D::sizeWork() const {
+    if (!ready_) throw std::logic_error("No valid device frame");
+    if (!sizing_ || view_.unchanged) return {};
+    SizeWork2D result;
+    gpu::check(cudaMemcpy(&result,sizing_->work.data(),sizeof(result),cudaMemcpyDeviceToHost),
+               "read size work");
+    return result;
 }
 } // namespace mesh2d

@@ -81,6 +81,8 @@ def check(root,name,rings,over=False):
         stats=list(csv.DictReader(f))
     assert int(stats[1]['splits'])==int(stats[1]['merges'])==0
     assert stats[1]['retained']==stats[1]['leaves']
+    assert all(int(stats[1][name])==0 for name in ('size_queries','certified','outside'))
+    assert int(stats[0]['size_queries'])>0 and int(stats[0]['certified'])==0
     assert (dst/'frame_0.vtu').read_bytes()==(dst/'frame_4.vtu').read_bytes()
     if name=='circle':
         assert max(map(int,read(dst/'frame_0.vtu')['level']))<5
@@ -107,3 +109,22 @@ with tempfile.TemporaryDirectory() as tmp:
     check(root,'overset',squares,True)
     ring=[(.48*math.cos(i*math.pi/16),.48*math.sin(i*math.pi/16)) for i in range(32)]
     check(root,'circle',[ring])
+
+    # Accumulate many subcell movements. Even a leaf whose key survives
+    # must be re-tested once the remaining size margin has been used up.
+    motion=root/'slow.txt'
+    steps=[(i*.45, i*.0031, -.001*i) for i in range(19)]
+    motion.write_text(''.join(f'{i} {a} {x} {y}\n' for i,(a,x,y) in enumerate(steps)))
+    common=['--domain','-2','-2','2','2','--root','.25','.25','--level','5',
+            '--feature-size','--gradation','1.35','--seed','-1.9','1.9']
+    out=root/'slow'
+    run([*common,'--geometry',root/'ibm.xy','--motion',motion,'--adaptive-motion'],out)
+    with (out/'steps.csv').open() as f:
+        stats=list(csv.DictReader(f))
+    assert all(int(row['certified'])>0 for row in stats[1:])
+    for i,pose in enumerate(steps):
+        src=geometry(root/'slow-pose.xy',squares[:1],pose)
+        run([*common,'--geometry',src],root/'fresh')
+        data=read(out/f'frame_{i}.vtu')
+        del data['target_size']
+        assert data==read(root/'fresh.vtu'), i

@@ -71,8 +71,11 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
     std::ofstream log(directory/"steps.csv");
     log.exceptions(std::ios::failbit | std::ios::badbit);
     log << std::setprecision(17) << "frame,time,update_ms,";
-    if constexpr (adaptive)
-        log << "leaves,cells,splits,merges,retained,links,reused_links,cached_edges,searched_edges\n";
+    if constexpr (adaptive) {
+        log << "leaves,cells,splits,merges,retained,links,reused_links,cached_edges,searched_edges";
+        if (config.sizing) log << ",size_queries,certified,outside";
+        log << '\n';
+    }
     else log << "changed,exposed,links\n";
     for (std::size_t i=0;i<poses.size();++i) {
         const auto& step = poses[i];
@@ -114,7 +117,12 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
             log << grid.layout().codes.size() << ',' << frame.mesh.quads.size() << ','
                 << stats.splits << ',' << stats.merges << ',' << stats.retained << ','
                 << frame.links.size() << ',' << stats.reusedLinks << ',' << stats.cachedEdges << ','
-                << stats.searchedEdges << '\n';
+                << stats.searchedEdges;
+            if (config.sizing) {
+                const auto work=grid.sizeWork();
+                log<<','<<work.queries<<','<<work.reused<<','<<work.outside;
+            }
+            log<<'\n';
         } else {
             log << grid.changedCells().size() << ',' << grid.exposedCells().size()
                 << ',' << frame.links.size() << '\n';
