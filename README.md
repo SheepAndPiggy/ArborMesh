@@ -390,7 +390,7 @@ python3 -B examples/flexible_wings.py periodic-wings --modes
 
 ## 单机多 GPU 静态 IBM（实验）
 
-该版本已通过编译和 CPU 分区对照，实体多卡结果待验证。显式构建独立程序。先确认可用设备，使用 `--devices` 列出参与同一网格的两张或更多可见卡。下面示例需要四张空闲卡，设备编号按实际分配修改。
+已在 2、3、4、6、8 张实体 GPU 上核对静态 IBM 网格。显式构建独立程序。先确认可用设备，使用 `--devices` 列出参与同一网格的两张或更多可见卡。下面示例需要四张空闲卡，设备编号按实际分配修改。
 
 ```bash
 cmake --build build -j 2 --target arbormesh_multi3d
@@ -399,7 +399,7 @@ cmake --build build -j 2 --target arbormesh_multi3d
   --seed -1.9 -1.4 -.97 --periodic xz --out results/parallel
 ```
 
-在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格、尺寸场和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
+在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。若单卡的 `owned` 远大于其他卡，可用 `--rebalance` 重试并比较每卡叶数、通信量及总时间。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格、尺寸场和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
 
 ## 三维近壁体网格预检
 

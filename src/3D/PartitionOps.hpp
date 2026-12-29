@@ -18,6 +18,14 @@ struct Roots {
 Roots divide(const GridGeometry& grid,unsigned ranks);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
 
+struct Slice {unsigned source,first,count;};
+struct Migration {
+    unsigned before=0,after=0;
+    std::uint64_t moved=0;
+    std::vector<std::vector<Slice>> incoming;
+};
+Migration rebalance(Roots& plan,const GridGeometry& grid,std::span<const unsigned> rootLeaves);
+
 // Probe a point on the other side of a face. A whole root belongs to one
 // rank, so all quadrants across a face have the same destination.
 OCTREE_HD MortonCode probe(const GridGeometry& grid,const unsigned u[3],unsigned h,

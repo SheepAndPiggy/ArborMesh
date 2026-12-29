@@ -4,6 +4,7 @@
 #include "OcTreeVtuWriter.hpp"
 #include "PartitionOps.hpp"
 #include <thrust/copy.h>
+#include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <algorithm>
@@ -85,6 +86,34 @@ __global__ void assignZones(OcTreeDeviceView t,const unsigned* labels,const unsi
              lo<n && fluid[lo]==label ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
 }
 
+bool peerCapable(int dst,int src,bool forceStaging) {
+    if (forceStaging) return false;
+    int capable=0;
+    check(cudaDeviceCanAccessPeer(&capable,dst,src),"query CUDA peer access");
+    return capable!=0;
+}
+
+void transfer(void* dst,int to,const void* src,int from,std::size_t bytes,bool peer,
+              std::vector<unsigned char>& staging) {
+    if (from==to) {
+        check(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,nullptr),"retain local leaf range");
+    } else if (peer) {
+        check(cudaMemcpyPeerAsync(dst,to,src,from,bytes,nullptr),"migrate leaf range");
+    } else {
+        // Bound host space even when a whole root subtree migrates.
+        if (staging.empty()) staging.resize(1u<<20);
+        for (std::size_t i=0;i<bytes;i+=staging.size()) {
+            const auto n=std::min(staging.size(),bytes-i);
+            check(cudaSetDevice(from),"select migration source");
+            check(cudaMemcpy(staging.data(),static_cast<const char*>(src)+i,n,cudaMemcpyDeviceToHost),
+                  "stage leaf range");
+            check(cudaSetDevice(to),"select migration destination");
+            check(cudaMemcpy(static_cast<char*>(dst)+i,staging.data(),n,cudaMemcpyHostToDevice),
+                  "upload leaf range");
+        }
+    }
+}
+
 struct Channel {
     bool peerCopy=false;
     gpu::DeviceArray<HaloLeaf3D> send;
@@ -100,6 +129,7 @@ struct Part {
     gpu::DeviceArray<InterfaceFace3D> faces;
     gpu::DeviceArray<std::uint64_t> offsets;
     std::size_t splits=0;
+    std::uint64_t peerMoved=0;
 
     const gpu::DeviceArray<HaloLeaf3D>& outgoing(unsigned peer) const {
         return to.size()==1 ? border : to.at(peer).send;
@@ -146,7 +176,7 @@ MultiGpuIbm3D::~MultiGpuIbm3D()=default;
 
 MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
                      const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
-                     PeriodicAxes axes,bool forceStaging) {
+                     PeriodicAxes axes,bool forceStaging,bool redistribute) {
     const std::set<int> unique(devices.begin(),devices.end());
     if (devices.size()<2 || devices.size()>UINT32_MAX || unique.size()!=devices.size() || *unique.begin()<0)
         throw std::invalid_argument("at least two distinct device ordinals required");
@@ -156,12 +186,12 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     if (surface.triangles.empty()) throw std::invalid_argument("static IBM needs a surface");
     if (level<kBaseLevel || level>g.unitLevel || seeds.empty() || seeds.size()>UINT32_MAX)
         throw std::invalid_argument("invalid static IBM depth or seeds");
-    const auto plan=partition::divide(g,ranks);
-    std::vector<std::vector<mesh::Vec3d>> points(ranks);
+    auto plan=partition::divide(g,ranks);
+    std::vector<MortonCode> seedKeys;
     for (auto p:seeds) {
         MortonCode key;
         if (!pointCode(g,p,key)) throw std::invalid_argument("IBM seed outside domain");
-        points[partition::owner(plan.ranges,key)].push_back(p);
+        seedKeys.push_back(key);
     }
     int count;
     check(cudaGetDeviceCount(&count),"enumerate CUDA devices");
@@ -171,17 +201,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     state_=std::make_unique<State>(devices);
     auto& s=*state_;
     auto& stats=s.stats;
-    bool stageAny=false;
-    for (unsigned r=0;r<ranks;++r) {
-        s.parts[r]=std::make_unique<Part>();
-        for (auto peer:plan.peers[r]) {
-            int capable=0;
-            if (!forceStaging)
-                check(cudaDeviceCanAccessPeer(&capable,devices[peer],devices[r]),"query CUDA peer access");
-            s.parts[r]->to[peer].peerCopy=capable!=0;
-            stageAny|=!capable;
-        }
-    }
+    for (auto& part:s.parts) part=std::make_unique<Part>();
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
     s.run(stats.roots,[&](unsigned r,Part& p) {
         auto& t=p.tree;
@@ -200,6 +220,80 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         p.tree.refineToSurface(p.geometry,level);
         p.geometry={};
     });
+
+    for (const auto& p:s.parts) stats.maxBefore=std::max(stats.maxBefore,unsigned(p->tree.leafCount()));
+    stats.maxAfter=stats.maxBefore;
+    if (redistribute) {
+        const auto before=Clock::now();
+        std::vector<unsigned> weights(plan.codes.size());
+        s.run(stats.repartition,[&](unsigned r,Part& p) {
+            auto& t=p.tree;
+            const unsigned begin=plan.first[r],n=plan.first[r+1]-begin;
+            // The two scratch buffers have no live refinement data here.
+            t.nextCodes_.upload(plan.codes.data()+begin,n);
+            t.front_.resizeDiscard(n);
+            thrust::lower_bound(thrust::device,t.codes_.data(),t.codes_.data()+t.leafCount(),
+                                t.nextCodes_.data(),t.nextCodes_.data()+n,t.front_.data());
+            const auto index=t.front_.download();
+            for (unsigned i=0;i<n;++i)
+                weights[begin+i]=(i+1<n ? index[i+1] : unsigned(t.leafCount()))-index[i];
+        });
+        const auto move=partition::rebalance(plan,g,weights);
+        stats.maxAfter=move.after;
+        stats.migratedLeaves=move.moved;
+        if (move.moved) {
+            // All source views remain live until every destination has
+            // finished. Only changed intervals allocate replacement storage.
+            s.run(stats.repartition,[&](unsigned r,Part& p) {
+                const auto& imports=move.incoming[r];
+                if (imports.empty()) return;
+                auto& t=p.tree;
+                std::size_t count=0;
+                for (const auto& slice:imports) count+=slice.count;
+                t.nextCodes_.resizeDiscard(count);
+                t.nextLevels_.resizeDiscard(count);
+                t.nextFlags_.resizeDiscard(count);
+                std::vector<unsigned char> staging;
+                std::size_t pos=0;
+                for (const auto& slice:imports) {
+                    const unsigned src=slice.source;
+                    const auto in=s.parts[src]->tree.deviceView();
+                    const bool peer=src!=r && peerCapable(devices[r],devices[src],forceStaging);
+                    if (peer) p.peerMoved+=slice.count;
+                    auto copy=[&](auto* out,const auto* data) {
+                        transfer(out+pos,devices[r],data+slice.first,devices[src],
+                                 slice.count*sizeof(*out),peer,staging);
+                    };
+                    copy(t.nextCodes_.data(),in.codes);
+                    copy(t.nextLevels_.data(),in.levels);
+                    copy(t.nextFlags_.data(),in.flags);
+                    pos+=slice.count;
+                }
+            });
+            s.run(stats.repartition,[&](unsigned r,Part& p) {
+                if (move.incoming[r].empty()) return;
+                auto& t=p.tree;
+                t.codes_.swap(t.nextCodes_);
+                t.levels_.swap(t.nextLevels_);
+                t.flags_.swap(t.nextFlags_);
+                t.state_.resizeDiscard(t.leafCount());
+                t.state_.fillBytes(0);
+            });
+            constexpr auto bytes=sizeof(MortonCode)+sizeof(Level)+sizeof(std::uint8_t);
+            for (const auto& p:s.parts) stats.migrationPeerBytes+=p->peerMoved*bytes;
+            stats.migrationStagedBytes=move.moved*bytes-stats.migrationPeerBytes;
+        }
+        stats.repartition=std::chrono::duration<double>(Clock::now()-before).count();
+    }
+    std::vector<std::vector<mesh::Vec3d>> points(ranks);
+    for (std::size_t i=0;i<seeds.size();++i)
+        points[partition::owner(plan.ranges,seedKeys[i])].push_back(seeds[i]);
+    bool stageAny=false;
+    for (unsigned r=0;r<ranks;++r) for (auto peer:plan.peers[r]) {
+        const bool capable=peerCapable(devices[peer],devices[r],forceStaging);
+        s.parts[r]->to[peer].peerCopy=capable;
+        stageAny|=!capable;
+    }
 
     for (;;) {
         // Only indices are compacted. No host copy of either leaf array.

@@ -14,28 +14,12 @@ unsigned owner(std::span<const Range> ranges,MortonCode key) {
     return unsigned(it-ranges.begin());
 }
 
-Roots divide(const GridGeometry& g,unsigned ranks) {
-    if (g.overset || !g.unitLevel || g.unitLevel>morton::kBitsPerAxis+1)
-        throw std::invalid_argument("multi-device partition requires an IBM lattice");
+namespace {
+void discover(Roots& plan,const GridGeometry& g) {
+    const auto& codes=plan.codes;
     const auto h=unitsPerRoot(g);
-    std::uint64_t total=1;
-    for (unsigned a=0;a<3;++a) {
-        if (!g.rootCount[a] || g.rootCount[a]>(1u<<morton::kBitsPerAxis)/h ||
-            g.rootCount[a]*h!=g.unitCount[a])
-            throw std::invalid_argument("inconsistent partition lattice");
-        total*=g.rootCount[a];
-    }
-    if (ranks<2 || total<ranks || total>UINT32_MAX)
-        throw std::invalid_argument("multi-device partition requires at least one root per device and 32-bit root indices");
-    Roots plan;
-    plan.codes.reserve(total);
-    for (unsigned z=0;z<g.unitCount[2];z+=h)
-        for (unsigned y=0;y<g.unitCount[1];y+=h)
-            for (unsigned x=0;x<g.unitCount[0];x+=h)
-                plan.codes.push_back(morton::encode(x,y,z));
-    auto& codes=plan.codes;
-    std::sort(codes.begin(),codes.end());
-    for (std::uint64_t i=0;i<=ranks;++i) plan.first.push_back(unsigned(total*i/ranks));
+    const auto ranks=unsigned(plan.first.size()-1);
+    plan.ranges.clear();
     plan.peers.resize(ranks);
     for (unsigned r=0;r<ranks;++r) {
         plan.ranges.push_back({codes[plan.first[r]],lastDescendant(g,codes[plan.first[r+1]-1],kBaseLevel)});
@@ -64,7 +48,96 @@ Roots divide(const GridGeometry& g,unsigned ranks) {
         peers.assign(partners.begin(),partners.end());
         std::sort(peers.begin(),peers.end());
     }
+}
+} // namespace
+
+Roots divide(const GridGeometry& g,unsigned ranks) {
+    if (g.overset || !g.unitLevel || g.unitLevel>morton::kBitsPerAxis+1)
+        throw std::invalid_argument("multi-device partition requires an IBM lattice");
+    const auto h=unitsPerRoot(g);
+    std::uint64_t total=1;
+    for (unsigned a=0;a<3;++a) {
+        if (!g.rootCount[a] || g.rootCount[a]>(1u<<morton::kBitsPerAxis)/h ||
+            g.rootCount[a]*h!=g.unitCount[a])
+            throw std::invalid_argument("inconsistent partition lattice");
+        total*=g.rootCount[a];
+    }
+    if (ranks<2 || total<ranks || total>UINT32_MAX)
+        throw std::invalid_argument("multi-device partition requires at least one root per device and 32-bit root indices");
+    Roots plan;
+    plan.codes.reserve(total);
+    for (unsigned z=0;z<g.unitCount[2];z+=h)
+        for (unsigned y=0;y<g.unitCount[1];y+=h)
+            for (unsigned x=0;x<g.unitCount[0];x+=h)
+                plan.codes.push_back(morton::encode(x,y,z));
+    auto& codes=plan.codes;
+    std::sort(codes.begin(),codes.end());
+    for (std::uint64_t i=0;i<=ranks;++i) plan.first.push_back(unsigned(total*i/ranks));
+    discover(plan,g);
     return plan;
+}
+
+Migration rebalance(Roots& plan,const GridGeometry& g,std::span<const unsigned> weights) {
+    if (weights.size()!=plan.codes.size() || weights.empty() || plan.first.size()<3)
+        throw std::invalid_argument("one measured leaf count per root required");
+    const unsigned ranks=plan.first.size()-1;
+    const auto old=plan.first;
+    Migration out;
+    out.incoming.resize(ranks);
+    std::vector<std::uint64_t> prefix(weights.size()+1);
+    unsigned low=0;
+    for (std::size_t i=0;i<weights.size();++i) {
+        if (!weights[i]) throw std::invalid_argument("empty root");
+        prefix[i+1]=prefix[i]+weights[i];
+        low=std::max(low,weights[i]);
+    }
+    for (unsigned r=0;r<ranks;++r) {
+        const auto n=prefix[old[r+1]]-prefix[old[r]];
+        if (n>UINT32_MAX) throw std::length_error("source rank exceeds local index range");
+        out.before=std::max(out.before,unsigned(n));
+    }
+    // For a fixed capacity, filling each interval as far as possible
+    // maximizes the prefix coverable by any given number of ranks.
+    auto reach=[&](unsigned first,unsigned cap) {
+        auto it=std::upper_bound(prefix.begin()+first,prefix.end(),prefix[first]+cap);
+        return unsigned(it-prefix.begin()-1);
+    };
+    unsigned high=out.before;
+    while (low<high) {
+        const auto cap=low+(high-low)/2;
+        unsigned next=0;
+        for (unsigned r=0;r<ranks && next<weights.size();++r) next=reach(next,cap);
+        if (next==weights.size()) high=cap;
+        else low=cap+1;
+    }
+    out.after=low;
+    if (out.before==out.after) return out;
+
+    // Clamp the old cuts into the feasible interval. This avoids moving
+    // prefixes unnecessarily while keeping at least one root per rank.
+    std::vector<unsigned> right(ranks);
+    for (unsigned r=1;r<ranks;++r) right[r]=reach(right[r-1],low);
+    for (unsigned r=ranks-1;r>0;--r) {
+        const auto last=plan.first[r+1];
+        const auto need=prefix[last]>low ? prefix[last]-low : 0;
+        const auto left=std::lower_bound(prefix.begin(),prefix.end(),need)-prefix.begin();
+        plan.first[r]=std::clamp(old[r],std::max(unsigned(left),r),std::min(right[r],last-1));
+    }
+    for (unsigned r=0;r<ranks;++r) {
+        if (old[r]==plan.first[r] && old[r+1]==plan.first[r+1]) continue;
+        auto start=plan.first[r];
+        unsigned src=std::upper_bound(old.begin(),old.end(),start)-old.begin()-1;
+        while (start<plan.first[r+1]) {
+            const unsigned end=std::min(plan.first[r+1],old[src+1]);
+            const unsigned count=prefix[end]-prefix[start];
+            out.incoming[r].push_back({src,unsigned(prefix[start]-prefix[old[src]]),count});
+            if (src!=r) out.moved+=count;
+            start=end;
+            ++src;
+        }
+    }
+    discover(plan,g);
+    return out;
 }
 
 namespace {

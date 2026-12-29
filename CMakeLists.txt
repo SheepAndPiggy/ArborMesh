@@ -205,6 +205,7 @@ if(BUILD_TESTING)
         mesh_access3d_test:tests/MeshAccess3DTest.cu
         face_patches3d_test:tests/FacePatches3DTest.cu
         partition3d_test:tests/Partition3DTest.cpp
+        rank_balance_test:tests/RankBalanceTest.cpp
         background_quality_test:tests/BackgroundQualityTest.cu
         cut_faces3d_test:tests/CutFaces3DTest.cu
         periodic3d_test:tests/Periodic3DTest.cu

@@ -1,0 +1,89 @@
+#include "../src/3D/PartitionOps.hpp"
+#include <algorithm>
+#include <iostream>
+#include <numeric>
+#include <stdexcept>
+
+namespace {
+using namespace octree;
+using namespace octree::partition;
+void check(bool good,const char* why) {if (!good) throw std::runtime_error(why);}
+
+std::uint64_t exhaustive(std::span<const unsigned> w,unsigned ranks) {
+    if (ranks==1) return std::accumulate(w.begin(),w.end(),std::uint64_t{0});
+    std::uint64_t best=UINT64_MAX,first=0;
+    for (unsigned i=0;i<=w.size()-ranks;++i) {
+        first+=w[i];
+        best=std::min(best,std::max(first,exhaustive(w.subspan(i+1),ranks-1)));
+    }
+    return best;
+}
+
+GridGeometry lattice(unsigned roots) {
+    GridGeometry g;
+    g.periodic=PeriodicAxes::X;
+    g.unitLevel=9;
+    g.rootCount[0]=roots;
+    for (unsigned i=0;i<3;++i) g.unitCount[i]=unitsPerRoot(g)*g.rootCount[i];
+    return g;
+}
+
+Migration test(std::span<const unsigned> w,unsigned ranks) {
+    const auto g=lattice(w.size());
+    auto plan=divide(g,ranks);
+    const auto old=plan.first;
+    const auto result=rebalance(plan,g,w);
+    check(result.after==exhaustive(w,ranks) && result.after<=result.before,"non-optimal peak load");
+    if (result.after==result.before)
+        check(result.moved==0 && old==plan.first,"unnecessary movement");
+    std::vector<std::uint64_t> prefix{0};
+    for (auto n:w) prefix.push_back(prefix.back()+n);
+    std::uint64_t moved=0;
+    for (unsigned r=0;r<ranks;++r) {
+        check(plan.first[r]<plan.first[r+1],"empty destination");
+        for (unsigned i=plan.first[r];i<plan.first[r+1];++i)
+            check(owner(plan.ranges,plan.codes[i])==r,"stale region owner");
+        const auto& peers=plan.peers[r];
+        for (auto neighbor:{(r+ranks-1)%ranks,(r+1)%ranks})
+            check(std::binary_search(peers.begin(),peers.end(),neighbor),"missing periodic peer");
+        if (plan.first[r]==old[r] && plan.first[r+1]==old[r+1]) {
+            check(result.incoming[r].empty(),"unchanged range requested a copy");
+            continue;
+        }
+        auto next=prefix[plan.first[r]];
+        for (auto slice:result.incoming[r]) {
+            check(slice.count && slice.source<ranks && prefix[old[slice.source]]+slice.first==next,
+                  "noncontiguous transfer");
+            check(next+slice.count<=prefix[old[slice.source+1]],"read beyond rank");
+            next+=slice.count;
+            if (slice.source!=r) moved+=slice.count;
+        }
+        check(next==prefix[plan.first[r+1]],"incomplete transfer");
+    }
+    check(moved==result.moved,"wrong migration accounting");
+    return result;
+}
+}
+
+int main() {
+    try {
+        unsigned cases=0,changed=0;
+        for (unsigned roots=2;roots<=12;++roots) {
+            std::vector<unsigned> weights(roots);
+            for (unsigned r=2;r<=roots;++r) for (unsigned j=0;j<6;++j) {
+                for (unsigned i=0;i<roots;++i)
+                    weights[i]=j==0 ? 1 : 1+7*((i*i+3*i*j+j)%23);
+                auto migration=test(weights,r);
+                ++cases;
+                changed+=migration.moved>0;
+            }
+        }
+        const unsigned hot[]={512,512,512,512,1,1,1,1,1,1,1,1};
+        const auto m=test(hot,4);
+        check(m.after<m.before,"hot roots were not redistributed");
+        const unsigned large[]={1500000000u,1500000000u,1500000000u,1u,1u,1u};
+        test(large,3);
+        std::cout<<cases+2<<" exhaustive comparisons, "<<changed<<" improved in sweep; hot roots "
+                 <<m.before<<" -> "<<m.after<<", moved "<<m.moved<<'\n';
+    } catch (const std::exception& e) {std::cerr<<e.what()<<'\n'; return 1;}
+}

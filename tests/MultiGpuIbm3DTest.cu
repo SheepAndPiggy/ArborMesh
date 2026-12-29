@@ -50,11 +50,12 @@ __global__ void consume(PartitionView3D v,unsigned* errors) {
     if (!valid) atomicAdd(errors,1u);
 }
 
-void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double dz,bool inner) {
+void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double dz,bool inner,bool weighted=false) {
     const Domain domain{{-2,-1.5,-1},{2,1.5,1}};
     const unsigned ranks=devices.size();
     const mesh::Vec3d spacing{1.,1.5,mesh::rootSpacing(2.,std::max(2u,(ranks+7)/8))};
     auto geom=box(dz);
+    if (weighted) for (auto& p:geom.positions) p.x-=1.;
     std::vector<mesh::Vec3d> seeds{{-1.9,-1.4,-.97}};
     if (inner) seeds.push_back({0,0,dz});
     constexpr unsigned level=5;
@@ -75,13 +76,16 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
         const auto v=table.build(t.deviceView());
         patches=read(v.patches,v.count);
     }
-    MultiGpuIbm3D result(devices,domain,spacing,geom,level,seeds,axes,staged);
+    MultiGpuIbm3D result(devices,domain,spacing,geom,level,seeds,axes,staged,weighted);
     int active=-1;
     gpu::check(cudaGetDevice(&active),"check restored CUDA device");
     require(active==0 && result.rankCount()==ranks,"device mismatch");
     const auto& stats=result.stats();
     require(stats.waveBytes && stats.hostInterfaceBytes && (!staged || !stats.peerCopy),"no exchange");
     require(stats.waveBytes==stats.peerBytes+stats.stagedBytes,"missing communication counts");
+    require(stats.maxAfter<=stats.maxBefore && stats.migrationPeerBytes+stats.migrationStagedBytes==
+            stats.migratedLeaves*10 && (!staged || !stats.migrationPeerBytes),"invalid migration totals");
+    if (weighted && ranks==2) require(stats.migratedLeaves>0,"unexercised migration");
     std::vector<PartitionView3D> views(ranks);
     std::vector<std::vector<InterfaceFace3D>> faces(ranks);
     std::vector<std::vector<HaloLeaf3D>> ghosts(ranks);
@@ -150,7 +154,8 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
     require(expected.empty(),"missing partition face");
     std::cout<<"axes="<<unsigned(axes)<<" host="<<staged<<" dz="<<dz<<" inner="<<inner
              <<" leaves="<<reference.codes.size()<<" ranks="<<ranks<<" patches="<<pairCount
-             <<" waves="<<stats.waves<<" halo_bytes="<<stats.waveBytes<<'\n';
+             <<" waves="<<stats.waves<<" halo_bytes="<<stats.waveBytes
+             <<" migrated="<<stats.migratedLeaves<<'\n';
 }
 }
 
@@ -167,6 +172,8 @@ int main() {
         }
         std::reverse(devices.begin(),devices.end());
         verify(devices,PeriodicAxes::All,true,0.,true);
-        std::cout<<"17 same-mesh comparisons passed\n";
+        verify(devices,PeriodicAxes::None,false,0.,false,true);
+        verify(devices,PeriodicAxes::All,true,-.41,false,true);
+        std::cout<<"19 same-mesh comparisons passed\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

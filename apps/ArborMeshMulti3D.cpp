@@ -62,7 +62,7 @@ struct Options {
     unsigned level=0;
     std::vector<mesh::Vec3d> seeds;
     unsigned axes=0;
-    bool stage=false;
+    bool stage=false,rebalance=false;
 };
 
 Options parse(int argc,char** argv) {
@@ -100,6 +100,7 @@ Options parse(int argc,char** argv) {
         else if (key=="--seed") point(o.seeds.emplace_back());
         else if (key=="--out") o.out=next();
         else if (key=="--host-staging") o.stage=true;
+        else if (key=="--rebalance") o.rebalance=true;
         else if (key=="--periodic") {
             for (auto c:next()) {
                 if (c<'x' || c>'z' || (o.axes&(1u<<(c-'x')))) throw std::invalid_argument("invalid periodic axes");
@@ -108,7 +109,7 @@ Options parse(int argc,char** argv) {
         } else throw std::invalid_argument("unknown option "+std::string(key));
     }
     if (o.devices.empty() || o.surface.empty() || !o.level || o.level>22 || o.seeds.empty() ||
-        (o.stage && o.devices.size()==1)) throw std::invalid_argument("invalid static IBM options, see --help");
+        ((o.stage || o.rebalance) && o.devices.size()==1)) throw std::invalid_argument("invalid static IBM options, see --help");
     if (!o.out.empty() && std::filesystem::exists(o.out))
         throw std::invalid_argument("use a new output directory");
     return o;
@@ -127,7 +128,7 @@ void run(const Options& o) {
     double write=0;
     std::uint64_t count=0;
     if (o.devices.size()>1) {
-        octree::MultiGpuIbm3D result(o.devices,o.domain,size,surface.geometry(),o.level,o.seeds,axes,o.stage);
+        octree::MultiGpuIbm3D result(o.devices,o.domain,size,surface.geometry(),o.level,o.seeds,axes,o.stage,o.rebalance);
         s=result.stats();
         for (unsigned r=0;r<result.rankCount();++r) {
             auto v=result.view(r);
@@ -176,6 +177,9 @@ void run(const Options& o) {
              <<" refine_s="<<s.refine<<" balance_s="<<s.balance<<" adjacency_s="<<s.adjacency
              <<" classification_s="<<s.classification<<" exchange_s="<<s.exchange
              <<" waves="<<s.waves<<" halo_bytes="<<s.waveBytes<<" interface_host_bytes="<<s.hostInterfaceBytes
+             <<" repartition_s="<<s.repartition<<" max_refined_before="<<s.maxBefore
+             <<" max_refined_after="<<s.maxAfter<<" migrated_leaves="<<s.migratedLeaves
+             <<" migration_peer_bytes="<<s.migrationPeerBytes<<" migration_staged_bytes="<<s.migrationStagedBytes
              <<" peer_bytes="<<s.peerBytes<<" staged_bytes="<<s.stagedBytes
              <<" transport="<<(o.devices.size()==1 ? "none" : !s.peerBytes ? "host" : s.stagedBytes ? "mixed" : "peer-api")
              <<" build_s="<<s.total<<" write_s="<<write<<" total_s="<<total<<" rss_kib="<<rss.ru_maxrss<<'\n';
@@ -189,7 +193,7 @@ void run(const Options& o) {
 int main(int argc,char** argv) {
     try {
         if (argc==2 && std::string_view(argv[1])=="--help") {
-            std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] | --device i) --surface file\n"
+            std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] [--rebalance] | --device i) --surface file\n"
                        "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory]\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";

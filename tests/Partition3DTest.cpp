@@ -10,7 +10,7 @@
 namespace {
 using namespace octree;
 using namespace octree::partition;
-unsigned fans=0,wrapped=0,remoteSplits=0;
+unsigned fans=0,wrapped=0,remoteSplits=0,migrations=0;
 void check(bool ok,const char* message) {if (!ok) throw std::runtime_error(message);}
 
 struct Forest {
@@ -56,7 +56,8 @@ struct DSU {
 };
 
 using Pair=std::tuple<unsigned,unsigned,unsigned>;
-void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false) {
+void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
+            bool uniform=false,bool weighted=false) {
     GridGeometry g;
     g.periodic=PeriodicAxes(axes);
     g.unitLevel=4;
@@ -70,12 +71,31 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,boo
         g.unitCount[a]=shape[a]*8;
         size*=g.unitCount[a];
     }
-    const auto roots=divide(g,ranks);
+    auto roots=divide(g,ranks);
     std::vector<Forest> trees(ranks);
+    std::vector<unsigned> weights;
     for (auto code:roots.codes) {
         auto& t=trees[owner(roots.ranges,code)];
+        const auto before=t.data.codes.size();
         if (uniform) t.emit(code,1,false);
         else t.refine(g,code,1);
+        weights.push_back(t.data.codes.size()-before);
+    }
+    if (weighted) {
+        const auto move=rebalance(roots,g,weights);
+        migrations+=move.moved>0;
+        auto copy=trees;
+        for (unsigned r=0;r<ranks;++r) {
+            if (move.incoming[r].empty()) continue;
+            trees[r]={};
+            for (auto slice:move.incoming[r]) {
+                const auto& v=copy[slice.source].data;
+                for (unsigned i=slice.first;i<slice.first+slice.count;++i) {
+                    check(owner(roots.ranges,v.codes.at(i))==r,"misrouted migration");
+                    trees[r].emit(v.codes[i],v.levels.at(i),v.flags.at(i));
+                }
+            }
+        }
     }
     for (unsigned pass=0;pass<8;++pass) {
         std::vector<std::uint64_t> offsets{0};
@@ -252,13 +272,14 @@ int main() {
         for (unsigned ranks:{2,3,4,5,8,12}) {
             for (unsigned axes=0;axes<8;++axes) {
                 verify(ranks,axes,3,2,2); ++cases;
+                verify(ranks,axes,3,2,2,false,true); ++cases;
                 if (ranks<=4) {verify(ranks,axes,4,1,1); ++cases;}
                 if (ranks<=8) {verify(ranks,axes,2,2,2); ++cases;}
                 if (ranks==2) {verify(ranks,axes,1,1,2,true); ++cases;}
             }
         }
         std::cout<<cases<<" CPU comparisons, hanging patches "<<fans<<", periodic "<<wrapped
-                 <<", splits requiring remote leaves "<<remoteSplits<<'\n';
-        check(fans && wrapped && remoteSplits,"missing interface coverage");
+                 <<", remote splits "<<remoteSplits<<", changed layouts "<<migrations<<'\n';
+        check(fans && wrapped && remoteSplits && migrations,"missing interface coverage");
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }
