@@ -12,6 +12,42 @@ using gpu::check;
 using partition::Subdomain;
 using Mesh=std::unique_ptr<MultiGpuIbm3D>;
 
+// Standard IBM asks only for closed triangle/box intersections. Keep
+// triangles whose bounds can reach the window, in original input order.
+struct LocalSurface {
+    std::vector<unsigned> vertices;
+    std::vector<mesh::Triangle> triangles;
+
+    void select(const mesh::Geometry& wall,const surface::BoxD& box) {
+        std::vector<unsigned> remap(wall.positions.size(),UINT32_MAX);
+        std::vector<mesh::Triangle> kept;
+        for (const auto t:wall.triangles) {
+            const auto a=wall.positions[t.v0],b=wall.positions[t.v1],c=wall.positions[t.v2];
+            auto outside=[&](double x,double y,double z,int d) {
+                return std::max({x,y,z})<box.lo[d] || std::min({x,y,z})>box.hi[d];
+            };
+            if (outside(a.x,b.x,c.x,0) || outside(a.y,b.y,c.y,1) || outside(a.z,b.z,c.z,2)) continue;
+            kept.push_back(t);
+            remap[t.v0]=remap[t.v1]=remap[t.v2]=0;
+        }
+        if (kept.empty() || kept.size()==wall.triangles.size()) return;
+        triangles=std::move(kept);
+        for (std::size_t i=0;i<remap.size();++i) if (!remap[i]) {
+            remap[i]=unsigned(vertices.size());
+            vertices.push_back(unsigned(i));
+        }
+        for (auto& t:triangles) t={remap[t.v0],remap[t.v1],remap[t.v2]};
+    }
+
+    mesh::Geometry extract(const mesh::Geometry& wall) const {
+        mesh::Geometry result;
+        result.triangles=triangles;
+        result.positions.reserve(vertices.size());
+        for (auto i:vertices) result.positions.push_back(wall.positions[i]);
+        return result;
+    }
+};
+
 double influence(const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options,unsigned axis) {
     if (!options.sizing) return 0.;
     const auto bulk=grid.maxRootSize();
@@ -174,6 +210,7 @@ std::uint64_t link(const GridGeometry& g,const Shell& outer,const Subdomain& inn
 void addSetup(MultiGpuIbmStats& s,const MultiGpuIbmStats& b) {
     s.roots+=b.roots;
     s.geometry+=b.geometry;
+    s.geometryTriangles+=b.geometryTriangles;
     s.refine+=b.refine;
     s.balance+=b.balance;
     s.exchange+=b.exchange;
@@ -247,6 +284,7 @@ struct WindowIbm3D::State {
     GridGeometry grid;
     MultiGpuIbmOptions options;
     mesh::Geometry previous;
+    LocalSurface subset;
     Mesh background,active;
     Shell shell;
     int zone=-1;
@@ -303,6 +341,9 @@ struct WindowIbm3D::State {
         Subdomain outer{&window,true,{}};
         auto frozen=build(wall,outer);
         if (!certify(outer,zone,&shell)) return false;
+        // A size constraint can originate outside the spatial window.
+        // Keep its complete input, including remote medial contacts.
+        if (!options.sizing) subset.select(wall,interior);
         fieldLimits=std::move(outer.limits);
         if (zone==mesh::FLUID_ZONE) {
             const auto center=[&](int a) {return worldCoordinate(grid,a,window.begin[a]*h+h/2);};
@@ -322,7 +363,10 @@ struct WindowIbm3D::State {
     bool advance(const mesh::Geometry& wall,bool first,WindowChanges3D* changes) {
         Subdomain inner{&window,false,{},fieldLimits,interior};
         Mesh next;
-        try {next=build(wall,inner,active.get());}
+        try {
+            if (subset.triangles.empty()) next=build(wall,inner,active.get());
+            else next=build(subset.extract(wall),inner,active.get());
+        }
         catch (const partition::ExteriorFieldChanged&) {return false;}
         if (!next->stats().layoutHeld && !certify(inner,zone)) return false;
         if (changes) {
@@ -393,6 +437,7 @@ struct WindowIbm3D::State {
                 links.reset();
                 shell.clear();
                 fieldLimits.clear();
+                subset={};
             }
             previous=std::move(saved);
         }

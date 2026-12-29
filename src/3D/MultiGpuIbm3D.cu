@@ -459,6 +459,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     auto& stats=s.stats;
     stats.frame=previous ? previous->stats.frame+1 : 1;
     stats.rootCount=plan.codes.size();
+    stats.geometryTriangles=surface.triangles.size();
     stats.changedRoots=std::count(dirty.begin(),dirty.end(),1);
     if (options.trackMotion) {
         stats.workspace.resize(ranks);

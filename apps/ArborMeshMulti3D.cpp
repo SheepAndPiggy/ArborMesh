@@ -313,6 +313,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" assembled="<<s.assembledLeaves<<" balance_visits="<<s.balanceVisits
                  <<" balance_writes="<<s.balanceWrites<<" direct="<<s.directBalance
                  <<" classified="<<s.classifiedLeaves<<" waves="<<s.waves
+                 <<" lbvh_triangles="<<s.geometryTriangles
                  <<" roots_s="<<s.roots<<" lbvh_s="<<s.geometry<<" adjacency_s="<<s.adjacency
                  <<" host_merge_s="<<s.merge<<" halo_bytes="<<s.waveBytes
                  <<" interface_host_bytes="<<s.hostInterfaceBytes<<" rss_kib="<<rss.ru_maxrss

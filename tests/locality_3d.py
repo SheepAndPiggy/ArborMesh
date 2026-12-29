@@ -7,6 +7,38 @@ import sys
 import xml.etree.ElementTree as ET
 
 
+def subdivide(folder, template, n):
+    """Subdivide the faces of the stationary 1m cube, sharing all edge vertices."""
+    tree = ET.parse(template)
+    piece = tree.find('.//Piece')
+    fields = {a.get('Name'):a for a in piece.findall('./Cells/DataArray')}
+    corners = list(map(int, fields['connectivity'].text.split()))
+    vertices = {}
+    quads = []
+    for offset in range(0,24,4):
+        a, b, _, c = corners[offset:offset+4]
+        prev = []
+        for j in range(n+1):
+            line = []
+            for i in range(n+1):
+                key = tuple(((a>>d)&1)*(n-i-j) + ((b>>d)&1)*i + ((c>>d)&1)*j for d in range(3))
+                line.append(vertices.setdefault(key, len(vertices)))
+                if i and j:
+                    quads.append(f'{prev[i-1]} {prev[i]} {line[i]} {line[i-1]}')
+            prev = line
+    if len(vertices)!=6*n*n+2 or len(quads)!=6*n*n:
+        raise ValueError('invalid subdivided cube')
+    piece.set('NumberOfPoints', str(len(vertices)))
+    piece.set('NumberOfCells', str(len(quads)))
+    piece.find('./Points/DataArray').text = '\n'.join(
+        ' '.join(str(center + .3225*(2*k/n-1)) for center,k in zip((8,2,2),key))
+        for key in vertices)
+    fields['connectivity'].text = '\n'.join(quads)
+    fields['offsets'].text = ' '.join(str(4*(i+1)) for i in range(len(quads)))
+    fields['types'].text = '9 '*len(quads)
+    tree.write(folder/f'far-{n}.vtu')
+
+
 def inputs(folder, template, cycles):
     folder.mkdir()
     tree = ET.parse(template)
@@ -75,13 +107,18 @@ def main():
     p.add_argument('folder', type=Path)
     p.add_argument('--wall', type=Path, default=Path('examples/wall.vtu'))
     p.add_argument('--cycles', type=int, default=3)
+    p.add_argument('--subdivide',type=int,nargs='+',default=[],help='stationary cube subdivisions per edge')
     p.add_argument('--summary', action='store_true', help='read *.log in folder and print measured frames')
     p.add_argument('--constant-layout', action='store_true', help='expect the small-amplitude series')
     args = p.parse_args()
     if args.cycles <= 0:
         p.error('need at least one measured cycle')
     if not args.summary:
+        if any(n<1 for n in args.subdivide):
+            p.error('positive subdivisions required')
         inputs(args.folder, args.wall, args.cycles)
+        for n in args.subdivide:
+            subdivide(args.folder,args.wall,n)
         return
     writer = None
     signature = None

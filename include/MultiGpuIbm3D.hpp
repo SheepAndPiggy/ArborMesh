@@ -35,6 +35,7 @@ struct MultiGpuIbmStats {
     // The wall may move within its current CUT cells. Recompute any
     // surface geometry caches even when all mesh views are retained.
     bool layoutHeld=false;
+    std::uint64_t geometryTriangles=0; // LBVH inputs per device across regions
     // Local leaves processed across all ranks. Repeated balance waves
     // count separately. Assembly counts the pre-balance old/new splice.
     std::uint64_t assembledLeaves=0,balanceVisits=0,classifiedLeaves=0,balanceWrites=0;

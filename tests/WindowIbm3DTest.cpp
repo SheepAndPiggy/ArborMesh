@@ -359,9 +359,21 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
         auto body=small;
         body.positions=frames.read(i,0,small);
         t.step(devices,combine(body,far),true,false,!level || i==2);
+        if (i) check(t.mesh->stats().geometryTriangles==small.triangles.size()+
+                     (featureSize ? far.triangles.size() : 0),"unexpected LBVH input");
     }
     if (level) return;
     auto wall=combine(small,far);
+    Test reversed;
+    reversed.step(devices,combine(far,small),true);
+    auto perturbed=small;
+    for (auto& p:perturbed.positions) p.z+=.063;
+    reversed.step(devices,combine(far,perturbed),true);
+    check(reversed.changes.movedTriangles.front()==far.triangles.size(),"lost original triangle numbers");
+    auto remote=far;
+    remote.positions.front().y+=.01;
+    reversed.step(devices,combine(remote,perturbed),false);
+    check(reversed.mesh->stats().geometryTriangles==wall.triangles.size(),"stale window on exterior change");
     Test tiny;
     tiny.policy.predict=tiny.policy.rebalance=true;
     tiny.step(devices,wall,true);
