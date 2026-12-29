@@ -39,11 +39,15 @@ struct Roots {
 Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=nullptr,bool exterior=false);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
 
+struct ExteriorFieldChanged {};
 struct Subdomain {
     const RootWindow3D* window=nullptr;
     bool exterior=false;
     // Innermost or outermost one-root shell, including edges and corners.
     std::vector<std::vector<HaloLeaf3D>> shell;
+    // Device pointers into the retained exterior, one per physical rank.
+    std::vector<const double4*> limits{};
+    surface::BoxD interior{};
 };
 void selectShell(const GridGeometry& grid,const Roots& plan,Subdomain& part);
 

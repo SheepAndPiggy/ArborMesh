@@ -455,7 +455,7 @@ cmake --build build -j 2 --target arbormesh_multi3d
   --predict-load --rebalance --inline-vtu --out results/window
 ```
 
-打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。如果物体越过窗口、边缘过密或启用 `--feature-size`，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
+打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。可追加 `--feature-size --stable-contacts`，使用尺寸场时建议给窗口留出更宽的余量。如果物体越过窗口、边缘过密或窗口外的目标尺寸受到影响，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
 
 ## 三维近壁体网格预检
 

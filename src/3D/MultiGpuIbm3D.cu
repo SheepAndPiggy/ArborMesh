@@ -74,6 +74,30 @@ struct RestoreDevice {
     RestoreDevice() {check(cudaGetDevice(&previous),"current CUDA device");}
     ~RestoreDevice() {cudaSetDevice(previous);}
 };
+
+// A displaced triangle can alter contact constraints on a stationary
+// triangle. Check all four raw size values in original face order before
+// reusing any exterior subtree, even when the moving bounds are small.
+__global__ void fieldLimits(feature::SizeFieldView field,const unsigned* input,
+                            double4* save,const double4* reference,surface::BoxD interior,unsigned* invalid) {
+    const auto i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=unsigned(field.bvh.triangleCount)) return;
+    const auto* h=field.curvatureH+3ull*i;
+    const auto now=make_double4(h[0],h[1],h[2],field.gapH[i]);
+    const auto j=input[i];
+    if (save) {
+        save[j]=now;
+        return;
+    }
+    const auto old=reference[j];
+    if (old.x==now.x && old.y==now.y && old.z==now.z && old.w==now.w) return;
+    const auto& triangle=field.bvh.triangles[i];
+    for (int v=0;v<3;++v) for (int a=0;a<3;++a)
+        if (!(triangle.v[v][a]>interior.lo[a] && triangle.v[v][a]<interior.hi[a])) {
+            atomicExch(invalid,1u);
+            return;
+        }
+}
 // Keep the geometric predicate in its own kernel. Only word counts go
 // through a scan. Each warp writes one mask even in the final partial word.
 __global__ void selectBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,
@@ -286,6 +310,7 @@ struct Part {
     OcTreeData tree;
     surface::SurfaceData geometry;
     std::optional<feature::SizeField> sizing;
+    gpu::DeviceArray<double4> fieldReference;
     std::map<unsigned,Channel> to;
     gpu::DeviceArray<HaloLeaf3D> border,ghosts;
     gpu::DeviceArray<unsigned> bits;
@@ -466,11 +491,27 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         if (prior) s.parts[r]->workspace=previous->parts[r]->workspace;
     }
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
-    s.run(stats.geometry,[&](unsigned,Part& p) {
+    const bool localField=region && region->window && options.sizing;
+    if (localField && region->exterior) region->limits.resize(ranks);
+    s.run(stats.geometry,[&](unsigned r,Part& p) {
         p.geometry.build(surface,{},bool(options.sizing));
         if (options.sizing) {
             const double h=g.maxRootSize();
             p.sizing.emplace(p.geometry,std::ldexp(h,1-int(level)),h,*options.sizing);
+            if (localField) {
+                const unsigned n=p.geometry.triangleCount();
+                if (region->exterior) {
+                    p.fieldReference.resizeDiscard(n);
+                    region->limits[r]=p.fieldReference.data();
+                } else {
+                    p.bits.resizeDiscard(1);
+                    p.bits.fillBytes(0);
+                }
+                fieldLimits<<<blocks(n),threads>>>(p.sizing->view(),p.geometry.sortedTriangleIds().data(),
+                    p.fieldReference.data(),region->limits.at(r),region->interior,p.bits.data());
+                check(cudaGetLastError(),"validate exterior size support");
+                if (!region->exterior && p.bits.download()[0]) throw partition::ExteriorFieldChanged{};
+            }
         }
     });
     if (options.predict && ranks>1 && level>1) {

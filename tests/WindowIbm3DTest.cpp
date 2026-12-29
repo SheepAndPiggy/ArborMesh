@@ -192,13 +192,19 @@ struct Test {
     }
 };
 
-void run(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,Level level) {
+void run(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,
+         Level level,bool featureSize) {
     mesh::Geometry small=mesh::SurfaceMesh((dir/"moving.vtu").string()).geometry();
     mesh::Geometry far=mesh::SurfaceMesh((dir/(scale+".vtu")).string()).geometry();
     const mesh::Geometry* bodies[]={&small,&far};
     motion_io::VertexSequence frames(dir/"move.txt",bodies);
     Test t;
     t.policy.predict=true;
+    if (featureSize) {
+        t.policy.sizing.emplace();
+        t.policy.sizing->gradation=2.5;
+        t.policy.sizing->stableContacts=true;
+    }
     if (level) t.level=level;
     for (unsigned i=0;i<=8;++i) {
         auto body=small;
@@ -254,7 +260,43 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     sized.policy.sizing->gradation=2.5;
     sized.policy.sizing->stableContacts=true;
     sized.level=5;
-    sized.step(devices,wall,false);
+    sized.step(devices,wall,true);
+    sized.step(devices,combine(bend,far),true);
+    auto wide=bend;
+    for (auto& p:wide.positions) p.x+=1.37;
+    sized.step(devices,combine(wide,far),false);
+    Test broad;
+    broad.policy.sizing.emplace();
+    broad.level=5;
+    broad.step(devices,wall,false);
+
+    // The motion fits well inside the window. But the gap divided by
+    // eight crosses the L2 threshold on a stationary exterior triangle.
+    Test contact;
+    contact.level=5;
+    contact.policy.sizing=sized.policy.sizing;
+    contact.policy.sizing->layersPerGap=8;
+    const auto walls=[](double x) {
+        mesh::Geometry g;
+        for (double px:{x,4.21}) {
+            g.positions.push_back({px,-.28,-.28});
+            g.positions.push_back({px, .30,-.28});
+            g.positions.push_back({px,0.,.40});
+        }
+        g.triangles={{0,1,2},{3,5,4}};
+        return g;
+    };
+    contact.step(devices,walls(.08),true);
+    const auto exteriorCount=[&] {
+        unsigned n=0;
+        const auto grid=contact.mesh->region(0).view(0).grid;
+        for (unsigned i=0;i<contact.previous.codes.size();++i)
+            n+=cellBox(grid,contact.previous.codes[i],contact.previous.levels[i]).lo[0]>=4.;
+        return n;
+    };
+    const auto prior=exteriorCount();
+    contact.step(devices,walls(.34),false);
+    check(exteriorCount()>prior,"stationary triangle did not refine after the gap narrowed");
 
     Test anisotropic;
     anisotropic.domain={{-4,-3,-5},{12,6,10}};
@@ -270,15 +312,16 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
 
 int main(int argc,char** argv) {
     try {
-        check(argc>=2 && argc<=4,"usage: window_ibm_test input-directory [scale [level]]");
+        check(argc>=2 && argc<=5 && (argc!=5 || std::string_view(argv[4])=="--feature-size"),
+              "usage: window_ibm_test input-directory [scale [level [--feature-size]]]");
         int n;
         gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
         check(n>0,"select idle GPUs with CUDA_VISIBLE_DEVICES");
         std::vector<int> devices(n);
         std::iota(devices.rbegin(),devices.rend(),0);
-        const auto level=argc==4 ? std::stoi(argv[3]) : 9;
+        const auto level=argc>=4 ? std::stoi(argv[3]) : 9;
         check(level>=5 && level<=12,"test level must be in [5,12]");
-        run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0);
+        run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0,argc==5);
         std::cout<<"window checks passed on "<<n<<" devices\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

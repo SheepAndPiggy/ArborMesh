@@ -137,6 +137,8 @@ struct WindowIbm3D::State {
     Mesh background,active;
     Shell shell;
     int zone=-1;
+    std::vector<const double4*> fieldLimits;
+    surface::BoxD interior{};
     std::unique_ptr<Links> links;
     MultiGpuIbmStats stats;
 
@@ -160,14 +162,23 @@ struct WindowIbm3D::State {
     }
 
     bool prepare(const mesh::Geometry& wall) {
-        if (options.sizing) return false;
         const auto h=unitsPerRoot(grid);
+        const auto bulk=grid.maxRootSize();
+        const double radius=options.sizing ?
+            (bulk-std::ldexp(bulk,1-int(level)))/(options.sizing->gradation-1) : 0.;
+        if (!(radius>=0 && std::isfinite(radius))) return false;
         std::uint64_t inside=1,outside=1;
         for (int a=0;a<3;++a) {
             if (!window.begin[a] || window.end[a]==grid.rootCount[a] || window.end[a]-window.begin[a]<3)
                 return false;
             inside*=window.end[a]-window.begin[a];
             outside*=grid.rootCount[a];
+            // Strict separation by the largest possible influence radius.
+            const auto scale=std::abs(grid.origin[a])+std::abs(grid.upper[a])+bulk+radius;
+            const auto margin=radius ? radius+1.e-12*scale : 0.;
+            interior.lo[a]=worldCoordinate(grid,a,window.begin[a]*h)+margin;
+            interior.hi[a]=worldCoordinate(grid,a,window.end[a]*h)-margin;
+            if (!(interior.lo[a]<interior.hi[a])) return false;
         }
         if (inside<devices.size() || outside-inside<devices.size() || outside>UINT32_MAX) return false;
         for (const auto seed:seeds) {
@@ -183,6 +194,7 @@ struct WindowIbm3D::State {
         Subdomain outer{&window,true,{}};
         auto frozen=build(wall,outer);
         if (!certify(outer,zone,&shell)) return false;
+        fieldLimits=std::move(outer.limits);
         if (zone==mesh::FLUID_ZONE) {
             const auto center=[&](int a) {return worldCoordinate(grid,a,window.begin[a]*h+h/2);};
             localSeeds.push_back({center(0),center(1),center(2)});
@@ -192,17 +204,17 @@ struct WindowIbm3D::State {
     }
 
     bool contained(const surface::BoxD& box) const {
-        const auto h=unitsPerRoot(grid);
         for (int a=0;a<3;++a) {
-            if (box.lo[a]<=worldCoordinate(grid,a,window.begin[a]*h) ||
-                box.hi[a]>=worldCoordinate(grid,a,window.end[a]*h)) return false;
+            if (box.lo[a]<=interior.lo[a] || box.hi[a]>=interior.hi[a]) return false;
         }
         return true;
     }
 
     bool advance(const mesh::Geometry& wall,bool first) {
-        Subdomain inner{&window,false,{}};
-        auto next=build(wall,inner,active.get());
+        Subdomain inner{&window,false,{},fieldLimits,interior};
+        Mesh next;
+        try {next=build(wall,inner,active.get());}
+        catch (const partition::ExteriorFieldChanged&) {return false;}
         if (!certify(inner,zone)) return false;
         auto pairs=std::make_unique<Links>(devices);
         const auto start=Clock::now();
@@ -250,6 +262,7 @@ struct WindowIbm3D::State {
                 active.reset();
                 links.reset();
                 shell.clear();
+                fieldLimits.clear();
             }
             previous=std::move(saved);
         }
