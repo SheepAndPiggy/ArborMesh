@@ -283,6 +283,10 @@ void follow(surface::SurfaceMap3D& map, octree::IbmMotion3D& motion,
 
 ## 向 ParaView 输出物面和采样数据
 
+三维 IBM 命令会将输入物面的 `region_ids` 和 `source_face_ids` 分别写入物面 VTP 的单元数据和探针 VTP 的点数据。例如同一机翼的上表面、喷口和下表面可以取区域 10、20、30。对原始四边形只填一个区域号；两个子三角共享标签，`input_face_id` 仍分别编号。STL 和省略标签的 VTU 使用区域 0、文件内从 0 开始的原始面序号。自定义来源号允许重复，可用 `body_id` 区分不同物体。形变沿用参考物面的标签，探针跟踪当前命中面。等距时检查 `ambiguous`，未命中时两列填 0，务必先判断 `valid`。这些标签只描述几何归属，不自动指定物理条件或改变 DMH 边界编号。
+
+库调用方可将主机上的 `mesh::Attributes` 作为 `writeSurfaceVtp` 或 `writeSamplesVtp` 的第五个参数。按输入物体和拆三角顺序拼接两列，空列不写。原有四参数接口保留。设备端按需一次上传这两列，用 `SurfaceSample3D::inputId` 查询；请勿使用层次树排序后的 `triangle` 直接取标签。
+
 ```cpp
 #include <ArborMesh3D.hpp>
 

@@ -21,7 +21,7 @@ def read(path):
         assert fields['format'] == 'appended' and int(fields['offset']) == cursor
         length, = struct.unpack_from(order+'Q', data, cursor)
         cursor += 8
-        fmt = {'UInt8':'B', 'UInt32':'I', 'Int32':'i', 'Int64':'q', 'Float64':'d'}[fields['type']]
+        fmt = {'UInt8':'B', 'UInt32':'I', 'UInt64':'Q', 'Int32':'i', 'Int64':'q', 'Float64':'d'}[fields['type']]
         count = int(fields.get('NumberOfComponents', 1))
         entries = struct.iter_unpack(order + str(count) + fmt, data[cursor:cursor+length])
         values[fields['Name']] = [x[0] if count == 1 else x for x in entries]
@@ -50,6 +50,14 @@ def verify(app, work):
     assert points['weights'][:2] == [(.5, .25, .25)]*2
     assert points['closest_point'][:2] == [(.75, .25, .25), (-.75, .25, -.25)]
     assert 'leaf' not in points
+    assert 'region_ids' not in wall and 'source_face_ids' not in points
+    _, groups = read(work/'groups.vtp')
+    _, group_hits = read(work/'group_hits.vtp')
+    assert groups['region_ids'] == [0, 2**32-1]
+    assert groups['source_face_ids'] == [2**64-1, 42]
+    assert group_hits['valid'] == [1, 1, 0]
+    for key in ('region_ids', 'source_face_ids'):
+        assert group_hits[key] == groups[key]+[0]
     empty, fields = read(work/'empty.vtp')
     assert empty['NumberOfPoints'] == '0' and not any(fields.values())
 

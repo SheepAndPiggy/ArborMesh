@@ -42,6 +42,14 @@ int main(int argc,char** argv) {
     surface::writeSurfaceVtp(path,frame,ref,view(vectors));
     surface::writeSamplesVtp(out/"samples.vtp",view(queries),view(hits));
     surface::writeSamplesVtp(out/"empty.vtp",{},{});
+    mesh::Attributes tags;
+    tags.region_ids={0,UINT32_MAX};
+    tags.source_face_ids={UINT64_MAX,42};
+    surface::writeSurfaceVtp(out/"groups.vtp",frame,ref,{},tags);
+    surface::writeSamplesVtp(out/"group_hits.vtp",view(queries),view(hits),{},tags);
+    tags.source_face_ids.pop_back();
+    reject([&]{surface::writeSurfaceVtp(path,frame,ref,{},tags);});
+    reject([&]{surface::writeSamplesVtp(path,view(queries),view(hits),{},tags);});
     // All input errors are caught before truncating an existing file.
     reject([&]{surface::writeSurfaceVtp(path,frame,ref,view(vectors).first(1));});
     reject([&]{surface::writeSurfaceVtp(path,{},ref);});

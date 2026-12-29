@@ -53,6 +53,7 @@ public:
         const char* type;
         if constexpr (std::is_same_v<T,Vec3d> || std::is_same_v<T,double>) type="Float64";
         else if constexpr (std::is_same_v<T,std::int64_t>) type="Int64";
+        else if constexpr (std::is_same_v<T,std::uint64_t>) type="UInt64";
         else if constexpr (std::is_same_v<T,std::uint32_t>) type="UInt32";
         else if constexpr (std::is_same_v<T,std::int32_t>) type="Int32";
         else {
@@ -88,12 +89,27 @@ public:
 
 void writeSurfaceVtp(const std::filesystem::path& path,TriangleView3D frame,
                      std::span<const Vec3d> reference,std::span<const Vec3d> nodalVectors) {
+    writeSurfaceVtp(path,frame,reference,nodalVectors,{});
+}
+
+void writeSamplesVtp(const std::filesystem::path& path,std::span<const Vec3d> points,
+                     std::span<const SurfaceSample3D> samples,
+                     std::span<const octree::PointResult3D> feedback) {
+    writeSamplesVtp(path,points,samples,feedback,{});
+}
+
+void writeSurfaceVtp(const std::filesystem::path& path,TriangleView3D frame,
+                     std::span<const Vec3d> reference,std::span<const Vec3d> nodalVectors,
+                     const mesh::Attributes& tags) {
     if (frame.bvh.triangleCount<=0 || !frame.bvh.triangles || !frame.faces || !frame.vertexCount ||
         (frame.bodyCount>1 && !frame.bodyIds) ||
         (!reference.empty() && (reference.size()!=frame.vertexCount || !reference.data())) ||
         (!nodalVectors.empty() && (nodalVectors.size()!=frame.vertexCount || !nodalVectors.data())))
         throw std::invalid_argument("invalid indexed surface or nodal data for VTP output");
     const std::size_t n=frame.bvh.triangleCount;
+    if ((!tags.region_ids.empty() && tags.region_ids.size()!=n) ||
+        (!tags.source_face_ids.empty() && tags.source_face_ids.size()!=n))
+        throw std::invalid_argument("surface tags must match the input triangles");
     const auto ids=download(frame.inputIds,frame.inputIds ? n : 0);
     const auto bodies=download(frame.bodyIds,frame.bodyIds ? n : 0);
     const auto faces=download(frame.faces,n);
@@ -145,6 +161,10 @@ void writeSurfaceVtp(const std::filesystem::path& path,TriangleView3D frame,
     file.xml << "</PointData>\n<CellData>\n";
     file.array("input_face_id",n,[](auto i){return unsigned(i);});
     file.array("body_id",n,[&](auto i){return bodies.empty() ? 0u : bodies[i];});
+    if (!tags.region_ids.empty())
+        file.array("region_ids",n,[&](auto i){return tags.region_ids[i];});
+    if (!tags.source_face_ids.empty())
+        file.array("source_face_ids",n,[&](auto i){return tags.source_face_ids[i];});
     file.array("face_normal",n,[&](auto i){return normals[i];});
     file.array("area",n,[&](auto i){return areas[i];});
     file.xml << "</CellData>\n<Points>\n";
@@ -161,7 +181,7 @@ void writeSurfaceVtp(const std::filesystem::path& path,TriangleView3D frame,
 
 void writeSamplesVtp(const std::filesystem::path& path,std::span<const Vec3d> points,
                      std::span<const SurfaceSample3D> samples,
-                     std::span<const octree::PointResult3D> feedback) {
+                     std::span<const octree::PointResult3D> feedback,const mesh::Attributes& tags) {
     const auto n=points.size();
     if (n>UINT32_MAX || samples.size()!=n || (n && (!points.data() || !samples.data())) ||
         (!feedback.empty() && (feedback.size()!=n || !feedback.data())))
@@ -170,12 +190,24 @@ void writeSamplesVtp(const std::filesystem::path& path,std::span<const Vec3d> po
     const auto hits=download(samples.data(),n);
     const auto r=download(feedback.data(),feedback.size());
     for (auto q:p) if (!finite(q)) throw std::invalid_argument("nonfinite VTP query position");
+    for (const auto& hit:hits) if (hit.triangle>=0 &&
+        ((!tags.region_ids.empty() && hit.inputId>=tags.region_ids.size()) ||
+         (!tags.source_face_ids.empty() && hit.inputId>=tags.source_face_ids.size())))
+        throw std::invalid_argument("sample input face outside surface tags");
     PolyData file(n,0);
     file.xml << "<PointData>\n";
     file.array("sample_id",n,[](auto i){return unsigned(i);});
     file.array("valid",n,[&](auto i){return std::uint8_t(hits[i].triangle>=0);});
     file.array("input_face_id",n,[&](auto i){return hits[i].inputId;});
     file.array("body_id",n,[&](auto i){return hits[i].bodyId;});
+    if (!tags.region_ids.empty())
+        file.array("region_ids",n,[&](auto i){
+            return hits[i].triangle<0 ? 0u : tags.region_ids[hits[i].inputId];
+        });
+    if (!tags.source_face_ids.empty())
+        file.array("source_face_ids",n,[&](auto i){
+            return hits[i].triangle<0 ? std::uint64_t{} : tags.source_face_ids[hits[i].inputId];
+        });
     file.array("feature",n,[&](auto i){return hits[i].feature;});
     file.array("ambiguous",n,[&](auto i){return std::uint8_t(hits[i].alternative>=0);});
     file.array("distance",n,[&](auto i){return hits[i].distance;});

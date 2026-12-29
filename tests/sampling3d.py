@@ -20,6 +20,8 @@ def verify_samples(mesh, surface, samples):
         assert probes['valid'][i] and probes['sample_id'][i] == i
         face = probes['input_face_id'][i]
         assert probes['body_id'][i] == wall['body_id'][face]
+        for key in ('region_ids', 'source_face_ids'):
+            assert probes[key][i] == wall[key][face]
         corners = [wall['Points'][j] for j in wall['connectivity'][3*face:3*face+3]]
         weights = probes['weights'][i]
         foot = tuple(sum(w*x for w, x in zip(weights, axis)) for axis in zip(*corners))
@@ -68,6 +70,28 @@ def cli(app, examples, folder):
     pure.write_text('0 .4 .3\n')
     run('pure', *field, '--surface-frames', '--sample-points', pure)
     assert (folder/'pure.vtu').read_bytes() == previous
+    _, default = read(folder/'pure_surface.vtp')
+    assert default['region_ids'] == [0]*12
+    assert default['source_face_ids'] == [i//2 for i in range(12)]
+
+    # Six original quads, repeated and full-width IDs. Never infer a group
+    # from spatial order, triangle index, or uniqueness of source IDs.
+    tagged = folder/'tagged-input.vtu'
+    regions = [7, 99, 7, 4, 0, 2**32-1]
+    sources = [2**63+1, 12, 12, 2**54+3, 2**64-1, 4]
+    data = ET.parse(wall)
+    tags = ET.SubElement(data.find('.//Piece'), 'CellData')
+    for name, typ, values in [('region_ids','UInt32',regions), ('source_face_ids','UInt64',sources)]:
+        ET.SubElement(tags,'DataArray',Name=name,type=typ,format='ascii').text=' '.join(map(str,values))
+    data.write(tagged)
+    wall = tagged
+    run('tagged', *field, '--surface-frames', '--sample-points', pure)
+    assert (folder/'tagged.vtu').read_bytes() == previous
+    _, labels = read(folder/'tagged_surface.vtp')
+    assert labels['region_ids'] == [v for v in regions for _ in range(2)]
+    assert labels['source_face_ids'] == [v for v in sources for _ in range(2)]
+    run('probes-only', '--sample-points', pure)
+    assert read(folder/'probes-only_samples.vtp')[1]['region_ids'] == [4]
     run('invalid-seed', '--seed', '.35', '.1', '.1', *diagnostic, ok=False)
     assert not (folder/'invalid-seed_surface.vtp').exists()
     out = run('cap', *field, *diagnostic, *band, '--leaf-budget', '1')
@@ -99,17 +123,23 @@ def cli(app, examples, folder):
     run('plain', *fixed)
     run('assess', *fixed, *diagnostic, *band)
     result = series(folder/'assess', [0, .7, 1])
+    for surface, _ in result:
+        assert surface['region_ids'] == labels['region_ids']
+        assert surface['source_face_ids'] == labels['source_face_ids']
     assert result[0][0] == result[2][0] != result[1][0]
     assert result[0][1]['target_status'][2] == 6
     for path in (folder/'plain').iterdir():
         assert path.read_bytes() == (folder/'assess'/path.name).read_bytes()
 
-    two = ['--surface', wall, '--body-motion', examples/'two-bodies.txt', '--adaptive-motion',
+    two = ['--surface', examples/'wall.vtu', '--body-motion', examples/'two-bodies.txt', '--adaptive-motion',
            '--export-every', '3', '--body-band', '1', '.12', '.28', '5', *diagnostic]
     run('pair', *two)
     result = series(folder/'pair', [0, .75, 1])
     assert result[0] == result[-1] != result[1]
     assert result[0][0]['body_id'] == [0]*12+[1]*12
+    for surface, _ in result:
+        for key in ('region_ids', 'source_face_ids'):
+            assert surface[key] == labels[key]+default[key]
     assert result[0][1]['target_status'][2] == 0
     run('adaptive', *fixed, '--adaptive-motion', *field, *diagnostic, *band)
     result = series(folder/'adaptive', [0, .7, 1])

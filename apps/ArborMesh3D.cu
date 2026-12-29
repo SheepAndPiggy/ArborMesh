@@ -700,7 +700,8 @@ __global__ void composeWall(motion_io::BasisView basis,const double* weights,mes
 }
 
 int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
-              std::vector<mesh::Geometry> walls, std::vector<overset::Block> blocks = {}) {
+              std::vector<mesh::Geometry> walls, std::vector<overset::Block> blocks = {},
+              const mesh::Attributes& tags = {}) {
     namespace fs = std::filesystem;
     std::ifstream input;
     if (!o.motion.empty()) {
@@ -902,12 +903,12 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             }
             if (surfaces) {
                 const auto name=stem+"_surface.vtp";
-                surface::writeSurfaceVtp(dir/name,wall,rest);
+                surface::writeSurfaceVtp(dir/name,wall,rest,{},tags);
                 surfaces->add(times[i],name);
             }
             if (probes) {
                 const auto name=stem+"_samples.vtp";
-                sampling.save(dir/name,wall);
+                sampling.save(dir/name,wall,tags);
                 probes->add(times[i],name);
             }
             diagnostics+=lap(mark);
@@ -1100,9 +1101,17 @@ int main(int argc, char** argv) {
         if (o.moving()) {
             std::vector<mesh::Geometry> walls;
             walls.push_back(std::move(surfaceMesh.geometry));
-            for (const auto& [path,vtu] : o.extraWalls)
-                walls.push_back((vtu ? mesh::readVtu(path) : mesh::readStl(path)).geometry);
-            return runMotion(o,domain,rootSize,std::move(walls));
+            auto& tags=surfaceMesh.attributes;
+            for (const auto& [path,vtu] : o.extraWalls) {
+                auto extra=vtu ? mesh::readVtu(path) : mesh::readStl(path);
+                if (o.surfaceFrames || !o.samplePoints.empty()) {
+                    const auto& a=extra.attributes;
+                    tags.region_ids.insert(tags.region_ids.end(),a.region_ids.begin(),a.region_ids.end());
+                    tags.source_face_ids.insert(tags.source_face_ids.end(),a.source_face_ids.begin(),a.source_face_ids.end());
+                }
+                walls.push_back(std::move(extra.geometry));
+            }
+            return runMotion(o,domain,rootSize,std::move(walls),{},tags);
         }
 
         const surface::SurfaceData surfaceData(surfaceMesh);
@@ -1191,8 +1200,9 @@ int main(int argc, char** argv) {
             }
             if (o.surfaceFrames || !o.samplePoints.empty()) {
                 if (o.surfaceFrames)
-                    surface::writeSurfaceVtp(o.out+"_surface.vtp",wall,surfaceMesh.geometry.positions);
-                if (!o.samplePoints.empty()) sampling.save(o.out+"_samples.vtp",wall);
+                    surface::writeSurfaceVtp(o.out+"_surface.vtp",wall,surfaceMesh.geometry.positions,
+                                             {},surfaceMesh.attributes);
+                if (!o.samplePoints.empty()) sampling.save(o.out+"_samples.vtp",wall,surfaceMesh.attributes);
                 tSurfaceOutput=lap(mark);
             }
         }

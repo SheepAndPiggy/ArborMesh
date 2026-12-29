@@ -95,11 +95,11 @@ public:
                  <<", budget exceeded "<<(counts.budgetExceeded ? "yes" : "no")<<'\n';
     }
 
-    void save(const std::filesystem::path& path,surface::TriangleView3D frame) {
+    void save(const std::filesystem::path& path,surface::TriangleView3D frame,const mesh::Attributes& tags) {
         const std::span<const mesh::Vec3d> sites(points_.data(),points_.size());
         const std::span<surface::SurfaceSample3D> results(hits_.data(),hits_.size());
         surface::querySurface(frame,sites,results,{}, {hints_.data(),hints_.size()});
-        surface::writeSamplesVtp(path,sites,results,requests.pointResults());
+        surface::writeSamplesVtp(path,sites,results,requests.pointResults(),tags);
     }
 };
 } // namespace motion_io
