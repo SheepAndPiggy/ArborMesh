@@ -4,6 +4,7 @@
 #include "../src/3D/Overset/MotionDonors.cuh"
 #ifdef ARBORMESH_FOUNDATION_EXPORT
 #include "dmx_mesh_api.h"
+#include "DmhHexAudit.hpp"
 #include "ExportDmh.hpp"
 #include <memory>
 #include <set>
@@ -255,6 +256,38 @@ void verifyRepair() {
         receivers.emplace(receiver, side);
     }
     check(receivers.size() == 6*26*26 + 4*54, "lost receiver faces during repair");
+}
+
+void verifyLocalRepair() {
+    for (bool rotate:{false,true}) {
+        auto block=shell(0);
+        if (rotate) {
+            auto& ids=block.volume.connectivity;
+            for (unsigned c:{5u,13u,22u}) for (unsigned z:{0u,4u}) {
+                const auto corner=ids.begin()+8*c+z;
+                std::rotate(corner,corner+1,corner+4);
+            }
+        }
+        const std::vector<overset::Block> blocks{block};
+        octree::OcTreeData tree;
+        tree.buildOversetGrid({{-3,-2,-2},{3,2,2}}, {1,1,1});
+        const double start=rotate ? -.75 : -.35;
+        const auto region=refine::RefineRegion::box({{.8,start,start},{.9,.35,.35}},5,refine::RefineMode::Surface);
+        const auto bg=overset::generate(tree,blocks,{{-2.8,1.8,1.8}},{5,0,0,4,true},nullptr,{region});
+        char scratch[]="/tmp/arbormesh-local-XXXXXX";
+        check(mkdtemp(scratch)!=nullptr,"test directory");
+        overset::Timings times;
+        overset::exportFoundation(scratch,tree,bg,blocks,true,overset::OverlapRepair::Local,&times);
+        auto result=dmh_audit::verify(std::filesystem::path(scratch)/"mesh.dmh");
+        const auto expected=26+7*(rotate ? 3u:1u);
+        check(result.near==expected && result.fans && result.wall==9 &&
+              result.top==(rotate ? 69u:57u),"incorrect localized repair");
+        check(times.nearCells==expected && times.peakReceivers==result.peak && times.repairedBlocks==1,
+              "inconsistent local export counters");
+        check(blocks.front().volume.connectivity==block.volume.connectivity,"local repair changed original mesh");
+        auto output=overset::readVolume(std::filesystem::path(scratch)/"FluidZone.vtu");
+        check(output.types.size()==bg.leaves.size()+expected,"near-wall VTU and DMH differ");
+    }
 }
 #endif
 
@@ -710,12 +743,19 @@ void mustFail(F fn) {
 }
 }
 
-int main() {
+int main(int argc,char** argv) {
     try {
 #ifdef ARBORMESH_FOUNDATION_EXPORT
+        if (argc==3 && std::string_view(argv[1])=="--check-hex-dmh") {
+            dmh_audit::verify(argv[2]);
+            return 0;
+        }
         verifyDmh();
         verifyRepair();
+        verifyLocalRepair();
 #endif
+        (void)argc;
+        (void)argv;
         verify({shell(0)});
         verifyRegion();
         verifyDonorClearance();

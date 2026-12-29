@@ -58,6 +58,25 @@ def test(work):
     args = ['--surface', examples/'wall.vtu', '--motion', poses]
     run(standalone, args, 'frames')
     if enabled == '1':
+        shell = ['--overset-config', examples/'blocks.json',
+                 '--box', '.8','-.35','-.35','.9','.35','.35','5','surface']
+        run(app,shell,'no-repair','--dmh',ok=False)
+        assert not (work/'no-repair'/'mesh.dmh').exists()
+        run(app,shell,'native-local','--donors')
+        run(app,shell,'dual-local','--donors','--dmh-out',work/'extra-local','--repair-overlap-local')
+        assert (work/'extra-local'/'mesh.dmh').stat().st_size>0
+        for suffix in ('.vtu','_donors.csv'):
+            assert (work/('native-local'+suffix)).read_bytes()==(work/('dual-local'+suffix)).read_bytes()
+        run(app,shell,'ambiguous','--dmh','--repair-overlap','--repair-overlap-local',ok=False)
+        run(app,shell,'not-dmh','--repair-overlap-local',ok=False)
+        run(app,args,'not-over','--dmh-out',work/'no-over','--repair-overlap-local',ok=False)
+        # One local level cannot fit an arbitrarily fine receiver grid.
+        fine=[*shell[:-2],'7','surface']
+        rejected=run(app,fine,'still-over','--level','7','--dmh','--repair-overlap-local',ok=False)
+        assert b'128 receiver-face limit' in rejected.stderr
+        assert not list((work/'still-over').iterdir())
+        run(app,shell[:2],'no-change','--dmh-out',work/'already-fits','--repair-overlap-local')
+        assert (work/'already-fits'/'mesh.dmh').stat().st_size>0
         run(app, args, 'dual', '--dmh-out', work/'extra')
         for i in range(2):
             assert (work/'extra'/f'frame_{i}'/'mesh.dmh').stat().st_size > 0

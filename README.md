@@ -518,6 +518,17 @@ cmake --build build-sdk -j 4
 
 **重叠连接超限时**，程序报告关联超过 128 个接收面的供体数量和峰值，并停止发布。若超限来自纯 HEX8 近壁块，可在上述 OverSet 命令追加 `--repair-overlap`。每一轮对受影响的整块做 2×2×2 细分，块内单元数增至 8 倍，随后重建连接并复查。修复只作用于输出副本。若峰值停止下降、超限块含其他单元类型或背景供体超限，请调整对应的输入网格或背景分辨率。
 
+**局部修复**适用于少量 HEX8 供体超限、下游支持近壁六面体非共形连接的情况。使用 `--repair-overlap-local` 只细分一次。它与 `--repair-overlap` 互斥。若一次仍不足以消除超限，会停止发布本次 DMH。示例会把 26 个近壁单元中的 1 个拆成 8 个，结果共 33 个近壁单元。
+
+```bash
+./build-sdk/arbormesh3d --overset-config examples/blocks.json \
+  --domain -3 -2 -2 3 2 2 --root 1 1 1 --level 5 --seed -2.8 1.8 1.8 \
+  --box .8 -.35 -.35 .9 .35 .35 5 surface \
+  --dmh --repair-overlap-local --out results/overset-local
+```
+
+`--dmh` 输出目录内的 `FluidZone.vtu` 对应修复后的网格。使用 `--dmh-out` 时，普通 VTU 和 `--donors` 的 CSV 仍对应原始网格，不能与修复后的 DMH 混用编号。请配套更新 `arbormesh3d` 和 `libarbormesh_foundation.so`。[验证范围和限制](docs/overset-clearance.md#局部-hex8-修复)
+
 ### 写出求解点壁距
 
 ```bash

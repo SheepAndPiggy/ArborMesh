@@ -112,6 +112,13 @@ void exportFoundation(const std::filesystem::path& directory, const octree::OcTr
                       const Background& bg, const std::vector<Block>& blocks, bool native,
                       bool repairOverlap = false, Timings* timings = nullptr, bool ascii = true);
 
+// Optional native export policy. Local subdivides only over-capacity HEX8
+// cells once and registers the resulting complete 2:1 near-wall interfaces.
+enum class OverlapRepair { None, Block, Local };
+void exportFoundation(const std::filesystem::path& directory, const octree::OcTreeData& tree,
+                      const Background& bg, const std::vector<Block>& blocks, bool native,
+                      OverlapRepair repair, Timings* timings = nullptr, bool ascii = true);
+
 // Optional Foundation target. Writes into an already allocated staging directory.
 void writeDmh(const std::filesystem::path& file, const octree::OcTreeData& tree,
               const Background& bg, const std::vector<Block>& blocks);

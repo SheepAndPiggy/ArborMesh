@@ -98,7 +98,7 @@ auto ibmWriter() {
     return writer;
 }
 auto oversetWriter() {
-    static const auto writer = loadWriter<foundation::OversetWriter>("arborOversetWriterV1");
+    static const auto writer = loadWriter<foundation::OversetWriterV2>("arborOversetWriterV2");
     return writer;
 }
 #endif
@@ -164,7 +164,7 @@ struct Options {
     unsigned extra = 0;
     unsigned seamExtra = 4;
     bool foundationVtu = false;
-    bool repairOverlap = false;
+    overset::OverlapRepair repairOverlap=overset::OverlapRepair::None;
     bool donors = false;
     int level = -1;
     bool featureSizing = false;
@@ -241,7 +241,7 @@ struct Options {
 #if defined(ARBORMESH_FOUNDATION_EXPORT)
         "          [( --dmh | --foundation-vtu ) --seed x y z --out <new-or-empty-directory>]\n"
         "          [--dmh-out <separate directory>]  add native DMH alongside binary VTU\n"
-        "          [--repair-overlap]  repair overloaded HEX8 blocks during OverSet --dmh export\n",
+        "          [--repair-overlap | --repair-overlap-local]  subdivide overloaded HEX8 blocks or cells\n",
 #else
         "          Foundation export unavailable in this build.\n",
 #endif
@@ -469,8 +469,10 @@ Options parse(int argc, char** argv) {
             o.wallDistance = true;
         } else if (key == "--donors") {
             o.donors = true;
-        } else if (key == "--repair-overlap") {
-            o.repairOverlap = true;
+        } else if (key == "--repair-overlap" || key == "--repair-overlap-local") {
+            if (o.repairOverlap!=overset::OverlapRepair::None)
+                throw std::invalid_argument("select one OverSet repair policy");
+            o.repairOverlap=key=="--repair-overlap" ? overset::OverlapRepair::Block : overset::OverlapRepair::Local;
         } else if (key == "--dmh-out") {
             need(1);
             o.dmhOut = argv[++i];
@@ -536,8 +538,8 @@ Options parse(int argc, char** argv) {
     } else if (!o.blocks.empty() && !o.surfacePath.empty()) {
         throw std::invalid_argument("IBM and OverSet blocks cannot be mixed");
     }
-    if (o.repairOverlap && (o.blocks.empty() || (!o.dmh && o.dmhOut.empty()))) {
-        throw std::invalid_argument("--repair-overlap requires Full OverSet and DMH output");
+    if (o.repairOverlap!=overset::OverlapRepair::None && (o.blocks.empty() || (!o.dmh && o.dmhOut.empty()))) {
+        throw std::invalid_argument("overlap repair requires Full OverSet and DMH output");
     }
     if (o.blocks.empty() && oversetOptions) throw std::invalid_argument("extra levels require OverSet");
     if (!o.blocks.empty() && (o.feedback() || o.surfaceFrames || o.leafBudget))

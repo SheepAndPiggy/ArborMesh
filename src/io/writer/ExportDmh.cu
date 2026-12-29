@@ -314,26 +314,41 @@ void overset::exportFoundation(const std::filesystem::path& directory,
                                const octree::OcTreeData& tree, const Background& bg,
                                const std::vector<Block>& blocks, bool native,
                                bool repairOverlap, Timings* timings, bool ascii) {
+    exportFoundation(directory,tree,bg,blocks,native,
+                     repairOverlap ? OverlapRepair::Block : OverlapRepair::None,timings,ascii);
+}
+
+void overset::exportFoundation(const std::filesystem::path& directory,
+                               const octree::OcTreeData& tree, const Background& bg,
+                               const std::vector<Block>& blocks, bool native,
+                               OverlapRepair repair, Timings* timings, bool ascii) {
     if (!ascii && !native) throw std::invalid_argument("no requested OverSet export");
+    if (repair==OverlapRepair::Local && !native)
+        throw std::invalid_argument("local overlap repair requires native DMH");
     Timings scratch;
     auto& times = timings ? *timings : scratch;
     foundation::publishDirectory(directory, [&](const std::filesystem::path& staging) {
         std::vector<Block> repaired;
-        TopMasks parentTop(blocks.size());
+        std::vector<ParentLayout> parents(blocks.size());
         times.peakReceivers = 0;
+        times.repairedBlocks = 0;
         while (native) {
-            TopMasks nextTop(blocks.size());
+            Marks next(blocks.size());
             const auto& current = repaired.empty() ? blocks : repaired;
-            if (assemble(staging / "mesh.dmh", tree, bg, current, times, parentTop,
-                         repairOverlap ? &nextTop : nullptr)) break;
+            if (assemble(staging / "mesh.dmh",tree,bg,current,times,parents,repair,next)) break;
 
             StageClock retry;
             if (repaired.empty()) repaired = blocks;
             for (std::size_t b = 0; b < blocks.size(); ++b) {
-                if (nextTop[b].empty()) continue;
-                if (parentTop[b].empty()) ++times.repairedBlocks;
-                parentTop[b] = std::move(nextTop[b]);
-                repaired[b].volume = refineBlock(repaired[b].volume);
+                if (next[b].empty()) continue;
+                auto& layout=parents[b];
+                if (layout.top.empty()) ++times.repairedBlocks;
+                std::span<const std::uint8_t> marks;
+                if (repair==OverlapRepair::Local) {
+                    layout.original=&blocks[b];
+                    marks=next[b];
+                } else layout.top=std::move(next[b]);
+                repaired[b].volume=refineBlock(repaired[b].volume,marks,layout.first);
             }
             retry.record(times.topology);
         }
@@ -357,3 +372,4 @@ void overset::exportFoundation(const std::filesystem::path& directory,
 // The CLI loads this matched-build adapter only on explicit request.
 extern "C" foundation::IbmWriter arborIbmWriterV1() { return &foundation::exportDmh; }
 extern "C" foundation::OversetWriter arborOversetWriterV1() { return &overset::exportFoundation; }
+extern "C" foundation::OversetWriterV2 arborOversetWriterV2() { return &overset::exportFoundation; }

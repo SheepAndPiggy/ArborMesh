@@ -10,4 +10,7 @@ using IbmWriter = void (*)(const std::filesystem::path&, const octree::OcTreeDat
 using OversetWriter = void (*)(const std::filesystem::path&, const octree::OcTreeData&,
                                const overset::Background&, const std::vector<overset::Block>&,
                                bool, bool, overset::Timings*, bool);
+using OversetWriterV2 = void (*)(const std::filesystem::path&, const octree::OcTreeData&,
+                                 const overset::Background&, const std::vector<overset::Block>&,
+                                 bool, overset::OverlapRepair, overset::Timings*, bool);
 }
