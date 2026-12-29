@@ -54,7 +54,8 @@ void selectShell(const GridGeometry& grid,const Roots& plan,Subdomain& part);
 struct Changes {
     surface::BoxD before,after;
 };
-Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool all);
+Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool all,
+                      std::vector<unsigned>* moved=nullptr);
 // Closed old/new bounds of changed triangles. For nonlocal sizing, pass
 // the field's full support radius to expand both complete surface bounds.
 std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& grid,

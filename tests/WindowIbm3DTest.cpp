@@ -6,6 +6,7 @@
 #include "../apps/VertexSequence.hpp"
 #include <algorithm>
 #include <iostream>
+#include <map>
 #include <numeric>
 #include <set>
 #include <tuple>
@@ -27,7 +28,103 @@ struct Rank {
     std::vector<WindowFace3D> links;
 };
 
-void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHostData& data,bool allFaces) {
+struct Root {
+    unsigned region;
+    RootRange3D range;
+};
+using SpanMap=std::map<MortonCode,Root>;
+
+void checkReport(const WindowChanges3D& report,const GridGeometry& grid,const mesh::Geometry& oldWall,
+                 const mesh::Geometry& newWall,const SpanMap& before,const SpanMap& after,
+                 const OcTreeHostData& old,const OcTreeHostData& now) {
+    std::vector<unsigned> moved;
+    for (unsigned i=0;i<oldWall.triangles.size();++i) {
+        const auto t=oldWall.triangles[i];
+        for (auto j:{t.v0,t.v1,t.v2}) {
+            const auto p=oldWall.positions[j],q=newWall.positions[j];
+            if (p.x!=q.x || p.y!=q.y || p.z!=q.z) {moved.push_back(i);break;}
+        }
+    }
+    check(moved==report.movedTriangles,"wrong changed input triangle set");
+    if (report.full || moved.empty()) {
+        check(report.roots.empty(),"incremental claims on hold or fallback");
+        return;
+    }
+    std::map<MortonCode,RootChange3D> expected;
+    for (const auto& [code,p]:after) {
+        auto& row=expected[code];
+        row={code,p.region,before.at(code).range,p.range};
+        const auto box=cellBox(grid,code,kBaseLevel);
+        for (auto id:moved) for (auto* wall:{&oldWall,&newWall}) {
+            const auto t=wall->triangles[id];
+            bool overlaps=true;
+            for (int a=0;a<3;++a) {
+                auto coord=[&](unsigned i) {
+                    const auto p=wall->positions[i];
+                    return a==0 ? p.x : a==1 ? p.y : p.z;
+                };
+                const auto x=std::minmax({coord(t.v0),coord(t.v1),coord(t.v2)});
+                overlaps &= x.first<=box.hi[a] && x.second>=box.lo[a];
+            }
+            row.geometry|=overlaps;
+        }
+    }
+    using Mask=std::uint8_t RootChange3D::*;
+    auto touch=[&](MortonCode key,Level level,Mask mask) {
+        const auto base=key&~lastDescendant(grid,0,kBaseLevel);
+        const auto box=cellBox(grid,key,level),root=cellBox(grid,base,kBaseLevel);
+        for (unsigned d=0;d<6;++d) {
+            unsigned v[3];
+            morton::decode(base,v[0],v[1],v[2]);
+            const int a=d/2;
+            if (d&1 ? box.hi[a]!=root.hi[a] : box.lo[a]!=root.lo[a]) continue;
+            v[a]+=d&1 ? unitsPerRoot(grid) : -unitsPerRoot(grid);
+            expected.at(base).*mask|=1u<<d;
+            expected.at(morton::encode(v[0],v[1],v[2])).*mask|=1u<<(d^1);
+        }
+    };
+    std::uint64_t bytes=0;
+    for (const auto& [code,row]:expected) if (row.before.rank!=row.after.rank) {
+        touch(code,kBaseLevel,&RootChange3D::ownershipFaces);
+        bytes+=11ull*row.before.count;
+    }
+    check(report.comparisonBytes==bytes,"comparison transferred unmoved root data");
+    const auto mask=~lastDescendant(grid,0,kBaseLevel);
+    std::size_t i=0,j=0;
+    while (i<old.codes.size() || j<now.codes.size()) {
+        if (j==now.codes.size() || (i<old.codes.size() &&
+            std::tie(old.codes[i],old.levels[i])<std::tie(now.codes[j],now.levels[j]))) {
+            ++expected.at(old.codes[i]&mask).removed;
+            touch(old.codes[i],old.levels[i],&RootChange3D::topologyFaces);
+            ++i;
+        } else if (i==old.codes.size() || old.codes[i]!=now.codes[j] || old.levels[i]!=now.levels[j]) {
+            ++expected.at(now.codes[j]&mask).added;
+            touch(now.codes[j],now.levels[j],&RootChange3D::topologyFaces);
+            ++j;
+        } else {
+            if (old.flags[i]!=now.flags[j] || old.zones[i]!=now.zones[j]) {
+                ++expected.at(now.codes[j]&mask).relabeled;
+                touch(now.codes[j],now.levels[j],&RootChange3D::labelFaces);
+            }
+            ++i;
+            ++j;
+        }
+    }
+    unsigned pos=0;
+    for (const auto& [key,a]:expected) {
+        if (a.before==a.after && !a.geometry && !a.added && !a.removed && !a.relabeled &&
+            !a.topologyFaces && !a.labelFaces && !a.ownershipFaces) continue;
+        const auto& b=report.roots.at(pos++);
+        check(b.code==key && a.region==b.region && a.before==b.before && a.after==b.after &&
+              a.geometry==b.geometry && a.added==b.added && a.removed==b.removed &&
+              a.relabeled==b.relabeled && a.topologyFaces==b.topologyFaces &&
+              a.labelFaces==b.labelFaces && a.ownershipFaces==b.ownershipFaces,"sparse report differs from full merge");
+    }
+    check(pos==report.roots.size(),"spurious modified roots");
+}
+
+void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHostData& data,bool allFaces,
+             SpanMap& spans) {
     const unsigned n=mesh.region(0).rankCount();
     const auto count=data.codes.size();
     std::vector<unsigned> owner(count,UINT32_MAX);
@@ -45,7 +142,13 @@ void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHos
                   read(v.offsets,n+1)==offsets,"lattice or prefix");
             auto& row=ranks[w*n+r];
             row.global.reserve(v.count);
+            Root* root=nullptr;
+            const auto mask=lastDescendant(v.grid,0,kBaseLevel);
             for (unsigned k=0;k<v.count;++k) {
+                if (!(leaves.codes[k]&mask))
+                    root=&spans.emplace(leaves.codes[k],Root{w,{r,k,0}}).first->second;
+                check(root!=nullptr,"rank cuts a root");
+                ++root->range.count;
                 while (pos<count && data.codes[pos]<leaves.codes[k]) ++pos;
                 check(pos<count && data.codes[pos]==leaves.codes[k] && data.levels[pos]==leaves.levels[k] &&
                       data.flags[pos]==leaves.flags[k] && data.zones[pos]==leaves.zones[k],"wrong leaf or zone");
@@ -135,11 +238,14 @@ struct Test {
     std::unique_ptr<WindowIbm3D> mesh;
     std::vector<PartitionView3D> frozen;
     OcTreeHostData previous;
+    SpanMap spans;
+    mesh::Geometry priorWall;
+    WindowChanges3D changes;
 
     void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,bool faces=true) {
         gpu::check(cudaSetDevice(0),"reference device");
         if (!mesh) mesh=std::make_unique<WindowIbm3D>(devices,domain,spacing,wall,level,seeds,window,axes,policy);
-        else mesh->updateGeometry(wall);
+        else mesh->updateGeometry(wall,changes);
         int device;
         gpu::check(cudaGetDevice(&device),"current device");
         check(!device && mesh->stats().held==hold,"frame state");
@@ -180,7 +286,16 @@ struct Test {
         }
         tree.classifyZonesFromSeeds(seeds);
         auto current=tree.download();
-        compare(*mesh,tree,current,faces);
+        SpanMap nextSpans;
+        compare(*mesh,tree,current,faces,nextSpans);
+        if (stats.frame>1) {
+            check(changes.from+1==stats.frame && changes.to==stats.frame &&
+                  changes.full==(!local && !hold),"invalid report generation");
+            checkReport(changes,tree.grid(),priorWall,wall,spans,nextSpans,previous,current);
+            if (stats.layoutHeld) check(!changes.comparedLeaves && !changes.comparisonBytes,
+                                       "held layout scanned history");
+            std::cout<<" change_roots="<<changes.roots.size()<<" comparison_bytes="<<changes.comparisonBytes;
+        }
         std::size_t kept=0,changed=0,i=0;
         for (unsigned k=0;k<current.codes.size();++k) {
             while (i<previous.codes.size() && previous.codes[i]<current.codes[k]) ++i;
@@ -192,6 +307,8 @@ struct Test {
         std::cout<<" leaves="<<current.codes.size()<<" new="<<current.codes.size()-kept
                  <<" removed="<<previous.codes.size()-kept<<" changed="<<changed<<std::endl;
         previous=std::move(current);
+        spans=std::move(nextSpans);
+        priorWall=wall;
     }
 };
 
@@ -225,6 +342,7 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     for (unsigned i=0;i<8;++i) inCell.positions[i].x+=1.e-9;
     tiny.step(devices,inCell,true);
     const auto now=tiny.mesh->region(1).view(0);
+    check(tiny.changes.roots.size()==8 && tiny.changes.movedTriangles.size()==12,"geometry-only report");
     check(tiny.mesh->stats().layoutHeld && !tiny.mesh->stats().held &&
           tiny.mesh->stats().reusedLeaves==tiny.previous.codes.size() &&
           base.codes==now.codes && base.levels==now.levels && base.flags==now.flags &&
@@ -239,9 +357,10 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     auto invalid=wall;
     invalid.triangles.front().v0=12;
     bool rejected=false;
-    try {t.mesh->updateGeometry(invalid);}
+    try {t.mesh->updateGeometry(invalid,t.changes);}
     catch (const std::invalid_argument&) {rejected=true;}
-    check(rejected && t.mesh->stats().frame==10,"bad topology published");
+    check(rejected && t.mesh->stats().frame==10 && t.changes.to==10 && t.changes.roots.empty(),
+          "bad topology published");
     invalid=wall;
     invalid.positions[0]=t.seeds.front();
     rejected=false;
@@ -328,6 +447,20 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     anisotropic.policy.predict=anisotropic.policy.rebalance=true;
     anisotropic.step(devices,wall,true);
     anisotropic.step(devices,combine(bend,far),true);
+
+    Test migration;
+    migration.domain={{-5,-5,-5},{5,5,5}};
+    migration.window={{1,1,1},{9,9,9}};
+    migration.seeds={{-4.9,-4.8,-4.6}};
+    migration.policy.predict=migration.policy.rebalance=migration.policy.forceStaging=true;
+    auto translate=[&](double z) {
+        auto moved=small;
+        for (auto& p:moved.positions) p.z+=z;
+        return moved;
+    };
+    migration.step(devices,translate(-1.07),true);
+    migration.step(devices,translate(1.05),true);
+    check(devices.size()==1 || migration.changes.comparisonBytes,"no migration in report");
 }
 
 } // namespace

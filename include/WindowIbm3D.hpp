@@ -17,6 +17,29 @@ struct WindowFaces3D {
     unsigned count;
 };
 
+struct RootRange3D {
+    unsigned rank,first,count; // half-open interval starting at first on this rank
+    bool operator==(const RootRange3D&) const = default;
+};
+
+struct RootChange3D {
+    MortonCode code; // L1 Morton start on the original lattice
+    unsigned region;
+    RootRange3D before,after;
+    unsigned added=0,removed=0,relabeled=0; // relabeled counts surviving keys only
+    // Root face bits in -X,+X,-Y,+Y,-Z,+Z order, on both incident roots.
+    std::uint8_t topologyFaces=0,labelFaces=0,ownershipFaces=0;
+    bool geometry=false; // old/new bounds of a moving input triangle touch this root
+};
+
+struct WindowChanges3D {
+    std::uint64_t from=0,to=0,comparedLeaves=0,comparisonBytes=0;
+    double seconds=0; // interval comparison and root annotations
+    bool full=false; // no incremental ranges across a full-domain rebuild
+    std::vector<unsigned> movedTriangles; // original input order, zero based
+    std::vector<RootChange3D> roots; // Morton sorted, includes index-only changes
+};
+
 // A moving IBM mesh with one fixed root window. Region 0 is the retained
 // background and region 1 the advancing window. A single region means
 // full-domain fallback. Offsets and interface tables are region-local.
@@ -28,6 +51,9 @@ public:
                 const MultiGpuIbmOptions& options={});
     ~WindowIbm3D();
     void updateGeometry(const mesh::Geometry& wall);
+    // Optional sparse report. A rejected update leaves both the mesh
+    // and the caller's last report unchanged.
+    void updateGeometry(const mesh::Geometry& wall,WindowChanges3D& changes);
     unsigned regionCount() const;
     const MultiGpuIbm3D& region(unsigned i) const;
     WindowFaces3D boundary(unsigned i,unsigned rank) const;

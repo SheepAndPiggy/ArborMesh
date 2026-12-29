@@ -6,7 +6,8 @@
 
 namespace octree::partition {
 
-Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool all) {
+Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool all,
+                      std::vector<unsigned>* moved) {
     if (old.positions.size()!=next.positions.size() || old.triangles.size()!=next.triangles.size())
         throw std::invalid_argument("moving surface must retain its connectivity");
     auto differs=[&](unsigned i) {
@@ -30,6 +31,7 @@ Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool 
         if (a.v0!=b.v0 || a.v1!=b.v1 || a.v2!=b.v2)
             throw std::invalid_argument("changed moving triangle indices");
         if (!all && !differs(a.v0) && !differs(a.v1) && !differs(a.v2)) continue;
+        if (moved) moved->push_back(unsigned(i));
         for (auto j:{a.v0,a.v1,a.v2}) {
             include(before,old.positions[j]);
             include(after,next.positions[j]);

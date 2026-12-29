@@ -1,4 +1,5 @@
 #include "WindowIbm3D.hpp"
+#include "WindowChanges3D.cuh"
 #include "OctreeNeighbors.cuh"
 #include "PartitionOps.hpp"
 #include <algorithm>
@@ -36,6 +37,73 @@ struct Links {
 
 struct Address {unsigned rank,local; Level level;};
 using Shell=std::map<MortonCode,Address>;
+
+// Cover both closed positions of each changed triangle. Separate boxes
+// avoid invalidating all roots between independently moving objects.
+void markGeometry(const GridGeometry& g,const mesh::Geometry& wall,WindowChanges3D& changes) {
+    const auto h=unitsPerRoot(g);
+    for (const auto face:changes.movedTriangles) {
+        const auto t=wall.triangles[face];
+        unsigned lo[]={UINT32_MAX,UINT32_MAX,UINT32_MAX},hi[]={0,0,0};
+        for (auto i:{t.v0,t.v1,t.v2}) {
+            const auto p=wall.positions[i];
+            const double x[]={p.x,p.y,p.z};
+            MortonCode key;
+            if (!pointCode(g,p,key)) throw std::logic_error("changed vertex outside window");
+            unsigned u[3];
+            morton::decode(key,u[0],u[1],u[2]);
+            for (int a=0;a<3;++a) {
+                const auto root=u[a]/h;
+                const bool shared=root && x[a]==worldCoordinate(g,a,root*h);
+                lo[a]=std::min(lo[a],root-unsigned(shared));
+                hi[a]=std::max(hi[a],root);
+            }
+        }
+        for (unsigned z=lo[2];z<=hi[2];++z)
+            for (unsigned y=lo[1];y<=hi[1];++y)
+                for (unsigned x=lo[0];x<=hi[0];++x) {
+                    const auto code=morton::encode(x*h,y*h,z*h);
+                    auto& rows=changes.roots;
+                    auto it=std::lower_bound(rows.begin(),rows.end(),code,
+                        [](const auto& row,MortonCode key){return row.code<key;});
+                    if (it==rows.end() || it->code!=code) throw std::logic_error("uncovered moving root");
+                    it->geometry=true;
+                }
+    }
+}
+
+void adjacentRoots(const GridGeometry& g,const Shell& shell,std::vector<RootChange3D>& rows) {
+    std::map<MortonCode,RootChange3D> outer;
+    const auto h=unitsPerRoot(g);
+    auto less=[](const auto& row,MortonCode code){return row.code<code;};
+    for (const auto& row:rows) {
+        const auto faces=row.topologyFaces|row.labelFaces|row.ownershipFaces;
+        if (!faces) continue;
+        unsigned u[3];
+        morton::decode(row.code,u[0],u[1],u[2]);
+        for (unsigned d=0;d<6;++d) if (faces&(1u<<d)) {
+            const auto key=partition::probe(g,u,h,d)&~lastDescendant(g,0,kBaseLevel);
+            auto it=std::lower_bound(rows.begin(),rows.end(),key,less);
+            RootChange3D* neighbor;
+            if (it!=rows.end() && it->code==key) neighbor=&*it;
+            else {
+                const auto& a=shell.at(key);
+                const RootRange3D span{a.rank,a.local,a.level==kBaseLevel ? 1u : 8u};
+                neighbor=&outer.try_emplace(key,RootChange3D{key,0,span,span}).first->second;
+            }
+            const auto reverse=1u<<(d^1);
+            if (row.topologyFaces&(1u<<d)) neighbor->topologyFaces|=reverse;
+            if (row.labelFaces&(1u<<d)) neighbor->labelFaces|=reverse;
+            if (row.ownershipFaces&(1u<<d)) neighbor->ownershipFaces|=reverse;
+        }
+    }
+    std::erase_if(rows,[](const auto& r) {
+        return r.before==r.after && !r.geometry && !r.added && !r.removed && !r.relabeled &&
+               !r.topologyFaces && !r.labelFaces && !r.ownershipFaces;
+    });
+    for (const auto& [code,row]:outer) rows.push_back(row);
+    if (!outer.empty()) std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.code<b.code;});
+}
 
 // Both one-root shells are face connected. Uncut L1 and L2 roots
 // cannot force a split on the other side. Any path
@@ -138,6 +206,7 @@ struct WindowIbm3D::State {
     Shell shell;
     int zone=-1;
     std::vector<const double4*> fieldLimits;
+    std::vector<MortonCode> reportKeys;
     surface::BoxD interior{};
     std::unique_ptr<Links> links;
     MultiGpuIbmStats stats;
@@ -210,11 +279,22 @@ struct WindowIbm3D::State {
         return true;
     }
 
-    bool advance(const mesh::Geometry& wall,bool first) {
+    bool advance(const mesh::Geometry& wall,bool first,WindowChanges3D* changes) {
         Subdomain inner{&window,false,{},fieldLimits,interior};
         Mesh next;
         try {next=build(wall,inner,active.get());}
         catch (const partition::ExteriorFieldChanged&) {return false;}
+        if (!next->stats().layoutHeld && !certify(inner,zone)) return false;
+        if (changes) {
+            const auto begin=Clock::now();
+            DeviceGuard restore;
+            if (reportKeys.empty()) reportKeys=partition::divide(grid,1,&window).codes;
+            partition::compareWindow(*active,*next,reportKeys,options.forceStaging,*changes);
+            markGeometry(grid,previous,*changes);
+            markGeometry(grid,wall,*changes);
+            adjacentRoots(grid,shell,changes->roots);
+            changes->seconds=std::chrono::duration<double>(Clock::now()-begin).count();
+        }
         if (next->stats().layoutHeld) {
             stats=next->stats();
             stats.rootCount+=background->stats().rootCount;
@@ -222,7 +302,6 @@ struct WindowIbm3D::State {
             active=std::move(next);
             return true;
         }
-        if (!certify(inner,zone)) return false;
         auto pairs=std::make_unique<Links>(devices);
         const auto start=Clock::now();
         const auto bytes=link(grid,shell,inner,*pairs);
@@ -237,13 +316,16 @@ struct WindowIbm3D::State {
         return true;
     }
 
-    void update(const mesh::Geometry& wall) {
+    void update(const mesh::Geometry& wall,WindowChanges3D* report=nullptr) {
         const auto start=Clock::now();
         const auto frame=stats.frame+1;
+        WindowChanges3D pending;
+        pending.from=stats.frame;
+        pending.to=frame;
         bool held=false;
         bool local=frame==1 ? prepare(wall) : bool(active);
         if (frame!=1) {
-            const auto changes=partition::changedBounds(previous,wall,false);
+            const auto changes=partition::changedBounds(previous,wall,false,report ? &pending.movedTriangles : nullptr);
             if (changes.before.lo[0]>changes.before.hi[0]) {
                 const auto roots=stats.rootCount;
                 std::uint64_t retained=0;
@@ -261,7 +343,8 @@ struct WindowIbm3D::State {
         }
         if (!held) {
             mesh::Geometry saved=wall;
-            if (!local || !advance(wall,frame==1)) {
+            if (!local || !advance(wall,frame==1,report ? &pending : nullptr)) {
+                pending.full=true;
                 if (frame==1) background.reset();
                 Subdomain full;
                 auto next=build(wall,full,active || frame==1 ? nullptr : background.get());
@@ -271,10 +354,12 @@ struct WindowIbm3D::State {
                 links.reset();
                 shell.clear();
                 fieldLimits.clear();
+                reportKeys.clear();
             }
             previous=std::move(saved);
         }
         stats.frame=frame;
+        if (report) *report=std::move(pending);
         stats.total=std::chrono::duration<double>(Clock::now()-start).count();
     }
 };
@@ -288,6 +373,9 @@ WindowIbm3D::WindowIbm3D(const std::vector<int>& devices,const Domain& domain,co
 
 WindowIbm3D::~WindowIbm3D()=default;
 void WindowIbm3D::updateGeometry(const mesh::Geometry& wall) {state_->update(wall);}
+void WindowIbm3D::updateGeometry(const mesh::Geometry& wall,WindowChanges3D& changes) {
+    state_->update(wall,&changes);
+}
 unsigned WindowIbm3D::regionCount() const {return state_->active ? 2 : 1;}
 const MultiGpuIbm3D& WindowIbm3D::region(unsigned i) const {
     if (i>=regionCount()) throw std::out_of_range("invalid mesh region");

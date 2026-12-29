@@ -78,7 +78,7 @@ struct Options {
     std::vector<int> devices;
     std::string surface,out,motion,deform;
     std::vector<std::string> others;
-    bool independent=false;
+    bool independent=false,changes=false;
     mesh::Vec3d pivot{},axis{0,0,1};
     unsigned every=1;
     octree::Domain domain{};
@@ -128,7 +128,8 @@ Options parse(int argc,char** argv) {
         } else if (key=="--surface") {
             if (o.surface.empty()) o.surface=next();
             else o.others.emplace_back(next());
-        } else if (key=="--motion" || key=="--body-motion") {
+        } else if (key=="--changes") o.changes=true;
+        else if (key=="--motion" || key=="--body-motion") {
             if (!o.motion.empty()) throw std::invalid_argument("select one motion table");
             o.motion=next();
             o.independent=key=="--body-motion";
@@ -190,6 +191,7 @@ Options parse(int argc,char** argv) {
     if (!o.others.empty() && !o.policy.trackMotion)
         throw std::invalid_argument("multiple surfaces require a trajectory");
     if (o.window && !o.policy.trackMotion) throw std::invalid_argument("--window-roots needs a trajectory");
+    if (o.changes && !o.window) throw std::invalid_argument("--changes needs --window-roots");
     if (o.policy.trackMotion && ((!o.window && o.devices.size()<2) || o.repeat))
         throw std::invalid_argument("moving IBM needs --devices without --repeat");
     if (hasStride && (!o.every || !o.policy.trackMotion || o.out.empty()))
@@ -223,6 +225,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
     }
     std::unique_ptr<octree::MultiGpuIbm3D> mesh;
     std::unique_ptr<octree::WindowIbm3D> window;
+    octree::WindowChanges3D changes;
     mesh::Geometry wall;
     for (auto body:bodies) {
         if (body->positions.size()>UINT32_MAX-wall.positions.size())
@@ -248,6 +251,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         if (o.window) {
             if (!window) window=std::make_unique<octree::WindowIbm3D>(
                 o.devices,o.domain,size,wall,o.level,o.seeds,*o.window,axes,o.policy);
+            else if (o.changes) window->updateGeometry(wall,changes);
             else window->updateGeometry(wall);
         } else if (!mesh) mesh=std::make_unique<octree::MultiGpuIbm3D>(
             o.devices,o.domain,size,wall,o.level,o.seeds,axes,o.policy);
@@ -291,7 +295,22 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" predict_s="<<s.prediction<<" refine_s="<<s.refine
                  <<" balance_s="<<s.balance<<" exchange_s="<<s.exchange
                  <<" migration_s="<<s.repartition<<" classify_s="<<s.classification
-                 <<" update_s="<<update<<" write_s="<<write<<'\n';
+                 <<" update_s="<<update<<" write_s="<<write;
+        if (o.changes) {
+            std::uint64_t added=0,removed=0,relabeled=0,moved=0;
+            for (const auto& row:changes.roots) {
+                added+=row.added;
+                removed+=row.removed;
+                relabeled+=row.relabeled;
+                moved+=row.before.rank!=row.after.rank;
+            }
+            std::cout<<" full_change="<<(!i || changes.full)<<" moved_triangles="<<changes.movedTriangles.size()
+                     <<" reported_roots="<<changes.roots.size()<<" moved_roots="<<moved
+                     <<" added="<<added<<" removed="<<removed<<" relabeled="<<relabeled
+                     <<" compared_leaves="<<changes.comparedLeaves<<" comparison_bytes="<<changes.comparisonBytes
+                     <<" changes_s="<<changes.seconds;
+        }
+        std::cout<<'\n';
 #ifdef ARBORMESH_TRACE_ALLOCATIONS
         for (unsigned r=0;r<o.devices.size();++r) {
             const auto device=o.devices[r];
@@ -408,7 +427,7 @@ int main(int argc,char** argv) {
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
                        "  [--motion poses.txt [--pivot x y z] [--axis x y z] | --body-motion poses.txt]\n"
                        "  [--surface another.vtu ...] [--deform frames.txt] [--export-every N]\n"
-                       "  [--window-roots i0 j0 k0 i1 j1 k1] (motion only, zero-based, upper end excluded)\n"
+                       "  [--window-roots i0 j0 k0 i1 j1 k1 [--changes]] (motion only, zero-based, upper end excluded)\n"
                        "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";
             return 0;

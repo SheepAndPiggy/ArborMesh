@@ -459,6 +459,8 @@ cmake --build build -j 2 --target arbormesh_multi3d
 
 打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。可追加 `--feature-size --stable-contacts`，使用尺寸场时建议给窗口留出更宽的余量。如果物体越过窗口、边缘过密或窗口外的目标尺寸受到影响，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
 
+在窗口命令中追加 `--changes` 可统计每步新增叶 `added`、删除叶 `removed` 和保留叶中的标记或区域变化 `relabeled`。`moved_triangles` 是坐标发生变化的输入三角面数。`full_change=1` 表示本帧需要读取完整布局，不能把该行的增删零值理解为没有变化。统计会计入更新时间，需要单独测建网速度时请省略此选项。
+
 ## 三维近壁体网格预检
 
 可单独检查 HEX8、HEX27、TET4 和 TET10。只读取文件，无需 GPU。第二条命令另外要求最小归一化 Jacobian 达到 0.1，阈值按项目要求选择。
