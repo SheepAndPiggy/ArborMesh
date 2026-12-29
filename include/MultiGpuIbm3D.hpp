@@ -33,7 +33,7 @@ public:
     const MultiGpuIbmStats& stats() const;
     OcTreeHostData download(unsigned rank) const;
     // Creates one VTU per device and a PVTU descriptor in a new directory.
-    void write(const std::filesystem::path& directory) const;
+    void write(const std::filesystem::path& directory,bool inlineVtu=false) const;
 private:
     struct State;
     std::unique_ptr<State> state_;

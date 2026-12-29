@@ -457,13 +457,15 @@ OcTreeHostData MultiGpuIbm3D::download(unsigned rank) const {
     return state_->parts[rank]->tree.download();
 }
 
-void MultiGpuIbm3D::write(const std::filesystem::path& dir) const {
+void MultiGpuIbm3D::write(const std::filesystem::path& dir,bool inlineVtu) const {
     if (!std::filesystem::create_directory(dir))
         throw std::invalid_argument("partition output requires a new directory");
     RestoreDevice restore;
     for (unsigned r=0;r<rankCount();++r) {
         check(cudaSetDevice(device(r)),"write IBM partition");
-        writeVtu((dir/("part"+std::to_string(r)+".vtu")).string(),state_->parts[r]->tree);
+        const auto file=(dir/("part"+std::to_string(r)+".vtu")).string();
+        if (inlineVtu) writeVtuInline(file,state_->parts[r]->tree);
+        else writeVtu(file,state_->parts[r]->tree);
     }
     std::ofstream out(dir/"mesh.pvtu");
     out.exceptions(std::ios::failbit|std::ios::badbit);

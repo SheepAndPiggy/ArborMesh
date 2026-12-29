@@ -30,6 +30,10 @@ VtuWriteStats writeVtu(const std::string& path, const OcTreeData& tree);
 VtuWriteStats writeVtu(const std::string& path, const OcTreeData& tree,
                        const std::vector<double>& targets);
 
+// Inline Base64 for XML readers that cannot handle appended raw data.
+VtuWriteStats writeVtuInline(const std::string& path, const OcTreeData& tree,
+                             const std::vector<double>& targets = {});
+
 // Crinkle slice: writes only the leaves cut by the plane
 // coordinate[axis] == value, i.e. lo <= value < hi along that axis (on the
 // domain max face the last layer is written). axis: 0 = x, 1 = y, 2 = z.

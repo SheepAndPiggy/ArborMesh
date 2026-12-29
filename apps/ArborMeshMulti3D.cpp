@@ -69,7 +69,7 @@ struct Options {
     unsigned repeat=0;
     std::vector<mesh::Vec3d> seeds;
     unsigned axes=0;
-    bool stage=false,rebalance=false;
+    bool stage=false,rebalance=false,inlineVtu=false;
 };
 
 Options parse(int argc,char** argv) {
@@ -112,6 +112,7 @@ Options parse(int argc,char** argv) {
         else if (key=="--out") o.out=next();
         else if (key=="--host-staging") o.stage=true;
         else if (key=="--rebalance") o.rebalance=true;
+        else if (key=="--inline-vtu") o.inlineVtu=true;
         else if (key=="--periodic") {
             for (auto c:next()) {
                 if (c<'x' || c>'z' || (o.axes&(1u<<(c-'x')))) throw std::invalid_argument("invalid periodic axes");
@@ -124,6 +125,7 @@ Options parse(int argc,char** argv) {
     if (!o.out.empty() && std::filesystem::exists(o.out))
         throw std::invalid_argument("use a new output directory");
     if (o.repeat && !o.out.empty()) throw std::invalid_argument("--repeat is for timing without file output");
+    if (o.inlineVtu && o.out.empty()) throw std::invalid_argument("--inline-vtu requires --out");
     return o;
 }
 
@@ -150,7 +152,7 @@ void run(const Options& o) {
         }
         if (!o.out.empty()) {
             auto before=Clock::now();
-            result.write(o.out);
+            result.write(o.out,o.inlineVtu);
             write=elapsed(before);
         }
     } else {
@@ -178,7 +180,8 @@ void run(const Options& o) {
         if (!o.out.empty()) {
             before=Clock::now();
             if (!std::filesystem::create_directory(o.out)) throw std::runtime_error("output directory exists");
-            octree::writeVtu(o.out+"/mesh.vtu",tree);
+            if (o.inlineVtu) octree::writeVtuInline(o.out+"/mesh.vtu",tree);
+            else octree::writeVtu(o.out+"/mesh.vtu",tree);
             write=elapsed(before);
         }
     }
@@ -207,7 +210,7 @@ int main(int argc,char** argv) {
         if (argc==2 && std::string_view(argv[1])=="--help") {
             std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] [--rebalance] | --device i) --surface file\n"
                        "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
-                       "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory | --repeat N]\n"
+                       "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
                        "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";
             return 0;

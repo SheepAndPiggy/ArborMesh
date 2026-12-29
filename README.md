@@ -194,6 +194,8 @@ python3 examples/pitch2d.py pitch --steps 64
 
 建网前可在 CPU 上单独检查 STL 或表面 VTU，不生成网格，也不修改文件。未压缩 VTU 可直接读取 ASCII、内嵌 Base64、附加 Base64 和附加原始二进制，支持大小端和 UInt32、UInt64 数据头。
 
+若 ParaView 打开三维 IBM 文件时显示 XML 解析错误或零单元，重新生成时可加 `--inline-vtu`。适用于完整静态网格、运动帧和多卡分片，文件通常更大。切片、分区诊断和 Full OverSet 不使用此选项。
+
 ParaView 保存 VTU 时可将 `Compressor Type` 设为 `ZLib`。如果提示需要 zlib，请安装 zlib 开发包后重新配置并编译，或另存为不压缩的 VTU。当前不支持 LZ4 和 LZMA。输入压缩选项不影响输出格式。
 
 ```bash
@@ -399,7 +401,7 @@ cmake --build build -j 2 --target arbormesh_multi3d
   --seed -1.9 -1.4 -.97 --periodic xz --out results/parallel
 ```
 
-在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。若单卡的 `owned` 远大于其他卡，可用 `--rebalance` 重试并比较每卡叶数、通信量及总时间。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格、尺寸场和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
+在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。若遇到 XML 读取问题，在生成分片时加 `--inline-vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。若单卡的 `owned` 远大于其他卡，可用 `--rebalance` 重试并比较每卡叶数、通信量及总时间。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格、尺寸场和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
 
 ## 三维近壁体网格预检
 

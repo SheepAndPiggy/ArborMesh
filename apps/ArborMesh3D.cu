@@ -168,6 +168,7 @@ struct Options {
     bool foundationVtu = false;
     overset::OverlapRepair repairOverlap=overset::OverlapRepair::None;
     bool donors = false;
+    bool inlineVtu = false;
     int level = -1;
     bool featureSizing = false;
     feature::SizeFieldOptions sizing;
@@ -218,6 +219,7 @@ struct Options {
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          ( --root dx dy dz | --root-count nx ny nz ) --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
+        "          [--inline-vtu]  inline Base64 for full IBM VTU files\n"
         "          Repeat --seed to retain separate static fluid components.\n"
         "          [--box x0 y0 z0 x1 y1 z1 L surface|volume] [--sphere cx cy cz r L surface|volume]\n"
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
@@ -472,6 +474,8 @@ Options parse(int argc, char** argv) {
             o.wallDistance = true;
         } else if (key == "--donors") {
             o.donors = true;
+        } else if (key == "--inline-vtu") {
+            o.inlineVtu = true;
         } else if (key == "--repair-overlap" || key == "--repair-overlap-local") {
             if (o.repairOverlap!=overset::OverlapRepair::None)
                 throw std::invalid_argument("select one OverSet repair policy");
@@ -545,6 +549,8 @@ Options parse(int argc, char** argv) {
         throw std::invalid_argument("overlap repair requires Full OverSet and DMH output");
     }
     if (o.blocks.empty() && oversetOptions) throw std::invalid_argument("extra levels require OverSet");
+    if (o.inlineVtu && (!o.blocks.empty() || !o.full || o.dmh || o.foundationVtu))
+        throw std::invalid_argument("--inline-vtu requires full IBM VTU output");
     if (!o.blocks.empty() && (o.feedback() || o.surfaceFrames || o.leafBudget))
         throw std::invalid_argument("distance bands, sampling and surface frames require IBM");
     if (o.leafBudget && !o.feedback())
@@ -921,7 +927,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             gpu::check(cudaGetLastError(),"sample moving size field");
         }
         const auto hostTargets = targets.download();
-        if (ibm) octree::writeVtu((dir/file).string(),ibm->tree(),hostTargets);
+        if (ibm && o.inlineVtu) octree::writeVtuInline((dir/file).string(),ibm->tree(),hostTargets);
+        else if (ibm) octree::writeVtu((dir/file).string(),ibm->tree(),hostTargets);
         else {
             bg = overlap->downloadBackground();
             posed = overlap->downloadBlocks();
@@ -1333,7 +1340,7 @@ int main(int argc, char** argv) {
         octree::VtuWriteStats full;
         double tFull = 0.0;
         if (o.full) {
-            full = octree::writeVtu(o.out + ".vtu", tree);
+            full = o.inlineVtu ? octree::writeVtuInline(o.out+".vtu",tree) : octree::writeVtu(o.out+".vtu",tree);
             tFull = lap(mark);
         }
         octree::VtuWriteStats slice;

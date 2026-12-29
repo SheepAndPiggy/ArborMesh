@@ -132,6 +132,9 @@ if(BUILD_TESTING)
     arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME inline_vtu_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/inline_vtu.py $<TARGET_FILE:arbormesh3d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/wall.vtu)
         add_test(NAME volume_interfaces_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/volume_interfaces.py $<TARGET_FILE:arbormesh3d>
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/near-wall.vtu)
