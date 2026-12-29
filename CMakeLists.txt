@@ -109,6 +109,9 @@ if(BUILD_TESTING)
     arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME check_surface_cli_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_surface.py $<TARGET_FILE:arbormesh3d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples/wall.vtu)
         add_test(NAME cut_faces2d_cli_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/cut_faces2d.py $<TARGET_FILE:arbormesh2d>)
         add_test(NAME seed_regions_test COMMAND ${Python3_EXECUTABLE} -B
@@ -188,6 +191,7 @@ if(BUILD_TESTING)
         quadtree_test:tests/QuadTreeTest.cu
         stl_reader_test:tests/StlReaderTest.cpp
         surface_mesh_test:tests/SurfaceMeshTest.cpp
+        surface_quality_test:tests/SurfaceQualityTest.cpp
         vtu_writer_test:tests/VtuWriterTest.cpp
         stl_writer_test:tests/StlWriterTest.cpp
         surface_data_test:tests/SurfaceDataTest.cu

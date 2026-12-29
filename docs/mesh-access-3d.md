@@ -285,6 +285,15 @@ void follow(surface::SurfaceMap3D& map, octree::IbmMotion3D& motion,
 
 [材料点回归](../tests/SurfaceMap3DTest.cu)覆盖独立运动、变形、跨流排序、重新绑定、标量和矢量映射及无效输入。开启 `BUILD_TESTING` 后，使用 `surface_map_bench wing.vtu` 可测量机翼的固定材料点映射。每面生成 1、4、32 或 240 组权重，最后一组将 16,384 个点放在同一面。各列为九批 GPU 计时的中位数，单位为微秒。另列出与串行双精度累加的最大绝对差、虚功误差。绑定单独计时，应用操作不包含最近查询、网格更新或文件读写。
 
+## 建网前检查物面
+
+包含 [SurfaceQuality.hpp](../include/SurfaceQuality.hpp)，调用 `mesh::inspectSurface(input.geometry)`，其中 input 为 `mesh::MeshIR`。检查只读主机上的三角形与坐标，复用读入时的拓扑。VTU 中不同编号的重合点仍分离，STL 采用读取器返回的顶点。输入编号越界或非有限坐标会抛出异常。按文件实际读入的三角形绕序计算，与用户另给的法向数组无关。
+
+- `valid()` 允许有开边的流形薄片。`closed()` 还要求没有开边。重复面按同一组三个顶点判断，方向不影响重复计数。退化三角形报告后不参与边和连通分量统计。
+- `components` 按共享边连接。检查会分别核对边的关联面数、共边两侧绕向，以及同一顶点的关联面能否绕该点连续走到。只共用一个顶点的两个闭壳会报告非流形顶点。顶点邻域判断可对照 [CGAL 的非流形顶点定义](https://doc.cgal.org/latest/PMP_Mesh_repair/group__PMP__combinatorial__repair__grp.html)。
+- `min_shape` 为最小的三角形形状指标，计算为 4√3 乘面积除以三边长平方和。正三角形为 1，退化为 0。细长但非退化的面由调用方按需判定。
+- 对通过闭合检查的输入，分别平移各壳体的参考原点后计算有符号体积。正负号分别计数，内腔可能需要负向壳体。即使总和为正也应核对各个壳体的方向。检查不判断三角形自交、壳体相互穿透、嵌套关系或求解所需的外法向。
+
 ## CUT 单元与物面三角形
 
 调用 [CutFaces3D](../include/CutFaces3D.hpp) 获取完整背景上的多对多接触表。只在显式构建时分配。传入同一时刻的 IBM 树及物面，树上的 `LeafSurface` 必须准确。静态物面可以传 `surface::TriangleView3D wall{data.view(), data.sortedTriangleIds().data()}`。运动可直接使用 `motion.surfaceView()`。无需网格分区或伪法向。

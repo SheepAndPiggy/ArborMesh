@@ -198,6 +198,14 @@ python3 examples/pitch2d.py pitch --steps 64
 
 ## 三维 IBM
 
+建网前可在 CPU 上单独检查 STL 或表面 VTU，不生成网格，也不修改文件。
+
+```bash
+./build/arbormesh3d --check-surface examples/wall.vtu --require-closed
+```
+
+开放薄片可省略 `--require-closed`。发现退化面、重复面、绕向冲突、非流形边或顶点时，命令返回非零退出码并列出首个问题的三角形编号及输入标签。若有开边，`first_boundary` 给出其中一个边界面。可以通过 `source_face_id` 回查拆三角之前的输入面。检查按读入后的顶点编号进行，不自动焊接、补洞或翻转物面。详见[检查范围与数值含义](docs/mesh-access-3d.md#建网前检查物面)。
+
 用 `--surface 文件.vtu` 读取表面网格，或用 `--stl 文件.stl` 读取 ASCII / 二进制 STL。计算有符号壁距时，使用闭合、法向一致且朝外的物面。
 
 ```bash

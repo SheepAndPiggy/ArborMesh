@@ -54,6 +54,7 @@
 #include "OutputPaths.hpp"
 #include "RootSpacing.hpp"
 #include "CheckBackground.hpp"
+#include "CheckSurface.hpp"
 #include "CutOutput3D.cuh"
 
 #include <cuda_runtime.h>
@@ -203,7 +204,8 @@ struct Options {
 [[noreturn]] void usage(const char* program, int status = 2) {
     std::fprintf(
         status == 0 ? stdout : stderr,
-        "usage: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
+        "usage: %s --check-surface file.stl|file.vtu [--require-closed]\n"
+        "   or: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
         "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
         "          or --overset-config blocks.json; --seed is mandatory for OverSet\n"
@@ -241,7 +243,7 @@ struct Options {
 #else
         "          Foundation export unavailable in this build.\n",
 #endif
-        program
+        program,program
     );
     std::exit(status);
 }
@@ -1124,6 +1126,10 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") usage(argv[0], 0);
+        if (argc>=2 && std::string(argv[1])=="--check-surface") {
+            if (argc!=3 && !(argc==4 && std::string(argv[3])=="--require-closed")) usage(argv[0]);
+            return mesh_io::checkSurface(argv[2],argc==4);
+        }
         const Options o = parse(argc, argv);
         if (o.periodic!=octree::PeriodicAxes::None && (o.dmh || o.foundationVtu || !o.dmhOut.empty()))
             std::cout<<"  Periodic partners are in the CSV. Foundation files retain separate domain patches.\n";
