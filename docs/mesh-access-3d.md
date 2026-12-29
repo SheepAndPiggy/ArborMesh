@@ -285,6 +285,26 @@ void follow(surface::SurfaceMap3D& map, octree::IbmMotion3D& motion,
 
 [材料点回归](../tests/SurfaceMap3DTest.cu)覆盖独立运动、变形、跨流排序、重新绑定、标量和矢量映射及无效输入。开启 `BUILD_TESTING` 后，使用 `surface_map_bench wing.vtu` 可测量机翼的固定材料点映射。每面生成 1、4、32 或 240 组权重，最后一组将 16,384 个点放在同一面。各列为九批 GPU 计时的中位数，单位为微秒。另列出与串行双精度累加的最大绝对差、虚功误差。绑定单独计时，应用操作不包含最近查询、网格更新或文件读写。
 
+## CUT 单元与物面三角形
+
+调用 [CutFaces3D](../include/CutFaces3D.hpp) 获取完整背景上的多对多接触表。只在显式构建时分配。传入同一时刻的 IBM 树及物面，树上的 `LeafSurface` 必须准确。静态物面可以传 `surface::TriangleView3D wall{data.view(), data.sortedTriangleIds().data()}`。运动可直接使用 `motion.surfaceView()`。无需网格分区或伪法向。
+
+```cpp
+#include <CutFaces3D.hpp>
+
+__global__ void areas(mesh3d::CutFaceView3D rows, octree::OcTreeDeviceView tree,
+                      surface::TriangleView3D wall, double* area) {
+    const auto i = std::uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+    if (i < rows.count) area[i] = rows.faces[i].measure(tree, wall).area;
+}
+```
+
+主机上保留 `mesh3d::CutFaces3D table`，调用 `auto rows = table.build(tree, wall, stream)`。结果在指定流上填充。无接触时 `rows.count` 为 0，跳过空核函数。设备上的 `[offsets[i], offsets[i+1])` 给出叶 i 的所有接触。偏移为 64 位，每个接触占 16 字节。条目中的 `triangle` 是当前 BVH 编号，`inputId` 是物体拼接后的原始三角编号，`bodyId` 是物体编号。用 `inputId` 查输入标签；不要假定行内按输入号排序。跨流使用需同步，物面或布局变化后重新构建。调用方必须在下一次构建或销毁前完成消费。
+
+接触包含闭盒的点和边。测量时将三角形限制到单元盒内，累加面积及一阶矩。恰好位于内部网格面的三角形只在该面的高坐标侧贡献面积，计算域最大端保留。零面积记录的形心无定义。面积使用世界长度单位的平方，未合并重复输入面，域外部分不计入。分片采用双精度，接近退化时只应按绝对误差解释。该接口不计算流体体积分数，也不指定求积或通量。
+
+参见 [GPU 直接对照](../tests/CutFaces3DTest.cu)和[命令行独立回读](../tests/sampling3d.py)。裁剪方法参考 [Sutherland 与 Hodgman 的逐平面裁剪](https://doi.org/10.1145/360767.360802)，遍历结构参考 [NVIDIA 的 GPU 树遍历示例](https://developer.nvidia.com/blog/thinking-parallel-part-ii-tree-traversal-gpu/)。
+
 ## 向 ParaView 输出物面和采样数据
 
 三维 IBM 命令会将输入物面的 `region_ids` 和 `source_face_ids` 分别写入物面 VTP 的单元数据和探针 VTP 的点数据。例如同一机翼的上表面、喷口和下表面可以取区域 10、20、30。对原始四边形只填一个区域号；两个子三角共享标签，`input_face_id` 仍分别编号。STL 和省略标签的 VTU 使用区域 0、文件内从 0 开始的原始面序号。自定义来源号允许重复，可用 `body_id` 区分不同物体。形变沿用参考物面的标签，探针跟踪当前命中面。等距时检查 `ambiguous`，未命中时两列填 0，务必先判断 `valid`。这些标签只描述几何归属，不自动指定物理条件或改变 DMH 边界编号。

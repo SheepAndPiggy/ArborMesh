@@ -1,5 +1,6 @@
 #pragma once
 
+#include "TriangleClip3D.cuh"
 #include <math_constants.h>
 #include <cfloat>
 
@@ -179,54 +180,14 @@ __device__ inline double triangleCandidate(const surface::TriangleD& tri, const 
     return triangleEnvelope(tri,h,gap,p,g);
 }
 
-struct SizedPoint {
-    double xyz[3], h;
-};
-
-// A linear interpolant attains its minimum at a vertex of the clipped
-// polygon. Sutherland-Hodgman adds at most one vertex per clipping plane.
+// A linear interpolant attains its minimum at a vertex of the clipped polygon.
 __device__ inline double clippedMinimum(const surface::TriangleD& tri, const double* h,
                                         const surface::BoxD& box, double gap) {
-    SizedPoint buffers[2][10];
-    for (int i = 0; i < 3; ++i) {
-        for (int k = 0; k < 3; ++k) {
-            buffers[0][i].xyz[k] = tri.v[i][k];
-        }
-        buffers[0][i].h = h[i];
-    }
-    int count = 3;
-    for (int side = 0; side < 6 && count; ++side) {
-        const int axis = side / 2;
-        const double limit = side % 2 ? box.hi[axis] : box.lo[axis];
-        auto* in = buffers[side % 2];
-        auto* out = buffers[1 - side % 2];
-        int next = 0;
-        for (int j = 0; j < count; ++j) {
-            const auto& a = in[(j + count - 1) % count];
-            const auto& b = in[j];
-            double da = a.xyz[axis] - limit, db = b.xyz[axis] - limit;
-            if (side % 2) {
-                da = -da;
-                db = -db;
-            }
-            if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
-                const double t = da / (da - db);
-                auto& q = out[next++];
-                for (int k = 0; k < 3; ++k) {
-                    q.xyz[k] = a.xyz[k] + t * (b.xyz[k] - a.xyz[k]);
-                }
-                q.xyz[axis] = limit;
-                q.h = a.h + t * (b.h - a.h);
-            }
-            if (db >= 0) {
-                out[next++] = b;
-            }
-        }
-        count = next;
-    }
+    surface::clip_detail::Vertex buffers[2][10];
+    const int count=surface::clip_detail::polygon(tri,box,buffers,h);
     // SAT already confirmed the intersection. At numerical tangency use
     // the conservative triangle lower bound if clipping lost the polygon.
-    if (count == 0) {
+    if (count <= 0) {
         return fmin(gap, fmin(h[0], fmin(h[1], h[2])));
     }
     for (int j = 0; j < count; ++j) {

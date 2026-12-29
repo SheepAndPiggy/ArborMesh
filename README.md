@@ -204,6 +204,17 @@ python3 examples/pitch2d.py pitch --steps 64
 | `--dat` | 需种子点。额外输出 Tecplot ASCII `FEBRICK` 体网格。 |
 | `--wall-distance` | 需种子点。与 `--parts` 或 `--dat` 配合保存顶点壁距。完整 VTU 和切片包含 `level`、`surface`，分区后还有 `zone`。 |
 | `--iso 数值` | 需 `--wall-distance`。提取该壁距等值面，结果非空时生成 `_iso.stl`。 |
+| `--cut-faces` | 为完整三维 IBM VTU 生成 `_cut_faces.csv`。每行记录一个单元与一个物面三角形的接触，含区域、来源面号、分片面积和形心。 |
+
+### 按区域查看 CUT 单元接触的物面
+
+```bash
+./build/arbormesh3d --surface examples/wall.vtu \
+  --domain -2 -2 -2 2 2 2 --root-count 4 4 4 --level 5 --seed -1.8 1.8 1.8 \
+  --surface-frames --cut-faces --check-background --out results/contacts
+```
+
+将 `results/contacts_cut_faces.csv` 的 `cell` 对应到 `contacts.vtu` 的单元序号，`input_face_id` 对应到 `contacts_surface.vtp` 的三角形序号，均从 0 开始。同一单元可有多个区域。按 `body_id` 和 `region_ids` 汇总 `area` 即得域内表面积，只有正面积行提供 `cx,cy,cz`。仅接触点、边或重合面另一侧的记录仍保留。动网格按保存帧读取 `frame_N_cut_faces.csv`。重跑请换前缀。该表不改变体单元形状。详见[设备接口和面积归属](docs/mesh-access-3d.md#cut-单元与物面三角形)。
 
 ## 三维 IBM 固定背景动网格
 

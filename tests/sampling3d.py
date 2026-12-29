@@ -2,6 +2,7 @@
 from pathlib import Path
 from xml.etree import ElementTree as ET
 import math
+import csv
 import struct
 import subprocess
 import sys
@@ -10,6 +11,39 @@ import tempfile
 from motion3d import frame
 from surface_output3d import read
 from deforming_motion import deform_wall
+
+
+def verify_contacts(mesh, wall):
+    # Compare with the full moving surface independently of triangle ordering.
+    grid = frame(mesh)
+    points = list(struct.iter_unpack('<ddd',grid[b'Points']))
+    cells = list(struct.iter_unpack('<8i',grid[b'connectivity']))
+    seen = set()
+    moments = [[0.]*4 for _ in wall['area']]
+    with mesh.with_name(mesh.stem+'_cut_faces.csv').open() as f:
+        for row in csv.DictReader(f):
+            i,j = int(row['cell']),int(row['input_face_id'])
+            assert (i,j) not in seen and grid[b'surface'][i]
+            seen.add((i,j))
+            for key in ('body_id','region_ids','source_face_ids'):
+                assert int(row[key]) == wall[key][j]
+            area = float(row['area'])
+            assert area >= 0
+            if not area:
+                assert not any(row[a] for a in ('cx','cy','cz'))
+                continue
+            moments[j][0] += area
+            for k,a in enumerate(('cx','cy','cz')):
+                x = float(row[a])
+                assert points[cells[i][0]][k]-1e-13 <= x <= points[cells[i][6]][k]+1e-13
+                moments[j][k+1] += x*area
+    assert {i for i,j in seen} == {i for i,hit in enumerate(grid[b'surface']) if hit}
+    for j,area in enumerate(wall['area']):
+        corners = [wall['Points'][i] for i in wall['connectivity'][3*j:3*j+3]]
+        assert abs(moments[j][0]-area)<2e-13
+        for k,axis in enumerate(zip(*corners)):
+            assert abs(moments[j][k+1]-area*sum(axis)/3)<2e-13
+    return seen
 
 
 def verify_samples(mesh, surface, samples):
@@ -35,6 +69,7 @@ def verify_samples(mesh, surface, samples):
             assert probes['max_edge'][i] == 2.**(1-levels[leaf])
         else:
             assert probes['target_status'][i] == 2
+    verify_contacts(mesh,wall)
     return wall, probes
 
 
@@ -54,7 +89,7 @@ def cli(app, examples, folder):
                        '3.5 0 0 4\n2.7 -.3 -.15 8\n')
     wall = examples/'wall.vtu'
     common = '--seed -2.8 1.8 1.8 --domain -3 -2 -2 3 2 2 --root 1 1 1 --level 5 --cut-layers 1'.split()
-    diagnostic = ['--sample-points', samples, '--surface-frames']
+    diagnostic = ['--sample-points', samples, '--surface-frames', '--cut-faces']
     band = '--distance-band .1 .28 5'.split()
     field = '--feature-size --gradation 1.6'.split()
 
@@ -90,6 +125,18 @@ def cli(app, examples, folder):
     _, labels = read(folder/'tagged_surface.vtp')
     assert labels['region_ids'] == [v for v in regions for _ in range(2)]
     assert labels['source_face_ids'] == [v for v in sources for _ in range(2)]
+    run('contacts', '--cut-faces')
+    contacts = verify_contacts(folder/'contacts.vtu',labels)
+    by_cell = {}
+    for i, j in contacts:
+        by_cell.setdefault(i,set()).add(labels['region_ids'][j])
+    assert max(map(len,by_cell.values())) >= 3
+    protected = (folder/'contacts_cut_faces.csv').read_bytes()
+    run('contacts','--cut-faces',ok=False)
+    assert (folder/'contacts_cut_faces.csv').read_bytes() == protected
+    run('compact','--cut-faces','--no-full','--parts',ok=False)
+    run('over','--cut-faces','--near-wall',examples/'near-wall.vtu',
+        '--near-wall-top',examples/'top.vtu',ok=False)
     run('probes-only', '--sample-points', pure)
     assert read(folder/'probes-only_samples.vtp')[1]['region_ids'] == [4]
     run('invalid-seed', '--seed', '.35', '.1', '.1', *diagnostic, ok=False)

@@ -54,6 +54,7 @@
 #include "OutputPaths.hpp"
 #include "RootSpacing.hpp"
 #include "CheckBackground.hpp"
+#include "CutOutput3D.cuh"
 
 #include <cuda_runtime.h>
 
@@ -173,6 +174,7 @@ struct Options {
     std::string medialPoints;
     std::string samplePoints;
     bool surfaceFrames = false;
+    bool cutFaces = false;
     bool checkBackground = false;
     unsigned leafBudget = 0;
     std::vector<octree::DistanceBand3D> bands;
@@ -224,6 +226,7 @@ struct Options {
         "          [--distance-band inside outside L] [--body-band bodyId inside outside L]\n"
         "          [--sample-points file]  x y z [level [maxEdge]] per row, world coordinates\n"
         "          [--leaf-budget N]  cap extra refinement, preserve the geometric layout on overflow\n"
+        "          [--cut-faces]  save IBM leaf/triangle contacts, labels, areas and centroids\n"
         "          [--surface-frames]  also save indexed surface, displacements and normals as VTP\n"
         "          [--motion poses.txt [--adaptive-motion] [--pivot x y z] [--axis x y z] [--export-every N]]\n"
         "          or --body-motion file: time then pivot xyz, axis xyz, degrees, translation xyz per body\n"
@@ -397,6 +400,8 @@ Options parse(int argc, char** argv) {
             o.samplePoints=argv[++i];
         } else if (key == "--surface-frames") {
             o.surfaceFrames=true;
+        } else if (key == "--cut-faces") {
+            o.cutFaces=true;
         } else if (key == "--leaf-budget") {
             need(1);
             const int n=integer();
@@ -536,6 +541,11 @@ Options parse(int argc, char** argv) {
     for (const auto& band:o.bands)
         if (band.body!=UINT32_MAX && band.body>o.extraWalls.size())
             throw std::invalid_argument("--body-band index exceeds the number of IBM surfaces");
+    if (o.cutFaces && (!o.blocks.empty() || !o.full || o.dmh || o.foundationVtu))
+        throw std::invalid_argument("--cut-faces requires full IBM VTU output");
+    if (o.cutFaces && !o.moving() &&
+        std::filesystem::exists(std::filesystem::symlink_status(o.out+"_cut_faces.csv")))
+        throw std::invalid_argument("CUT table already exists");
     if (o.surfaceFrames || !o.samplePoints.empty()) {
         namespace fs = std::filesystem;
         if (o.dmh || o.foundationVtu)
@@ -680,6 +690,7 @@ Options parse(int argc, char** argv) {
             outputs.emplace_back(o.out+"_near_wall.vtu");
         }
         if (o.donors) outputs.emplace_back(o.out+"_donors.csv");
+        if (o.cutFaces) outputs.emplace_back(o.out+"_cut_faces.csv");
         if (o.surfaceFrames) outputs.emplace_back(o.out+"_surface.vtp");
         if (!o.samplePoints.empty()) outputs.emplace_back(o.out+"_samples.vtp");
         if (o.periodic!=octree::PeriodicAxes::None) outputs.push_back(o.pairPath());
@@ -831,6 +842,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     if (!o.samplePoints.empty()) probes.emplace(dir/"samples.pvd");
     double updates = 0, exports = 0, dmhTime = 0, reads = 0, diagnostics = 0;
     motion_io::TopologyOutput3D topology;
+    motion_io::CutOutput3D contacts;
     double topologyTime=0,auditTime=0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
@@ -919,8 +931,9 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             }
             topologyTime+=lap(mark);
         }
-        if (o.feedback() || surfaces) {
+        if (o.feedback() || surfaces || o.cutFaces) {
             const auto wall=ibm->surfaceView(o.needNormals());
+            if (o.cutFaces) contacts.save(dir/(stem+"_cut_faces.csv"),ibm->deviceView(),wall,tags);
             if (o.feedback()) {
                 if (!sampling.refine || !o.adaptive)
                     sampling.requests.assess(ibm->deviceView(),grid.level,wall);
@@ -978,7 +991,8 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     if (o.checkBackground) row("background audit",auditTime);
     if (o.periodic!=octree::PeriodicAxes::None || o.leafMap)
         row("topology tables and CSV",topologyTime);
-    if (o.feedback() || surfaces) row("coverage and VTP exports", diagnostics);
+    if (o.feedback() || surfaces || o.cutFaces)
+        row(o.cutFaces ? "coverage and surface diagnostics" : "coverage and VTP exports",diagnostics);
     if (!o.dmhOut.empty()) row("motion DMH exports", dmhTime);
     if (!dmhFailure.empty()) throw std::runtime_error(dmhFailure);
     return 0;
@@ -1134,7 +1148,7 @@ int main(int argc, char** argv) {
             auto& tags=surfaceMesh.attributes;
             for (const auto& [path,vtu] : o.extraWalls) {
                 auto extra=vtu ? mesh::readVtu(path) : mesh::readStl(path);
-                if (o.surfaceFrames || !o.samplePoints.empty()) {
+                if (o.surfaceFrames || o.cutFaces || !o.samplePoints.empty()) {
                     const auto& a=extra.attributes;
                     tags.region_ids.insert(tags.region_ids.end(),a.region_ids.begin(),a.region_ids.end());
                     tags.source_face_ids.insert(tags.source_face_ids.end(),a.source_face_ids.begin(),a.source_face_ids.end());
@@ -1232,7 +1246,9 @@ int main(int argc, char** argv) {
                 zones = tree.classifyZonesFromSeeds(o.seeds);
                 tZones = lap(mark);
             }
-            if (o.surfaceFrames || !o.samplePoints.empty()) {
+            if (o.surfaceFrames || o.cutFaces || !o.samplePoints.empty()) {
+                if (o.cutFaces) motion_io::CutOutput3D{}.save(o.out+"_cut_faces.csv",tree.deviceView(),
+                                                             wall,surfaceMesh.attributes);
                 if (o.surfaceFrames)
                     surface::writeSurfaceVtp(o.out+"_surface.vtp",wall,surfaceMesh.geometry.positions,
                                              {},surfaceMesh.attributes);
@@ -1360,7 +1376,8 @@ int main(int argc, char** argv) {
                 std::to_string(zones.cutCount) + ", geom " + std::to_string(zones.geomCount) +
                 ", " + std::to_string(zones.componentCount) + " non-cut components");
         }
-        if (o.surfaceFrames || !o.samplePoints.empty()) row("surface and sample VTP",tSurfaceOutput);
+        if (o.surfaceFrames || o.cutFaces || !o.samplePoints.empty())
+            row(o.cutFaces ? "surface diagnostics" : "surface and sample VTP",tSurfaceOutput);
         if (o.full) {
             row("write full VTU", tFull,
                 std::to_string(full.cellCount) + " cells, " + std::to_string(full.pointCount) +
