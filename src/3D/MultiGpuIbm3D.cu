@@ -5,10 +5,9 @@
 #include "PartitionOps.hpp"
 #include "SplitClosure.hpp"
 #include "FieldRefinement.cuh"
-#include <thrust/copy.h>
+#include <thrust/scan.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
-#include <thrust/iterator/counting_iterator.h>
 #include <algorithm>
 #include <barrier>
 #include <chrono>
@@ -75,18 +74,47 @@ struct RestoreDevice {
     RestoreDevice() {check(cudaGetDevice(&previous),"current CUDA device");}
     ~RestoreDevice() {cudaSetDevice(previous);}
 };
-struct Export {
-    OcTreeDeviceView tree;
-    Range range;
-    bool outside=false;
-    __device__ bool operator()(unsigned i) const {return exportLeaf(tree,range,i,outside);}
-};
+// Keep the geometric predicate in its own kernel. Only word counts go
+// through a scan. Each warp writes one mask even in the final partial word.
+__global__ void selectBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,
+                               unsigned n,unsigned* masks,unsigned* counts) {
+    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
+    const bool selected=k<n && exportLeaf(t,range,input ? input[k].local : k,!input);
+    const auto mask=__ballot_sync(0xffffffffu,selected);
+    if (!(k&31) && k<n) {
+        masks[k/32]=mask;
+        counts[k/32]=__popc(mask);
+    }
+}
 
-__global__ void pack(OcTreeDeviceView t,const unsigned* ids,unsigned n,HaloLeaf3D* out) {
-    const auto k=blockIdx.x*blockDim.x+threadIdx.x;
+__global__ void scatterBoundary(OcTreeDeviceView t,const HaloLeaf3D* input,unsigned n,
+                                const unsigned* masks,const unsigned* prefix,HaloLeaf3D* out) {
+    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
     if (k>=n) return;
-    const auto i=ids[k];
-    out[k]={t.codes[i],i,t.levels[i],std::uint8_t(t.flags[i]&LeafSurface),0};
+    const auto word=k/32,bit=1u<<(k&31);
+    const auto mask=masks[word];
+    if (!(mask&bit)) return;
+    const auto i=(word ? prefix[word-1] : 0)+__popc(mask&(bit-1));
+    if (input) out[i]=input[k];
+    else out[i]={t.codes[k],k,t.levels[k],std::uint8_t(t.flags[k]&LeafSurface),0};
+}
+
+void compactBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,unsigned n,
+                     gpu::DeviceArray<unsigned>& scratch,gpu::DeviceArray<HaloLeaf3D>& out) {
+    const auto words=(n-1)/32+1;
+    scratch.resizeDiscard(2ull*words);
+    auto* masks=scratch.data();
+    auto* prefix=masks+words;
+    selectBoundary<<<blocks(n),threads>>>(t,range,input,n,masks,prefix);
+    check(cudaGetLastError(),"select partition boundary");
+    thrust::inclusive_scan(thrust::device,prefix,prefix+words,prefix);
+    unsigned count;
+    check(cudaMemcpy(&count,prefix+words-1,sizeof(count),cudaMemcpyDeviceToHost),"read boundary count");
+    out.resizeDiscard(count);
+    if (count) {
+        scatterBoundary<<<blocks(n),threads>>>(t,input,n,masks,prefix,out.data());
+        check(cudaGetLastError(),"pack partition boundary");
+    }
 }
 
 __global__ void markSplits(OcTreeDeviceView t,Range range,const HaloLeaf3D* remote,
@@ -495,30 +523,11 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     auto exportBoundary=[&](unsigned r,Part& p) {
         if (ranks==1) return;
         const auto t=p.tree.deviceView();
-        auto& ids=p.tree.front_;
-        ids.resizeDiscard(t.count);
-        auto first=thrust::make_counting_iterator(0u);
-        auto end=thrust::copy_if(thrust::device,first,first+t.count,ids.data(),
-                                 Export{t,plan.ranges[r],true});
-        const unsigned borderCount=end-ids.data();
-        if (!borderCount) throw std::logic_error("empty partition interface");
-        p.border.resizeDiscard(borderCount);
-        pack<<<blocks(borderCount),threads>>>(t,ids.data(),borderCount,p.border.data());
-        check(cudaGetLastError(),"pack partition interface");
-        // Re-filter just the compact boundary, not every local leaf for
-        // every possible peer. Edge-only neighbors may receive no data.
-        if (p.to.size()>1) {
-            p.bits.resizeDiscard(borderCount);
-            for (auto& [peer,channel]:p.to) {
-                const auto stop=thrust::copy_if(thrust::device,ids.data(),end,p.bits.data(),
-                                                Export{t,plan.ranges[peer]});
-                const unsigned n=stop-p.bits.data();
-                channel.send.resizeDiscard(n);
-                if (!n) continue;
-                pack<<<blocks(n),threads>>>(t,p.bits.data(),n,channel.send.data());
-                check(cudaGetLastError(),"pack peer leaves");
-            }
-        }
+        compactBoundary(t,plan.ranges[r],nullptr,t.count,p.bits,p.border);
+        if (p.border.empty()) throw std::logic_error("empty partition interface");
+        // A peer touching only an edge can have an empty send list.
+        if (p.to.size()>1) for (auto& [peer,channel]:p.to)
+            compactBoundary(t,plan.ranges[peer],p.border.data(),p.border.size(),p.bits,channel.send);
     };
 
     auto direct=[&] {
