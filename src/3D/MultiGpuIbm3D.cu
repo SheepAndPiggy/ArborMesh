@@ -903,7 +903,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         }
     });
     const auto reconcile=Clock::now();
-    const auto result=partition::stitch(g,plan.ranges,borders);
+    const auto result=partition::stitch(g,plan.ranges,borders,
+                                        [&](auto task){s.workers->run(std::move(task));});
     for (unsigned r=0;r<ranks;++r) {
         stats.hostInterfaceBytes+=borders[r].leaves.size()*(sizeof(HaloLeaf3D)+sizeof(unsigned))+
             result[r].ghosts.size()*sizeof(HaloLeaf3D)+s.offsets.size()*sizeof(std::uint64_t)+

@@ -280,7 +280,7 @@ struct BorderIndex {
 }
 
 std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> ranges,
-                           std::span<Border> border) {
+                           std::span<Border> border,const ForRanks& run) {
     if (ranges.size()!=border.size() || ranges.empty() || ranges.size()>UINT32_MAX)
         throw std::invalid_argument("invalid interface partition count");
     const unsigned ranks=ranges.size();
@@ -303,7 +303,8 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
         }
     }
     const auto mask=unitsPerRoot(grid)-1;
-    for (unsigned r=0;r<ranks;++r) {
+    // Each worker writes its own directed rows and reads immutable borders.
+    const auto match=[&](unsigned r) {
         const auto& a=border[r];
         auto& rows=result[r].faces;
         rows.reserve(a.leaves.size());
@@ -343,24 +344,12 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
                         throw std::invalid_argument("inconsistent partition fan");
                     const auto part=std::uint8_t(parts==4 ? q : 4);
                     rows.push_back({x.local,k,UINT32_MAX,std::uint8_t(d),part,home,wrap,peer});
-                    if (home && !((x.flags|y.flags)&LeafSurface))
-                        sets.join(index[r][i].component,index[peer][k].component);
                 }
             }
         }
-    }
-    for (const auto& [id,c]:sets.index)
-        if (sets.seeded[sets.root(c)]) result[id>>32].fluidLabels.push_back(unsigned(id));
-    for (unsigned r=0;r<ranks;++r) {
-        auto& b=border[r];
-        auto& labels=result[r].fluidLabels;
-        for (std::size_t i=0;i<b.leaves.size();++i) {
-            auto& leaf=b.leaves[i];
-            leaf.zone=leaf.flags&LeafSurface ? mesh::CUT_ZONE :
-                      sets.seeded[sets.root(index[r][i].component)] ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
-        }
-        std::sort(labels.begin(),labels.end());
-    }
+    };
+    if (run && ranks>1) run(match);
+    else for (unsigned r=0;r<ranks;++r) match(r);
     // Both sides are already in (local,direction,quadrant) order. The
     // non-owner has only one row in this direction, even on a hanging face.
     for (unsigned r=0;r<ranks;++r) {
@@ -376,10 +365,25 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
             if (j==peer.size() || peer[j].local!=local || peer[j].direction!=d || peer[j].peer!=r ||
                 peer[j].owner || peer[j].reverse!=UINT32_MAX || border[r].leaves[peer[j].ghost].local!=f.local)
                 throw std::logic_error("inconsistent cross-partition reverse index");
+            const auto here=peer[j].ghost;
+            if (!((border[r].leaves[here].flags|border[f.peer].leaves[f.ghost].flags)&LeafSurface))
+                sets.join(index[r][here].component,index[f.peer][f.ghost].component);
             f.reverse=j;
             peer[j].quadrant=f.quadrant;
             peer[j].reverse=i;
         }
+    }
+    for (const auto& [id,c]:sets.index)
+        if (sets.seeded[sets.root(c)]) result[id>>32].fluidLabels.push_back(unsigned(id));
+    for (unsigned r=0;r<ranks;++r) {
+        auto& b=border[r];
+        auto& labels=result[r].fluidLabels;
+        for (std::size_t i=0;i<b.leaves.size();++i) {
+            auto& leaf=b.leaves[i];
+            leaf.zone=leaf.flags&LeafSurface ? mesh::CUT_ZONE :
+                      sets.seeded[sets.root(index[r][i].component)] ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
+        }
+        std::sort(labels.begin(),labels.end());
     }
     for (unsigned r=0;r<ranks;++r) {
         auto& side=result[r];

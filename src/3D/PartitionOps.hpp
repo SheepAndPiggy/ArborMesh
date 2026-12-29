@@ -1,6 +1,7 @@
 #pragma once
 #include "Partition3D.hpp"
 #include <array>
+#include <functional>
 
 namespace octree::partition {
 
@@ -152,7 +153,8 @@ struct Stitch {
     std::vector<HaloLeaf3D> ghosts;
     std::vector<unsigned> fluidLabels;
 };
+using ForRanks=std::function<void(std::function<void(unsigned)>)>;
 std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> ranges,
-                           std::span<Border> border);
+                           std::span<Border> border,const ForRanks& run={});
 
 } // namespace octree::partition
