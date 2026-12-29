@@ -118,6 +118,8 @@ void addSetup(MultiGpuIbmStats& s,const MultiGpuIbmStats& b) {
     s.waves+=b.waves;
     s.changedRoots+=b.changedRoots;
     s.balanceVisits+=b.balanceVisits;
+    s.balanceWrites+=b.balanceWrites;
+    s.directBalance&=b.directBalance;
     s.classifiedLeaves+=b.classifiedLeaves;
 }
 } // namespace

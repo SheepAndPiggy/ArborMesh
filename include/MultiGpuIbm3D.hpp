@@ -33,7 +33,8 @@ struct MultiGpuIbmStats {
     bool held=false;
     // Local leaves processed across all ranks. Repeated balance waves
     // count separately. Assembly counts the pre-balance old/new splice.
-    std::uint64_t assembledLeaves=0,balanceVisits=0,classifiedLeaves=0;
+    std::uint64_t assembledLeaves=0,balanceVisits=0,classifiedLeaves=0,balanceWrites=0;
+    bool directBalance=false;
 };
 
 // IBM on two or more distinct CUDA devices. Each device owns contiguous

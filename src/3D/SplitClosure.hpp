@@ -133,4 +133,16 @@ struct Layout {
     }
 };
 
+struct Requests {
+    gpu::DeviceArray<MortonCode> keys,imports;
+    std::vector<unsigned> first;
+    unsigned rounds=0;
+    std::uint64_t visits=0;
+    bool ready=false;
+
+    void build(OcTreeDeviceView tree,unsigned roots,Level limit,std::span<const Range> ranks);
+    std::span<const MortonCode> merge(unsigned rank);
+};
+void emit(Layout layout,Output out);
+
 } // namespace octree::partition::closure

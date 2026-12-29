@@ -273,6 +273,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" roots="<<s.rootCount<<" reused_leaves="<<s.reusedLeaves
                  <<" relocated="<<s.relocatedLeaves<<" migrated="<<s.migratedLeaves
                  <<" assembled="<<s.assembledLeaves<<" balance_visits="<<s.balanceVisits
+                 <<" balance_writes="<<s.balanceWrites<<" direct="<<s.directBalance
                  <<" classified="<<s.classifiedLeaves<<" waves="<<s.waves
                  <<" roots_s="<<s.roots<<" lbvh_s="<<s.geometry<<" adjacency_s="<<s.adjacency
                  <<" host_merge_s="<<s.merge<<" halo_bytes="<<s.waveBytes
@@ -363,6 +364,8 @@ void run(const Options& o) {
              <<" refine_s="<<s.refine<<" balance_s="<<s.balance<<" adjacency_s="<<s.adjacency
              <<" classification_s="<<s.classification<<" exchange_s="<<s.exchange
              <<" host_merge_s="<<s.merge
+             <<" balance_visits="<<s.balanceVisits<<" balance_writes="<<s.balanceWrites
+             <<" direct="<<s.directBalance
              <<" prediction_s="<<s.prediction<<" predicted_before="<<s.predictedBefore
              <<" predicted_after="<<s.predictedAfter
              <<" waves="<<s.waves<<" halo_bytes="<<s.waveBytes<<" interface_host_bytes="<<s.hostInterfaceBytes

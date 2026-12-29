@@ -146,6 +146,10 @@ struct Test {
         const auto& stats=mesh->stats();
         std::cout<<"frame="<<stats.frame<<" regions="<<mesh->regionCount();
         check(mesh->regionCount()==(local ? 2u : 1u),"unexpected regional fallback");
+        if (!hold && !policy.sizing)
+            check(stats.directBalance && stats.balanceWrites<=stats.classifiedLeaves,
+                  "direct balance did not emit the layout in one pass");
+        if (policy.sizing) check(!stats.directBalance,"size field requires coupled balance");
         if (local) {
             for (unsigned r=0;r<devices.size();++r) {
                 const auto v=mesh->region(0).view(r);
@@ -188,20 +192,20 @@ struct Test {
     }
 };
 
-void run(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,bool large) {
+void run(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,Level level) {
     mesh::Geometry small=mesh::SurfaceMesh((dir/"moving.vtu").string()).geometry();
     mesh::Geometry far=mesh::SurfaceMesh((dir/(scale+".vtu")).string()).geometry();
     const mesh::Geometry* bodies[]={&small,&far};
     motion_io::VertexSequence frames(dir/"move.txt",bodies);
     Test t;
     t.policy.predict=true;
-    if (large) t.level=9;
+    if (level) t.level=level;
     for (unsigned i=0;i<=8;++i) {
         auto body=small;
         body.positions=frames.read(i,0,small);
-        t.step(devices,combine(body,far),true,false,!large || i==2);
+        t.step(devices,combine(body,far),true,false,!level || i==2);
     }
-    if (large) return;
+    if (level) return;
     auto wall=combine(small,far);
     t.step(devices,wall,true,true);
     auto invalid=wall;
@@ -266,13 +270,15 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
 
 int main(int argc,char** argv) {
     try {
-        check(argc==2 || argc==3,"usage: window_ibm_test input-directory [1m|10m|50m|100m]");
+        check(argc>=2 && argc<=4,"usage: window_ibm_test input-directory [scale [level]]");
         int n;
         gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
         check(n>0,"select idle GPUs with CUDA_VISIBLE_DEVICES");
         std::vector<int> devices(n);
         std::iota(devices.rbegin(),devices.rend(),0);
-        run(devices,argv[1],argc==3 ? argv[2] : "1m",argc==3);
+        const auto level=argc==4 ? std::stoi(argv[3]) : 9;
+        check(level>=5 && level<=12,"test level must be in [5,12]");
+        run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0);
         std::cout<<"window checks passed on "<<n<<" devices\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

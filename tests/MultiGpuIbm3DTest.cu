@@ -305,6 +305,8 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
     gpu::check(cudaGetDevice(&active),"check restored CUDA device");
     require(active==0 && result.rankCount()==ranks,"device mismatch");
     const auto& stats=result.stats();
+    require(stats.directBalance==!sized && (sized || stats.balanceWrites<=reference.codes.size()),
+            "unexpected balance path or multiple layout writes");
     require(stats.waveBytes && stats.hostInterfaceBytes && (!staged || !stats.peerCopy),"no exchange");
     require(stats.waveBytes==stats.peerBytes+stats.stagedBytes,"missing communication counts");
     require(stats.maxAfter<=stats.maxBefore && stats.migrationPeerBytes+stats.migrationStagedBytes==
