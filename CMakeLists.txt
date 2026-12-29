@@ -113,6 +113,9 @@ if(BUILD_TESTING)
         add_test(NAME root_counts_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/root_counts.py $<TARGET_FILE:arbormesh2d>
             $<TARGET_FILE:arbormesh3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples)
+        add_test(NAME background_quality_cli_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/background_quality.py $<TARGET_FILE:arbormesh2d>
+            $<TARGET_FILE:arbormesh3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples)
         arbormesh_executable(surface_output3d_test tests/SurfaceOutput3DTest.cpp)
         add_test(NAME surface_output3d_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/surface_output3d.py $<TARGET_FILE:surface_output3d_test>)
@@ -156,6 +159,7 @@ if(BUILD_TESTING)
     foreach(test_name
         mesh_access3d_test:tests/MeshAccess3DTest.cu
         face_patches3d_test:tests/FacePatches3DTest.cu
+        background_quality_test:tests/BackgroundQualityTest.cu
         periodic3d_test:tests/Periodic3DTest.cu
         periodic2d_test:tests/Periodic2DTest.cu
         leaf_map3d_test:tests/LeafMap3DTest.cu

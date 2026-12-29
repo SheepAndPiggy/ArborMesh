@@ -1,5 +1,6 @@
 #pragma once
 #include "AdaptiveMotion2D.hpp"
+#include "CheckBackground.hpp"
 #include <type_traits>
 
 #include <chrono>
@@ -40,7 +41,8 @@ std::vector<TimedPose> readMotion(const std::string& path, mesh2d::Vec2 pivot) {
 template<class Grid>
 void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
                const mesh2d::Geometry& wall, const mesh2d::OversetInput* blocks,
-               const std::filesystem::path& directory, bool distance, bool tecplot, unsigned exportEvery) {
+               const std::filesystem::path& directory, bool distance, bool tecplot, unsigned exportEvery,
+               bool checkBackground) {
     using namespace mesh2d;
     if (std::filesystem::exists(directory) && !std::filesystem::is_empty(directory))
         throw std::invalid_argument("Motion output must be a new or empty directory");
@@ -72,12 +74,18 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
     for (std::size_t i=0;i<poses.size();++i) {
         const auto& step = poses[i];
         const auto start = std::chrono::steady_clock::now();
-        if (exportEvery) {
-            grid.updateDevice(step.pose);
-            if (i%exportEvery && i+1<poses.size()) continue;
+        double diagnostics=0;
+        if (exportEvery || checkBackground) {
+            const auto frame=grid.updateDevice(step.pose);
+            if (checkBackground) {
+                const auto before=std::chrono::steady_clock::now();
+                mesh_io::checkBackground(frame.leaves,"frame_"+std::to_string(i));
+                diagnostics=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count();
+            }
+            if (exportEvery && i%exportEvery && i+1<poses.size()) continue;
         }
-        const auto& frame = exportEvery ? grid.download() : grid.update(step.pose);
-        const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+        const auto& frame = (exportEvery || checkBackground) ? grid.download() : grid.update(step.pose);
+        const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()-diagnostics;
         const auto name = "frame_"+std::to_string(i);
         const auto prefix = (directory/name).string();
         auto write = [&](const Mesh& mesh) {

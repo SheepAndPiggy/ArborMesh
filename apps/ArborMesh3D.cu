@@ -53,6 +53,7 @@
 #include "TopologyOutput3D.hpp"
 #include "OutputPaths.hpp"
 #include "RootSpacing.hpp"
+#include "CheckBackground.hpp"
 
 #include <cuda_runtime.h>
 
@@ -172,6 +173,7 @@ struct Options {
     std::string medialPoints;
     std::string samplePoints;
     bool surfaceFrames = false;
+    bool checkBackground = false;
     unsigned leafBudget = 0;
     std::vector<octree::DistanceBand3D> bands;
     bool feedback() const { return !samplePoints.empty() || !bands.empty(); }
@@ -215,6 +217,7 @@ struct Options {
         "          [--stable-contacts]  resolve equal radii by input face index (requires --feature-size)\n"
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
         "          [--periodic xyz]  select x, y, z or a combination; write periodic patch CSV\n"
+        "          [--check-background]  audit complete background coverage, edges and face balance\n"
         "          [--leaf-map]  write old/new background relationships between saved motion frames\n"
         "          IBM only, static or moving (fixed motion reports coverage only):\n"
         "          [--distance-band inside outside L] [--body-band bodyId inside outside L]\n"
@@ -300,6 +303,8 @@ Options parse(int argc, char** argv) {
             if (!o.deform.empty()) throw std::invalid_argument("select one deformation manifest");
             o.deform=argv[++i];
             if (o.deform.empty()) throw std::invalid_argument("empty --deform path");
+        } else if (key == "--check-background") {
+            o.checkBackground=true;
         } else if (key == "--periodic") {
             need(1);
             const std::string axes=argv[++i];
@@ -825,7 +830,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     if (!o.samplePoints.empty()) probes.emplace(dir/"samples.pvd");
     double updates = 0, exports = 0, dmhTime = 0, reads = 0, diagnostics = 0;
     motion_io::TopologyOutput3D topology;
-    double topologyTime=0;
+    double topologyTime=0,auditTime=0;
     std::string dmhFailure;
     std::size_t reused = 0, samples = 0, cells = 0;
     unsigned maxIterations=0;
@@ -874,6 +879,11 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         }
         gpu::check(cudaDeviceSynchronize(), "complete motion frame");
         updates += lap(mark);
+        if (o.checkBackground) {
+            mesh_io::checkBackground(ibm ? ibm->deviceView() : overlap->deviceView().tree,
+                                     "frame_"+std::to_string(i));
+            auditTime+=lap(mark);
+        }
         if (i % o.exportEvery && i+1 != times.size()) return;
         const auto stem = "frame_" + std::to_string(i);
         const auto file = stem + ".vtu";
@@ -964,6 +974,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
         std::to_string(times.size())+" frames, "+std::to_string(cells)+" cells in last frame");
     if (samples) std::cout << "  reused donor samples: " << reused << " / " << samples << '\n';
     row("motion VTU and diagnostics", exports);
+    if (o.checkBackground) row("background audit",auditTime);
     if (o.periodic!=octree::PeriodicAxes::None || o.leafMap)
         row("topology tables and CSV",topologyTime);
     if (o.feedback() || surfaces) row("coverage and VTP exports", diagnostics);
@@ -1027,6 +1038,10 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     row("  zone classification", times.zones, std::to_string(times.partitions) + " passes");
     row("  near-wall coverage", times.coverage, std::to_string(times.covered) + " extra holes");
     row("  background compaction", times.compact);
+    if (o.checkBackground) {
+        mesh_io::checkBackground(tree.deviceView(),"static");
+        row("background audit",lap(mark));
+    }
     const auto top = std::count_if(bg.topBlock.begin(), bg.topBlock.end(), [](auto id) { return id != 0; });
     std::cout << "  background: outer " << bg.mesh.cellCount()-top << ", top " << top
               << ", embedded " << bg.embedded << ", cut " << bg.cut << ", solid " << bg.solid
@@ -1203,6 +1218,10 @@ int main(int argc, char** argv) {
                 sampling.report("static");
             }
             if (o.feedback() || o.surfaceFrames) tRequests=lap(mark);
+            if (o.checkBackground) {
+                mesh_io::checkBackground(tree.deviceView(),"static");
+                row("background audit",lap(mark));
+            }
             if (!o.medialPoints.empty()) {
                 exportMedialPoints(o.medialPoints, *field, o.sizing.layersPerGap);
                 tMedialPoints = lap(mark);

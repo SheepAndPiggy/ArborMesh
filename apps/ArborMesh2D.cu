@@ -23,6 +23,7 @@ struct Options {
     std::vector<std::string> blocks;
     std::string motion;
     bool adaptiveMotion = false;
+    bool checkBackground = false;
     unsigned exportEvery = 0;
     std::optional<mesh2d::Vec2> pivot;
     quadtree::Domain domain;
@@ -38,6 +39,7 @@ void usage() {
     std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
                  "  (--root dx dy | --root-count nx ny) --level L --seed x y --out prefix\n"
                  "  [--periodic x|y|xy]  pair translational edges in prefix_periodic.csv\n"
+                 "  [--check-background]  audit complete background coverage, edges and balance\n"
                  "  [--export-every N]  with --motion, export every N steps plus the first and last frames\n"
                  "  [--adaptive-motion]  locally refine/coarsen with --motion; reuse validated OverSet donors\n"
                  "  [--motion poses.txt --pivot x y]  rigid frames: time degrees dx dy; --out is a directory\n"
@@ -89,6 +91,7 @@ Options parse(int argc, char** argv) {
     while (index < argc) {
         const auto option = token();
         if (option == "--geometry") o.geometry = token();
+        else if (option == "--check-background") o.checkBackground=true;
         else if (option == "--periodic") {
             const auto axes=token();
             if (axes.empty()) throw std::invalid_argument("Empty --periodic axes");
@@ -229,7 +232,8 @@ int main(int argc, char** argv) {
             const auto run = options.adaptiveMotion ? runMotion<mesh2d::AdaptiveMotion2D> : runMotion<mesh2d::FixedMotion2D>;
             run({options.domain,options.root,options.seed,options.level,{},options.cutLayers,options.periodic},
                       readMotion(options.motion,options.pivot.value_or(mesh2d::Vec2{})),
-                      geometry,blocks.get(),options.output,options.distance,options.tecplot,options.exportEvery);
+                      geometry,blocks.get(),options.output,options.distance,options.tecplot,options.exportEvery,
+                      options.checkBackground);
             return 0;
         }
         const auto readEnd = std::chrono::steady_clock::now();
@@ -250,6 +254,7 @@ int main(int argc, char** argv) {
             tree.refineToSurface(top, options.level);
             if (!options.regions.empty()) tree.refineRegions(top, options.regions);
             tree.refineCutLayers(top, options.cutLayers);
+            if (options.checkBackground) mesh_io::checkBackground(tree.deviceView(),"static");
             tree.classifyZones(options.seed);
             auto result = mesh2d::assembleOverset(*blocks, tree);
             if (options.periodic!=quadtree::PeriodicAxes::None)
@@ -266,6 +271,7 @@ int main(int argc, char** argv) {
         if (!options.feature) tree.refineToSurface(surface, options.level);
         if (!options.regions.empty()) tree.refineRegions(surface, options.regions);
         tree.refineCutLayers(surface, options.cutLayers);
+        if (options.checkBackground) mesh_io::checkBackground(tree.deviceView(),"static");
         const auto stats = tree.classifyZones(options.seed);
         const auto refineEnd = std::chrono::steady_clock::now();
         auto mesh = mesh2d::makeMesh(tree);
