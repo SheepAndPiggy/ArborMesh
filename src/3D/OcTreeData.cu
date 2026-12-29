@@ -579,7 +579,7 @@ void OcTreeData::buildOversetGrid(const Domain& domain, const mesh::Vec3d& baseS
     buildGrid(domain, baseSize, true, axes);
 }
 
-void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset, PeriodicAxes axes) {
+GridGeometry OcTreeData::describeGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset, PeriodicAxes axes) {
     if (unsigned(axes)>7) throw std::invalid_argument("invalid periodic axes");
     const double lo[3] = {domain.min.x, domain.min.y, domain.min.z};
     const double hi[3] = {domain.max.x, domain.max.y, domain.max.z};
@@ -634,9 +634,12 @@ void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bo
     for (int a = 0; a < 3; ++a) {
         grid.unitCount[a] = grid.rootCount[a] * unitsPerRoot(grid);
     }
-    grid_ = grid;
+    return grid;
+}
 
-    const auto n = static_cast<std::uint32_t>(rootTotal);
+void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bool overset, PeriodicAxes axes) {
+    grid_=describeGrid(domain,baseSize,overset,axes);
+    const auto n=grid_.rootCount[0]*grid_.rootCount[1]*grid_.rootCount[2];
     codes_.resizeDiscard(n);
     levels_.resizeDiscard(n);
     flags_.resizeDiscard(n);

@@ -1,0 +1,195 @@
+// Opt-in static IBM generator and matched one-device timing baseline.
+#include "DualIbm3D.hpp"
+#include "OcTreeVtuWriter.hpp"
+#include "RootSpacing.hpp"
+#include "SurfaceMesh.hpp"
+#include <charconv>
+#include <chrono>
+#include <iostream>
+#include <optional>
+#include <string_view>
+#include <sys/resource.h>
+
+#ifdef ARBORMESH_TRACE_ALLOCATIONS
+#include <mutex>
+#include <unordered_map>
+namespace {
+struct Memory {std::size_t live=0,peak=0,calls=0;};
+std::mutex lock;
+std::unordered_map<int,Memory> usage;
+std::unordered_map<void*,std::pair<int,std::size_t>> allocations;
+}
+extern "C" cudaError_t __real_cudaMalloc(void**,std::size_t);
+extern "C" cudaError_t __real_cudaFree(void*);
+extern "C" cudaError_t __wrap_cudaMalloc(void** p,std::size_t bytes) {
+    const auto result=__real_cudaMalloc(p,bytes);
+    if (result==cudaSuccess && bytes) {
+        int device;
+        if (cudaGetDevice(&device)!=cudaSuccess) return result;
+        std::lock_guard guard(lock);
+        allocations[*p]={device,bytes};
+        auto& info=usage[device];
+        ++info.calls;
+        info.live+=bytes;
+        info.peak=std::max(info.live,info.peak);
+    }
+    return result;
+}
+extern "C" cudaError_t __wrap_cudaFree(void* p) {
+    std::lock_guard guard(lock);
+    const auto result=__real_cudaFree(p);
+    if (result==cudaSuccess && p) {
+        if (auto it=allocations.find(p);it!=allocations.end()) {
+            usage[it->second.first].live-=it->second.second;
+            allocations.erase(it);
+        }
+    }
+    return result;
+}
+#endif
+
+namespace {
+using Clock=std::chrono::steady_clock;
+double elapsed(Clock::time_point start) {
+    return std::chrono::duration<double>(Clock::now()-start).count();
+}
+struct Options {
+    std::array<int,2> devices{-1,-1};
+    std::string surface,out;
+    octree::Domain domain{};
+    unsigned roots[3]{};
+    unsigned level=0;
+    std::vector<mesh::Vec3d> seeds;
+    unsigned axes=0;
+    bool stage=false;
+};
+
+Options parse(int argc,char** argv) {
+    Options o;
+    int i=0;
+    auto next=[&]() -> std::string_view {
+        if (++i==argc) throw std::invalid_argument("missing option value");
+        return argv[i];
+    };
+    auto number=[&](auto& value) {
+        const auto s=next();
+        const auto end=s.data()+s.size();
+        const auto result=std::from_chars(s.data(),end,value);
+        if (result.ec!=std::errc() || result.ptr!=end || !std::isfinite(value))
+            throw std::invalid_argument("invalid value "+std::string(s));
+    };
+    auto point=[&](mesh::Vec3d& p) {number(p.x);number(p.y);number(p.z);};
+    while (++i<argc) {
+        const std::string_view key=argv[i];
+        if (key=="--devices" || key=="--device") {
+            if (o.devices[0]!=-1) throw std::invalid_argument("select devices only once");
+            number(o.devices[0]);
+            if (key=="--devices") {
+                number(o.devices[1]);
+                if (o.devices[1]<0 || o.devices[0]==o.devices[1])
+                    throw std::invalid_argument("two distinct devices required");
+            }
+        } else if (key=="--surface") o.surface=next();
+        else if (key=="--domain") {point(o.domain.min);point(o.domain.max);}
+        else if (key=="--root-count") {for (auto& count:o.roots) number(count);}
+        else if (key=="--level") number(o.level);
+        else if (key=="--seed") point(o.seeds.emplace_back());
+        else if (key=="--out") o.out=next();
+        else if (key=="--host-staging") o.stage=true;
+        else if (key=="--periodic") {
+            for (auto c:next()) {
+                if (c<'x' || c>'z' || (o.axes&(1u<<(c-'x')))) throw std::invalid_argument("invalid periodic axes");
+                o.axes|=1u<<(c-'x');
+            }
+        } else throw std::invalid_argument("unknown option "+std::string(key));
+    }
+    if (o.devices[0]<0 || o.surface.empty() || !o.level || o.level>22 || o.seeds.empty() ||
+        (o.stage && o.devices[1]<0)) throw std::invalid_argument("invalid static IBM options, see --help");
+    if (!o.out.empty() && std::filesystem::exists(o.out))
+        throw std::invalid_argument("use a new output directory");
+    return o;
+}
+
+void run(const Options& o) {
+    const auto a=o.domain.min,b=o.domain.max;
+    const mesh::Vec3d size{mesh::rootSpacing(b.x-a.x,o.roots[0]),mesh::rootSpacing(b.y-a.y,o.roots[1]),
+                          mesh::rootSpacing(b.z-a.z,o.roots[2])};
+    const auto axes=octree::PeriodicAxes(o.axes);
+    const auto start=Clock::now();
+    const mesh::SurfaceMesh surface(o.surface);
+    const auto read=elapsed(start);
+    const auto build=Clock::now();
+    octree::DualIbmStats s;
+    double write=0;
+    std::uint64_t count=0;
+    if (o.devices[1]>=0) {
+        octree::DualIbm3D result(o.devices,o.domain,size,surface.geometry(),o.level,o.seeds,axes,o.stage);
+        s=result.stats();
+        for (unsigned r=0;r<2;++r) {
+            auto v=result.view(r);
+            count+=v.count;
+            std::cout<<"rank="<<r<<" device="<<result.device(r)<<" base="<<v.base<<" owned="<<v.count
+                     <<" ghosts="<<v.ghostCount<<" interface_patches="<<v.faceCount<<'\n';
+        }
+        if (!o.out.empty()) {
+            auto before=Clock::now();
+            result.write(o.out);
+            write=elapsed(before);
+        }
+    } else {
+        gpu::check(cudaSetDevice(o.devices[0]),"select reference device");
+        octree::OcTreeData tree(o.domain,size,axes);
+        s.roots=elapsed(build);
+        auto before=Clock::now();
+        {
+            surface::SurfaceData geometry;
+            geometry.build(surface.geometry(),{},false);
+            gpu::check(cudaDeviceSynchronize(),"finish reference LBVH");
+            s.geometry=elapsed(before);
+            before=Clock::now();
+            tree.refineToSurface(geometry,o.level);
+        }
+        s.refine=elapsed(before);
+        before=Clock::now();
+        tree.balance();
+        s.balance=elapsed(before);
+        before=Clock::now();
+        tree.classifyZonesFromSeeds(o.seeds);
+        s.classification=elapsed(before);
+        s.total=elapsed(build);
+        count=tree.leafCount();
+        if (!o.out.empty()) {
+            before=Clock::now();
+            if (!std::filesystem::create_directory(o.out)) throw std::runtime_error("output directory exists");
+            octree::writeVtu(o.out+"/mesh.vtu",tree);
+            write=elapsed(before);
+        }
+    }
+    const auto total=elapsed(start);
+    rusage rss{};
+    getrusage(RUSAGE_SELF,&rss);
+    std::cout<<"leaves="<<count<<" read_s="<<read<<" roots_s="<<s.roots<<" lbvh_s="<<s.geometry
+             <<" refine_s="<<s.refine<<" balance_s="<<s.balance<<" adjacency_s="<<s.adjacency
+             <<" classification_s="<<s.classification<<" exchange_s="<<s.exchange
+             <<" waves="<<s.waves<<" halo_bytes="<<s.waveBytes<<" interface_host_bytes="<<s.hostInterfaceBytes
+             <<" transport="<<(o.devices[1]<0 ? "none" : s.peerCopy ? "peer-api" : "host")
+             <<" build_s="<<s.total<<" write_s="<<write<<" total_s="<<total<<" rss_kib="<<rss.ru_maxrss<<'\n';
+#ifdef ARBORMESH_TRACE_ALLOCATIONS
+    for (auto [device,info]:usage)
+        std::cout<<"device="<<device<<" explicit_peak_bytes="<<info.peak<<" allocation_calls="<<info.calls<<'\n';
+#endif
+}
+}
+
+int main(int argc,char** argv) {
+    try {
+        if (argc==2 && std::string_view(argv[1])=="--help") {
+            std::cout<<"arbormesh_dual3d (--devices i j [--host-staging] | --device i) --surface file\n"
+                       "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
+                       "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory]\n"
+                       "  Without --out report timings only. Dual mode requires at least two roots.\n";
+            return 0;
+        }
+        run(parse(argc,argv));
+    } catch (const std::exception& e) {std::cerr<<e.what()<<'\n'; return 1;}
+}

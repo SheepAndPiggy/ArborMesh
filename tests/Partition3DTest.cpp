@@ -167,7 +167,7 @@ void verify(unsigned axes,unsigned nx,unsigned ny,unsigned nz,bool uniform=false
         for (unsigned r=0;r<2;++r)
             for (const auto& leaf:border[r].leaves)
                 border[r].labels.push_back(local.get(r*base+leaf.local)-r*base);
-        border[0].seeds={local.get(0)};
+        border[0].seeds.push_back(local.get(0));
         const auto merged=stitch(g,roots.ranges,border);
         PartitionView3D views[2];
         for (unsigned r=0;r<2;++r) {
