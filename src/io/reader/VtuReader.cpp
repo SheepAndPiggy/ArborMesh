@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1041,6 +1042,89 @@ struct TriangleRecord {
     std::size_t originalCellIndex = 0;
 };
 
+// Reserve both original perimeter edges and fixed fan diagonals of polygons.
+// Other entries point to the first triangle in an explicit VTK_QUAD pair.
+using EdgeUse=std::pair<std::uint64_t,std::uint64_t>;
+constexpr auto perimeter=UINT64_MAX,polygonFan=UINT64_MAX-1;
+
+std::uint64_t edgeKey(VertexID a,VertexID b) {
+    return (std::uint64_t(std::min(a,b))<<32)|std::max(a,b);
+}
+
+// Six times the volume enclosed between a quad's two triangulations.
+// Work relative to the first point so a global translation does not
+// dominate the scalar triple product.
+long double splitChange(Vec3d a,Vec3d b,Vec3d c,Vec3d d) {
+    const auto diff=[&](Vec3d p) {
+        return std::array<long double,3>{static_cast<long double>(p.x)-a.x,
+            static_cast<long double>(p.y)-a.y,static_cast<long double>(p.z)-a.z};
+    };
+    const auto x=diff(b),y=diff(c),z=diff(d);
+    return std::abs(x[0]*(y[1]*z[2]-y[2]*z[1])+x[1]*(y[2]*z[0]-y[0]*z[2])+
+                    x[2]*(y[0]*z[1]-y[1]*z[0]));
+}
+
+void checkDiagonals(std::vector<EdgeUse>& edges,std::vector<TriangleRecord>& faces,
+                    const std::vector<Vec3d>& points,QuadSplit split,QuadSplitReport& report,
+                    const std::string& path) {
+    std::sort(edges.begin(),edges.end());
+    std::unordered_set<std::uint64_t> claimed;
+    for (std::size_t i=0,j;i<edges.size();i=j) {
+        j=i+1;
+        while (j<edges.size() && edges[j].first==edges[i].first) ++j;
+        auto end=i;
+        while (end<j && edges[end].second<polygonFan) ++end;
+        if (j-i>2 && edges[j-3].second==perimeter) ++report.nonManifoldInputEdges;
+        if (end==i || j-i==1) continue;
+        ++report.diagonalConflicts;
+        if (split==QuadSplit::First) continue;
+
+        // Keep at most one original diagonal. Never move a disjoint quad
+        // or steal an existing edge to unblock another choice.
+        std::size_t keep=end;
+        std::size_t mostWarped=i;
+        long double largest=-1;
+        std::unordered_set<std::uint64_t> alternatives;
+        for (auto k=i;k<end;++k) {
+            const auto f=edges[k].second;
+            const auto [a,b,c]=faces[f].vertices;
+            const auto d=faces[f+1].vertices[2];
+            const auto alt=edgeKey(b,d);
+            if (!alternatives.insert(alt).second)
+                fail(path,"duplicate quad connectivity at input cell "+std::to_string(faces[f].originalCellIndex));
+            const auto it=std::lower_bound(edges.begin(),edges.end(),EdgeUse{alt,0});
+            const auto u=triangleNormal(points[b],points[c],points[d]);
+            const auto v=triangleNormal(points[b],points[d],points[a]);
+            if ((it!=edges.end() && it->first==alt) || claimed.contains(alt) ||
+                !(u.x*v.x+u.y*v.y+u.z*v.z>0)) {
+                if (end!=j || keep!=end)
+                    fail(path,"no free, consistently oriented alternate diagonal at input cell "+
+                         std::to_string(faces[f].originalCellIndex));
+                keep=k;
+            }
+            const auto change=splitChange(points[a],points[b],points[c],points[d]);
+            if (change>largest) {largest=change; mostWarped=k;}
+        }
+        // If no choice is forced, keep the split with the largest change.
+        // Input order breaks ties without using potentially repeated labels.
+        if (end==j && keep==end) keep=mostWarped;
+        for (auto k=i;k<end;++k) if (k!=keep) {
+            const auto f=edges[k].second;
+            auto& first=faces[f];
+            auto& second=faces[f+1];
+            const auto rotate=[](auto& left,auto& right) {
+                const auto a=left[0],b=left[1],c=left[2],d=right[2];
+                left={b,c,d};
+                right={b,d,a};
+            };
+            claimed.insert(edgeKey(first.vertices[1],second.vertices[2]));
+            rotate(first.vertices,second.vertices);
+            rotate(first.localVertexIndices,second.localVertexIndices);
+            ++report.rotatedQuads;
+        }
+    }
+}
+
 std::optional<std::uint64_t> optionalCountAttribute(
     const XmlNode& node,
     std::string_view name
@@ -1200,7 +1284,9 @@ void appendPiece(
     bool unstructured,
     ParseContext& context,
     MeshIR& result,
-    std::uint64_t& nextSourceFaceId
+    std::uint64_t& nextSourceFaceId,
+    QuadSplit split,
+    QuadSplitReport* report
 ) {
     const std::size_t vertexOffset = result.geometry.positions.size();
     auto [connectivity, parsedOffsets, types] =
@@ -1319,6 +1405,7 @@ void appendPiece(
     }
 
     std::vector<TriangleRecord> localTriangles;
+    std::vector<EdgeUse> edges;
     for (std::size_t cell = 0; cell < localCellCount; ++cell) {
         const std::uint64_t begin = parsedOffsets[cell];
         const std::uint64_t end = parsedOffsets[cell + 1];
@@ -1334,6 +1421,7 @@ void appendPiece(
             );
         }
 
+        bool quad=false;
         if (!types.floatingValues.empty() || !types.signedValues.empty() ||
             !types.unsignedValues.empty()) {
             const std::uint64_t cellType = valueAsUnsigned(
@@ -1349,6 +1437,7 @@ void appendPiece(
                 fail(context.path, "VTK_QUAD cell does not have 4 vertices");
             }
             if (cellType == 9) {
+                quad=true;
                 result.metadata.quad_starts.push_back(result.geometry.triangles.size() + localTriangles.size());
             }
             if (cellType != 5 && cellType != 7 && cellType != 9) {
@@ -1377,6 +1466,13 @@ void appendPiece(
             localIndices.push_back(static_cast<std::size_t>(localVertex));
         }
 
+        if (report) {
+            for (std::size_t k=0;k<localIndices.size();++k)
+                edges.emplace_back(edgeKey(localIndices[k],localIndices[(k+1)%localIndices.size()]),perimeter);
+            if (quad) edges.emplace_back(edgeKey(localIndices[0],localIndices[2]),localTriangles.size());
+            else for (std::size_t k=2;k+1<localIndices.size();++k)
+                edges.emplace_back(edgeKey(localIndices[0],localIndices[k]),polygonFan);
+        }
         for (std::size_t index = 1; index + 1 < localIndices.size(); ++index) {
             TriangleRecord triangle;
             triangle.localVertexIndices = {
@@ -1394,6 +1490,7 @@ void appendPiece(
         }
     }
 
+    if (report) checkDiagonals(edges,localTriangles,result.geometry.positions,split,*report,context.path);
     result.geometry.triangles.reserve(
         result.geometry.triangles.size() + localTriangles.size()
     );
@@ -1672,6 +1769,10 @@ ParseContext readHeader(const std::string& path, const XmlParser& parser, const 
 }  // namespace
 
 MeshIR readVtu(const std::string& path) {
+    return readVtu(path,QuadSplit::First);
+}
+
+MeshIR readVtu(const std::string& path,QuadSplit split,QuadSplitReport* report) {
     const std::string contents = readTextFile(path, path);
     XmlParser parser(contents, path);
     const XmlNode root = parser.parseDocument();
@@ -1682,6 +1783,7 @@ MeshIR readVtu(const std::string& path) {
     const XmlNode& dataset = unstructured ? *unstructuredData : *polyData;
 
     MeshIR result;
+    QuadSplitReport summary;
     result.metadata.source_file = path;
     std::uint64_t nextSourceFaceId = 0;
     std::size_t pieceCount = 0;
@@ -1695,7 +1797,9 @@ MeshIR readVtu(const std::string& path) {
             unstructured,
             context,
             result,
-            nextSourceFaceId
+            nextSourceFaceId,
+            split,
+            report || split!=QuadSplit::First ? &summary : nullptr
         );
         ++pieceCount;
     }
@@ -1736,6 +1840,7 @@ MeshIR readVtu(const std::string& path) {
         result.metadata.source_format = "VTU ASCII";
     }
 
+    if (report) *report=summary;
     return result;
 }
 

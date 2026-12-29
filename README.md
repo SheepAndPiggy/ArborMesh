@@ -206,6 +206,14 @@ python3 examples/pitch2d.py pitch --steps 64
 
 开放薄片可省略 `--require-closed`。发现退化面、重复面、绕向冲突、非流形边或顶点时，命令返回非零退出码并列出首个问题的三角形编号及输入标签。若有开边，`first_boundary` 给出其中一个边界面。可以通过 `source_face_id` 回查拆三角之前的输入面。检查按读入后的顶点编号进行，不自动焊接、补洞或翻转物面。详见[检查范围与数值含义](docs/mesh-access-3d.md#建网前检查物面)。
 
+带 VTK_QUAD 的表面另报原始边连接超过两个面的数量 `original_nonmanifold_edges` 和拆分对角线冲突数量 `diagonal_conflicts`。若出现后者，可以先在检查命令中试用 `--resolve-quad-diagonals`。
+
+```bash
+./build/arbormesh3d --check-surface examples/quad_seam.vtu --resolve-quad-diagonals --require-closed
+```
+
+用 `rotated_quads` 确认更换了多少条对角线。确认后在三维建网命令中加同一个选项，作用于物面和显式 Top。用同一物面导出壁距时也可在 `arbormesh_dmh_dat` 命令末尾加此选项。默认仍从第一个顶点拆分。非平面四边形可能改变局部形状和挖洞结果，需复核连接与面积。此选项不能消除原始的非流形边。
+
 用 `--surface 文件.vtu` 读取表面网格，或用 `--stl 文件.stl` 读取 ASCII / 二进制 STL。计算有符号壁距时，使用闭合、法向一致且朝外的物面。
 
 ```bash

@@ -294,6 +294,14 @@ void follow(surface::SurfaceMap3D& map, octree::IbmMotion3D& motion,
 - `min_shape` 为最小的三角形形状指标，计算为 4√3 乘面积除以三边长平方和。正三角形为 1，退化为 0。细长但非退化的面由调用方按需判定。
 - 对通过闭合检查的输入，分别平移各壳体的参考原点后计算有符号体积。正负号分别计数，内腔可能需要负向壳体。即使总和为正也应核对各个壳体的方向。检查不判断三角形自交、壳体相互穿透、嵌套关系或求解所需的外法向。
 
+### 四边形对角线冲突
+
+用 `mesh::QuadSplitReport report;` 和 `mesh::readVtu(path, mesh::QuadSplit::First, &report)` 检查原始连接。将模式改成 `mesh::QuadSplit::ResolveConflicts` 可按需调整显式 VTK_QUAD 的三角化。普通 `readVtu(path)` 不做额外排序。只在同一 Piece 的顶点编号内判断边，不用来源号合并面。
+
+冲突包括多个四边形占用相同对角线，或对角线与输入边、固定多边形扇形拆分边重合。输入周边和已占用的拆分边受到保护。备选两三角形的单位法向点积必须为正。若可保留一条原拆分，就优先保留改换对角线时影响体积最大的那条，其余四边形循环移动一个角，保持绕序、原始编号、区域和点法向对应关系。体积取四个角点的[有符号四面体体积](https://doc.cgal.org/latest/Kernel_23/group__volume__grp.html)绝对值。此选择只在当前冲突组内比较，不搜索跨组的全局重排。找不到安全备选会报错。
+
+变形 VTU 沿用参考帧的连接，即使每帧的翘曲程度不同也不重选。预检通过仅说明索引拓扑满足检查，不能据此推断两种拆分的壁距、面积和供体完全相同。可用 [五顶点回归样例](../examples/quad_seam.vtu) 对照两种模式。该样例的两个四边形故意共享来源号，默认扇形拆分会产生重复三角形。
+
 ## CUT 单元与物面三角形
 
 调用 [CutFaces3D](../include/CutFaces3D.hpp) 获取完整背景上的多对多接触表。只在显式构建时分配。传入同一时刻的 IBM 树及物面，树上的 `LeafSurface` 必须准确。静态物面可以传 `surface::TriangleView3D wall{data.view(), data.sortedTriangleIds().data()}`。运动可直接使用 `motion.surfaceView()`。无需网格分区或伪法向。

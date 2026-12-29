@@ -167,6 +167,49 @@ void testQuadProvenance(const std::filesystem::path& path) {
     const auto loaded = mesh::readVtu(path.string());
     check(loaded.metadata.quad_starts == std::vector<std::size_t>{2},
           "reused source IDs must not merge independent triangles into a quad");
+    mesh::QuadSplitReport report;
+    const auto alt=mesh::readVtu(path.string(),mesh::QuadSplit::ResolveConflicts,&report);
+    check(report.nonManifoldInputEdges==0 && report.diagonalConflicts==1 && report.rotatedQuads==1,
+          "diagonal sharing an input edge was not separated");
+    const auto& t=alt.geometry.triangles;
+    check(t[0].v0==0 && t[0].v1==1 && t[0].v2==2 && t[1].v0==0 && t[1].v1==2 && t[1].v2==3 &&
+          t[2].v0==1 && t[2].v1==2 && t[2].v2==3 && t[3].v0==1 && t[3].v1==3 && t[3].v2==0,
+          "quad split changed winding or other faces");
+    check(alt.metadata.quad_starts==loaded.metadata.quad_starts &&
+          alt.attributes.source_face_ids==loaded.attributes.source_face_ids,"lost quad metadata");
+}
+
+void testDiagonalGroups(const std::filesystem::path& path) {
+    const std::string header=R"(<VTKFile type="UnstructuredGrid"><UnstructuredGrid>)";
+    const std::string piece=R"(<Piece NumberOfPoints="5" NumberOfCells="2">
+<Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">
+-1 0 0  0 1 0  1 0 0  0 -1 -0.2  0 -1 0.2
+</DataArray></Points><PointData><DataArray Name="Normals" type="Float64" NumberOfComponents="3" format="ascii">
+1 0 0  0 1 0  0 0 1  -1 0 0  0 -1 0
+</DataArray></PointData><Cells>
+<DataArray type="Int32" Name="connectivity" format="ascii">0 1 2 3 0 4 2 1</DataArray>
+<DataArray type="Int32" Name="offsets" format="ascii">4 8</DataArray>
+<DataArray type="UInt8" Name="types" format="ascii">9 9</DataArray>
+</Cells><CellData><DataArray type="UInt32" Name="region_ids" format="ascii">10 20</DataArray>
+</CellData></Piece>)";
+    const std::string end="</UnstructuredGrid></VTKFile>";
+    writeFile(path,header+piece+piece+end);
+    mesh::QuadSplitReport stats;
+    const auto out=mesh::readVtu(path.string(),mesh::QuadSplit::ResolveConflicts,&stats);
+    check(stats.diagonalConflicts==2 && stats.rotatedQuads==2 && !stats.nonManifoldInputEdges,
+          "piece-local input IDs confused");
+    check(out.geometry.triangles[6].v0==9 && out.geometry.triangles[6].v1==7 &&
+          out.geometry.triangles[6].v2==6,"lost vertex offsets");
+    check(out.attributes.corner_normals[18].y==-1 && out.attributes.corner_normals[19].z==1 &&
+          out.attributes.corner_normals[20].y==1,"point normal permutation");
+    check(out.attributes.source_face_ids[6]==3 && out.attributes.region_ids[6]==20,"lost source ID");
+    auto duplicate=piece;
+    duplicate.replace(duplicate.find("0 4 2 1"),7,"0 3 2 1");
+    writeFile(path,header+duplicate+end);
+    bool rejected=false;
+    try {mesh::readVtu(path.string(),mesh::QuadSplit::ResolveConflicts);}
+    catch (const std::runtime_error&) {rejected=true;}
+    check(rejected,"duplicate quads hidden by rotating a diagonal");
 }
 
 void testAppendedRawUnstructuredGrid(const std::filesystem::path& path) {
@@ -274,6 +317,7 @@ int main() {
 
         testAsciiPolyData(asciiPath);
         testQuadProvenance(asciiPath);
+        testDiagonalGroups(asciiPath);
         testAppendedRawUnstructuredGrid(rawPath);
 
         std::filesystem::remove(asciiPath);

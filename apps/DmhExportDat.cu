@@ -10,9 +10,10 @@
 #include <string_view>
 
 int main(int argc, char** argv) {
-    if (argc != 6 || std::string_view(argv[4]) != "--order") {
+    const bool resolve=argc==7 && std::string_view(argv[6])=="--resolve-quad-diagonals";
+    if ((!resolve && argc != 6) || std::string_view(argv[4]) != "--order") {
         const bool help = argc == 2 && std::string_view(argv[1]) == "--help";
-        (help ? std::cout : std::cerr) << "usage: arbormesh_dmh_dat <mesh.dmh> <wall.stl|wall.vtu> <output.dmh.dat> --order <1|3|4|7>\n";
+        (help ? std::cout : std::cerr) << "usage: arbormesh_dmh_dat <mesh.dmh> <wall.stl|wall.vtu> <output.dmh.dat> --order <1|3|4|7> [--resolve-quad-diagonals]\n";
         return help ? 0 : 2;
     }
     try {
@@ -26,7 +27,8 @@ int main(int argc, char** argv) {
         const std::filesystem::path wall(argv[2]);
         mesh::MeshIR input;
         if (wall.extension() == ".stl") input = mesh::readStl(wall.string());
-        else if (wall.extension() == ".vtu") input = mesh::readVtu(wall.string());
+        else if (wall.extension() == ".vtu") input = mesh::readVtu(wall.string(),
+            resolve ? mesh::QuadSplit::ResolveConflicts : mesh::QuadSplit::First);
         else throw std::invalid_argument("wall surface must be .stl or .vtu");
         const surface::SurfaceData surface(input);
         foundation::exportDat(argv[1], argv[3], surface, order);

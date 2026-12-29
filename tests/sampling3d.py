@@ -205,6 +205,32 @@ def cli(app, examples, folder):
     run('base', '--sample-points', folder/'base.vtu', ok=False)
     assert (folder/'base.vtu').read_bytes() == previous
 
+    # Keep the reference connectivity when the flatter member of a pair
+    # changes during deformation. Only the two conflicted quads are eligible.
+    wall = examples/'quad_seam.vtu'
+    data = ET.parse(wall)
+    coords = data.find('.//Points/DataArray')
+    xyz = list(map(float,coords.text.split()))
+    xyz[-1]=.4
+    coords.text=' '.join(map(str,xyz))
+    shape=folder/'changed.vtu'
+    data.write(shape)
+    poses=folder/'seam-motion.txt'
+    poses.write_text('0 -\n1 changed.vtu\n')
+    run('seam','--resolve-quad-diagonals','--adaptive-motion','--deform',poses,
+        '--cut-faces','--surface-frames')
+    for i in range(2):
+        path=folder/'seam'/f'frame_{i}_surface.vtp'
+        _, sheet=read(path)
+        assert sheet['region_ids']==[10,10,20,20,30,40]
+        assert sheet['source_face_ids']==[8,8,8,8,9,9]
+        assert sheet['connectivity']==[0,1,2,0,2,3,4,2,1,4,1,0,0,3,4,2,4,3]
+        verify_contacts(folder/'seam'/f'frame_{i}.vtu',sheet)
+    wall=shape
+    run('different','--resolve-quad-diagonals','--surface-frames')
+    _, sheet=read(folder/'different_surface.vtp')
+    assert sheet['connectivity'][:6]==[1,2,3,1,3,0]
+
 
 if __name__ == '__main__':
     with tempfile.TemporaryDirectory() as directory:

@@ -158,6 +158,7 @@ struct Options {
     unsigned exportEvery = 1;
     std::string surfacePath;
     bool surfaceVtu = false;
+    mesh::QuadSplit quadSplit=mesh::QuadSplit::First;
     std::vector<overset::BlockFiles> blocks;
     std::vector<mesh::Vec3d> seeds;
     unsigned extra = 0;
@@ -204,7 +205,7 @@ struct Options {
 [[noreturn]] void usage(const char* program, int status = 2) {
     std::fprintf(
         status == 0 ? stdout : stderr,
-        "usage: %s --check-surface file.stl|file.vtu [--require-closed]\n"
+        "usage: %s --check-surface file.stl|file.vtu [--require-closed] [--resolve-quad-diagonals]\n"
         "   or: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
         "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
@@ -223,6 +224,7 @@ struct Options {
         "          [--cut-layers N]  raise N face-neighbor layers to the CUT level\n"
         "          [--periodic xyz]  select x, y, z or a combination; write periodic patch CSV\n"
         "          [--check-background]  audit complete background coverage, edges and face balance\n"
+        "          [--resolve-quad-diagonals]  change conflicting VTK_QUAD splits on walls and Top\n"
         "          [--leaf-map]  write old/new background relationships between saved motion frames\n"
         "          IBM only, static or moving (fixed motion reports coverage only):\n"
         "          [--distance-band inside outside L] [--body-band bodyId inside outside L]\n"
@@ -311,6 +313,8 @@ Options parse(int argc, char** argv) {
             if (o.deform.empty()) throw std::invalid_argument("empty --deform path");
         } else if (key == "--check-background") {
             o.checkBackground=true;
+        } else if (key == "--resolve-quad-diagonals") {
+            o.quadSplit=mesh::QuadSplit::ResolveConflicts;
         } else if (key == "--periodic") {
             need(1);
             const std::string axes=argv[++i];
@@ -777,7 +781,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     if (!o.deform.empty()) {
         for (std::size_t i=0;i<bodies;++i)
             reference.push_back(blocks.empty() ? &walls[i] : &blocks[i].wall.geometry);
-        sequence.emplace(o.deform,reference);
+        sequence.emplace(o.deform,reference,o.quadSplit);
         if (o.motion.empty()) {
             times=sequence->times();
             poses.resize(times.size());
@@ -1008,8 +1012,8 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
     std::size_t nearCells = 0;
     for (const auto& paths : o.blocks) {
         auto& block = blocks.emplace_back();
-        block.wall = std::move(mesh::SurfaceMesh(paths.wall).mesh());
-        block.top = std::move(mesh::SurfaceMesh(paths.top).mesh());
+        block.wall = mesh_io::readBoundary(paths.wall,o.quadSplit);
+        block.top = mesh_io::readBoundary(paths.top,o.quadSplit);
         block.volume = overset::readVolume(paths.volume);
         nearCells += block.volume.types.size();
         if (o.moving() || (!o.featureSizing && !o.wallDistance)) continue;
@@ -1127,8 +1131,16 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") usage(argv[0], 0);
         if (argc>=2 && std::string(argv[1])=="--check-surface") {
-            if (argc!=3 && !(argc==4 && std::string(argv[3])=="--require-closed")) usage(argv[0]);
-            return mesh_io::checkSurface(argv[2],argc==4);
+            if (argc<3) usage(argv[0]);
+            bool closed=false;
+            auto split=mesh::QuadSplit::First;
+            for (int i=3;i<argc;++i) {
+                const std::string option=argv[i];
+                if (option=="--require-closed") closed=true;
+                else if (option=="--resolve-quad-diagonals") split=mesh::QuadSplit::ResolveConflicts;
+                else usage(argv[0]);
+            }
+            return mesh_io::checkSurface(argv[2],closed,split);
         }
         const Options o = parse(argc, argv);
         if (o.periodic!=octree::PeriodicAxes::None && (o.dmh || o.foundationVtu || !o.dmhOut.empty()))
@@ -1146,14 +1158,14 @@ int main(int argc, char** argv) {
         if (!o.blocks.empty()) return runOverset(o, domain, rootSize);
 
         mesh::MeshIR surfaceMesh = o.surfaceVtu
-            ? mesh::readVtu(o.surfacePath) : mesh::readStl(o.surfacePath);
+            ? mesh::readVtu(o.surfacePath,o.quadSplit) : mesh::readStl(o.surfacePath);
         const double tRead = lap(mark);
         if (o.moving()) {
             std::vector<mesh::Geometry> walls;
             walls.push_back(std::move(surfaceMesh.geometry));
             auto& tags=surfaceMesh.attributes;
             for (const auto& [path,vtu] : o.extraWalls) {
-                auto extra=vtu ? mesh::readVtu(path) : mesh::readStl(path);
+                auto extra=vtu ? mesh::readVtu(path,o.quadSplit) : mesh::readStl(path);
                 if (o.surfaceFrames || o.cutFaces || !o.samplePoints.empty()) {
                     const auto& a=extra.attributes;
                     tags.region_ids.insert(tags.region_ids.end(),a.region_ids.begin(),a.region_ids.end());

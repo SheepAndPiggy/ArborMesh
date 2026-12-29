@@ -50,7 +50,8 @@ struct Basis {
 // Stream individual shapes, or retain fixed modes and a table of weights.
 class VertexSequence {
 public:
-    VertexSequence(const std::filesystem::path& file, std::span<const mesh::Geometry* const> walls) {
+    VertexSequence(const std::filesystem::path& file, std::span<const mesh::Geometry* const> walls,
+                   mesh::QuadSplit split=mesh::QuadSplit::First) : split_(split) {
         std::ifstream input(file);
         if (!input) throw std::invalid_argument("cannot open deformation manifest "+file.string());
         std::string line;
@@ -134,6 +135,7 @@ public:
     }
 
 private:
+    mesh::QuadSplit split_;
     static std::vector<std::filesystem::path> files(std::istream& fields,std::size_t bodies,
             const std::filesystem::path& file,const std::string& where) {
         std::vector<std::filesystem::path> paths;
@@ -147,13 +149,24 @@ private:
         return paths;
     }
 
-    static std::vector<mesh::Vec3d> coordinates(const std::filesystem::path& path,
-            const mesh::Geometry& ref, const std::string& where, bool mode) {
+    std::vector<mesh::Vec3d> coordinates(const std::filesystem::path& path,
+            const mesh::Geometry& ref, const std::string& where, bool mode) const {
         const auto n=ref.positions.size();
         std::vector<mesh::Vec3d> points;
         if (path.extension()==".vtu") {
             auto inputMesh=mesh::readVtu(path.string());
-            const auto& faces=inputMesh.geometry.triangles;
+            auto& faces=inputMesh.geometry.triangles;
+            // Keep the reference split even if deformation changes which
+            // quad is flatter. The ordered triangles are still checked below.
+            if (split_==mesh::QuadSplit::ResolveConflicts && faces.size()==ref.triangles.size()) {
+                for (const auto i:inputMesh.metadata.quad_starts) {
+                    const auto [a,b,c]=faces[i];
+                    if (ref.triangles[i].v0!=b) continue;
+                    const auto d=faces[i+1].v2;
+                    faces[i]={b,c,d};
+                    faces[i+1]={b,d,a};
+                }
+            }
             if (faces.size()!=ref.triangles.size() ||
                 !std::equal(faces.begin(),faces.end(),ref.triangles.begin(),[](auto a,auto b) {
                     return a.v0==b.v0 && a.v1==b.v1 && a.v2==b.v2;

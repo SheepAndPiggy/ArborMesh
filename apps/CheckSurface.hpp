@@ -1,18 +1,31 @@
 #pragma once
 #include "SurfaceMesh.hpp"
 #include "SurfaceQuality.hpp"
+#include "VtuReader.hpp"
+#include "StlReader.hpp"
 
 #include <iomanip>
 #include <iostream>
 
 namespace mesh_io {
-inline int checkSurface(const std::string& path,bool requireClosed) {
-    const mesh::SurfaceMesh wall(path);
-    const auto q=mesh::inspectSurface(wall.geometry());
-    const auto& tags=wall.attributes();
+inline mesh::MeshIR readBoundary(const std::string& path,mesh::QuadSplit split,
+                                 mesh::QuadSplitReport* report=nullptr) {
+    return mesh::detectMeshFileType(path)==mesh::MeshFileType::Vtu
+        ? mesh::readVtu(path,split,report) : mesh::readStl(path);
+}
+
+inline int checkSurface(const std::string& path,bool requireClosed,mesh::QuadSplit split) {
+    mesh::QuadSplitReport report;
+    const auto wall=readBoundary(path,split,&report);
+    const auto q=mesh::inspectSurface(wall.geometry);
+    const auto& tags=wall.attributes;
     const char* status=!q.valid() ? "invalid" : q.closed() ? "closed" : "open";
-    std::cout<<std::setprecision(17)<<"surface="<<status<<" vertices="<<wall.vertexCount()
-             <<" triangles="<<wall.triangleCount()<<" edges="<<q.edges<<" components="<<q.components
+    if (!wall.metadata.quad_starts.empty())
+        std::cout<<"original_nonmanifold_edges="<<report.nonManifoldInputEdges
+                 <<" diagonal_conflicts="<<report.diagonalConflicts
+                 <<" rotated_quads="<<report.rotatedQuads<<'\n';
+    std::cout<<std::setprecision(17)<<"surface="<<status<<" vertices="<<wall.geometry.positions.size()
+             <<" triangles="<<wall.geometry.triangles.size()<<" edges="<<q.edges<<" components="<<q.components
              <<" unused_vertices="<<q.unusedVertices<<'\n'
              <<"boundary_edges="<<q.boundaryEdges<<" nonmanifold_edges="<<q.nonManifoldEdges
              <<" nonmanifold_vertices="<<q.nonManifoldVertices<<" winding_conflicts="<<q.windingConflicts
