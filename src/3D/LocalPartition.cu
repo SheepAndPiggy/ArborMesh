@@ -1,5 +1,5 @@
 #include "LocalPartition.cuh"
-#include "OctreeNeighbors.cuh"
+#include "FaceAnchors.cuh"
 #include "Rigid.cuh"
 #include <thrust/copy.h>
 #include <thrust/execution_policy.h>
@@ -93,14 +93,11 @@ unsigned groups(std::size_t n) { return (n+threads-1)/threads; }
 __global__ void fullFaces(OcTreeDeviceView tree, unsigned* cache) {
     const unsigned i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
-    unsigned u[3];
-    morton::decode(tree.codes[i], u[0], u[1], u[2]);
-    const auto h = cellUnits(tree.grid, tree.levels[i]);
-    for (int f = 0; f < 6; ++f) {
-        unsigned j = i;
-        faceNeighbor(tree.grid, tree.codes, tree.count, u, h, f/2, f%2, j);
-        cache[std::size_t(f)*tree.count+i] = j;
-    }
+    unsigned ids[6];
+    faceAnchors(tree,i,ids);
+    #pragma unroll
+    for (int f=0;f<6;++f)
+        cache[std::size_t(f)*tree.count+i]=ids[f]==UINT32_MAX ? i : ids[f];
 }
 
 __global__ void densePatch(OcTreeDeviceView tree, Brick box, unsigned step, unsigned brick,
@@ -154,17 +151,13 @@ __global__ void sparseEdges(OcTreeDeviceView tree, unsigned count, const unsigne
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (!i || i>=count) return;
     const unsigned leaf=leaves[i];
-    unsigned u[3];
-    morton::decode(tree.codes[leaf],u[0],u[1],u[2]);
-    const auto h=cellUnits(tree.grid,tree.levels[leaf]);
-    for (unsigned f=0;f<6;++f) {
-        unsigned j;
-        // The finer side visits all coarse/fine adjacencies. If an
-        // interior coarse leaf borders four finer leaves, containment
-        // in its rectangular window is identical for all four.
-        edges[std::size_t(f)*count+i]=faceNeighbor(tree.grid,tree.codes,tree.count,u,h,f/2,f%2,j)
-            ? reverse[j] : 0;
-    }
+    unsigned ids[6];
+    faceAnchors(tree,leaf,ids);
+    // The finer side visits all coarse/fine adjacencies. The four
+    // neighbors of a coarse face have the same window membership.
+    #pragma unroll
+    for (int f=0;f<6;++f)
+        edges[std::size_t(f)*count+i]=ids[f]==UINT32_MAX ? 0 : reverse[ids[f]];
 }
 } // namespace
 

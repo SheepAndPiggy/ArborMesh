@@ -1,4 +1,5 @@
 #include "FacePatches3D.hpp"
+#include "FaceAnchors.cuh"
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_scan.cuh>
@@ -16,13 +17,13 @@ __global__ void countFaces(OcTreeDeviceView tree,unsigned* first,std::uint16_t* 
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     unsigned count=0,plan=0;
     if (i<tree.count) {
-        unsigned u[3];
-        morton::decode(tree.codes[i],u[0],u[1],u[2]);
-        const auto h=cellUnits(tree.grid,tree.levels[i]);
+        unsigned ids[6];
+        faceAnchors(tree,i,ids);
+        #pragma unroll
         for (unsigned d=0;d<6;++d) {
-            unsigned j=missing;
+            const unsigned j=ids[d];
             unsigned kind=3;
-            if (faceNeighbor(tree.grid,tree.codes,tree.count,u,h,d/2,d%2,j)) {
+            if (j!=missing) {
                 const int diff=int(tree.levels[j])-tree.levels[i];
                 // Each fine leaf checks its coarse neighbor. This also catches
                 // an unbalanced quadrant invisible from the coarse anchor.
