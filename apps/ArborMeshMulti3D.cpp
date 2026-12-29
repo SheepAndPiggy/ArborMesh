@@ -60,6 +60,7 @@ struct Options {
     octree::Domain domain{};
     unsigned roots[3]{};
     unsigned level=0;
+    unsigned repeat=0;
     std::vector<mesh::Vec3d> seeds;
     unsigned axes=0;
     bool stage=false,rebalance=false;
@@ -97,6 +98,10 @@ Options parse(int argc,char** argv) {
         else if (key=="--domain") {point(o.domain.min);point(o.domain.max);}
         else if (key=="--root-count") {for (auto& count:o.roots) number(count);}
         else if (key=="--level") number(o.level);
+        else if (key=="--repeat") {
+            number(o.repeat);
+            if (!o.repeat) throw std::invalid_argument("repeat count must be positive");
+        }
         else if (key=="--seed") point(o.seeds.emplace_back());
         else if (key=="--out") o.out=next();
         else if (key=="--host-staging") o.stage=true;
@@ -112,6 +117,7 @@ Options parse(int argc,char** argv) {
         ((o.stage || o.rebalance) && o.devices.size()==1)) throw std::invalid_argument("invalid static IBM options, see --help");
     if (!o.out.empty() && std::filesystem::exists(o.out))
         throw std::invalid_argument("use a new output directory");
+    if (o.repeat && !o.out.empty()) throw std::invalid_argument("--repeat is for timing without file output");
     return o;
 }
 
@@ -195,10 +201,21 @@ int main(int argc,char** argv) {
         if (argc==2 && std::string_view(argv[1])=="--help") {
             std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] [--rebalance] | --device i) --surface file\n"
                        "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
-                       "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory]\n"
+                       "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory | --repeat N]\n"
+                       "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";
             return 0;
         }
-        run(parse(argc,argv));
+        const auto options=parse(argc,argv);
+        if (options.repeat) std::cout<<"warmup=1\n";
+        run(options);
+        for (unsigned i=0;i<options.repeat;++i) {
+#ifdef ARBORMESH_TRACE_ALLOCATIONS
+            if (!allocations.empty()) throw std::runtime_error("live mesh allocations after destruction");
+            usage.clear();
+#endif
+            std::cout<<"sample="<<i+1<<'\n';
+            run(options);
+        }
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n'; return 1;}
 }
