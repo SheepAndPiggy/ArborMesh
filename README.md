@@ -1,6 +1,6 @@
 # ArborMesh
 
-ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性四叉树，三维使用线性八叉树。支持浸入边界法（IBM）、重叠网格（OverSet）、壁面距离和等值面提取。默认使用二进制 VTU，DMH 为可选导出模块。
+ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。支持浸入边界法（IBM）、重叠网格（OverSet）、壁面距离和等值面提取。默认使用二进制 VTU，DMH 为可选导出模块。
 
 二维刚体运动可选择[固定背景](#二维固定背景动网格)或[局部自适应](#二维自适应动网格)。三维 [IBM](#三维-ibm-固定背景动网格) 和 [OverSet](#三维-overset-动网格) 也支持这两种更新方式。
 
@@ -16,11 +16,9 @@ ArborMesh 在 NVIDIA GPU 上生成自适应笛卡尔网格。二维使用线性�
 
 ## 编译与快速开始
 
-使用 Linux、支持 C++20 的主机编译器、CMake ≥ 3.24、CUDA Toolkit 和兼容的 NVIDIA 驱动。以下命令使用 Ninja，已在 GCC 13.3、CMake 3.28、CUDA 13.4、RTX 5070 Ti 上验证。未安装 Ninja 时可去掉 `-G Ninja`。
+使用 Linux、支持 C++20 的主机编译器、CMake ≥ 3.24、CUDA Toolkit 和兼容的 NVIDIA 驱动。在项目根目录执行以下命令。示例使用 Ninja，已在 GCC 13.3、CMake 3.28、CUDA 13.4、RTX 5070 Ti 上验证。未安装 Ninja 时可去掉 `-G Ninja`。
 
 ```bash
-git clone https://github.com/SheepAndPiggy/ArborMesh.git
-cd ArborMesh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4
 mkdir -p results
@@ -40,12 +38,6 @@ mkdir -p results
 | `-DBUILD_TESTING=ON` | 编译测试程序，默认关闭。 |
 | `-DDMX_MESH_API_DIR=/path/to/sdk` | 启用可选的 Foundation 导出，详见下文。 |
 
-## 算法原理
-
-ArborMesh 按 Morton 编码排列树的叶单元，在 GPU 上通过线性包围盒层次结构（LBVH）查询物面相交和距离。网格按几何、尺寸场和局部区域要求细分，再执行相邻单元 2:1 平衡。IBM 保留完整的相交单元，以这些 CUT 单元为屏障，从种子点识别流体连通域。层级交界处允许悬挂点。
-
-OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保留范围，逐块挖洞并复核近壁覆盖。请求原生供体表或 DMH 时，通过面采样和体单元逆映射搜索供体，建立重叠连接。
-
 ## 通用网格参数
 
 所有几何、计算域、种子点、半径和距离使用同一坐标系及长度单位。三维输入按 **所有最小坐标在前、所有最大坐标在后** 排列。
@@ -55,12 +47,12 @@ OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保�
 | `--domain` | `xmin ymin xmax ymax` | `xmin ymin zmin xmax ymax zmax` | 计算域范围，每轴最大值须大于最小值。 |
 | `--root` | `dx dy` | `dx dy dz` | 正的基准单元边长，各轴可不同。 |
 | `--root-count` | `nx ny` | `nx ny nz` | 用每轴正整数指定根网格数量，替代 `--root`，适合固定网格数或周期方向。 |
-| `--level L` | 必填 | 必填 | 基准层为 1，每升一级，各轴边长减半。可用上限由根单元数量和 Morton 编码位数决定。 |
+| `--level L` | 必填 | 必填 | 基准层为 1，每升一级，各轴边长减半。可用上限随根单元数量变化。 |
 | `--seed` | `x y` | `x y z` | 选在域内目标流体中，避开 CUT 和 Top。静态 IBM 可重复指定，保留所有被选中的连通域。二维与 OverSet 必填。三维静态 IBM 省略时仅生成未分区网格。 |
 | `--cut-layers N` | 默认 0 | 默认 0 | 以 CUT 为第 0 层，沿面邻接向两侧扩展 N 层，至少加密到对应 CUT 层级。多重约束取较细要求。 |
 | `--out` | 文件前缀 | 文件前缀或目录 | 普通输出自动追加扩展名，父目录须已存在。Foundation 模式使用新目录或空目录。 |
 
-IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个计算域。例如域长为 1、`--root` 为 0.5 时，L6 单元边长为 0.015625。OverSet 保持内部根单元的请求尺寸，余量小于半个步长时由两端吸收，达到半个步长时在低端增加一个单元。
+要求确定的根单元数时使用 `--root-count`。例如域长为 1、每轴 2 个根单元时，L6 单元边长为 0.015625。使用 `--root` 时，实际边长可能与请求值不同，建议追加 `--check-background` 核对。
 
 ### 检查完整背景网格
 
@@ -318,7 +310,7 @@ printf '0.5 0 0\n1.1 .45 0 6\n1.1 -.45 0 0 .015625\n' > pair3d/sites.txt
 | `--gradation` | 1.1 | 必须大于 1。尺寸增长率上限为该值减 1，越接近 1，细网格向外延伸越远。 |
 | `--medial-points 路径.vtp` | 关闭 | 需 `--feature-size`。导出筛选后保留的中轴采样点。 |
 
-在 ParaView 中打开 VTP，选择 **Points** 显示并按 `target_size` 着色。`feature_size` 是该次接触给出的限幅后窄隙尺寸，`target_size` 是采样点位置的最终尺寸场值。另有 `radius`、`chord`、`contact_angle_degrees` 和 `classification`（0 待判、2 锐角或锐边、3 窄隙）。局部光滑边界造成的伪分支保留在二维诊断 CSV 中。[中轴筛选原理](docs/medial-contact-filter.md)
+在 ParaView 中打开 VTP，选择 **Points** 显示并按 `target_size` 着色。`feature_size` 是该次接触给出的限幅后窄隙尺寸，`target_size` 是采样点位置的最终尺寸场值。另有 `radius`、`chord`、`contact_angle_degrees` 和 `classification`（0 待判、2 锐角或锐边、3 窄隙）。局部光滑边界造成的伪分支保留在二维诊断 CSV 中。[中轴诊断结果说明](docs/medial-contact-filter.md)
 
 局部加密选项可重复指定。`L` 是该区目标层级，`mode` 取 `surface` 或 `volume`。前者只作用于区域内的界面单元，OverSet 同时检查物面和 Top。后者作用于整个区域。二维或启用尺寸场时，局部层级须小于等于全局 `--level`。
 
@@ -337,7 +329,7 @@ printf '0.5 0 0\n1.1 .45 0 6\n1.1 -.45 0 0 .015625\n' > pair3d/sites.txt
 
 - 自适应 IBM 允许按场值降低平缓区域的 CUT 层级。自适应 OverSet 保留物面和 Top 的目标加密带，在此基础上按真实物面尺寸场补充加密。
 - 固定背景按运动包围盒和尺寸梯度下界一次性预留足够的分辨率。场值逐帧变化，拓扑不变。小梯度和长行程可能显著增加预留网格量。
-- 整体刚体复用参考几何的曲率和中轴约束。独立刚体复用各自的几何尺寸约束，每帧复核物体间的窄隙和竞争切点。详见[几何验证和计时范围](docs/motion-fields-3d.md)。
+- 多体运动后可按 `target_size` 查看间隙附近的目标尺寸。参见[多体尺寸场示例](docs/motion-fields-3d.md)。
 
 双翼算例的 L5–L8 更新速度、显存、首帧开销和重建一致性见[三维动态尺寸场与变形双翼验证](docs/dynamic-sizing-validation-3d.md)。刚体、持续变形和分段保持形状分别给出基线与复现方法。
 
@@ -367,9 +359,9 @@ IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式�
 
 只需要完整 IBM 背景和 CUT 时，C++ 调用方可设 `MotionGrid3D::classifyZones=false` 跳过连通分区。公开头 `ArborMesh3D.hpp` 提供当前物面、独立邻接和可跨帧持有的 GPU 快照。参见[三维接入与生命周期](docs/mesh-access-3d.md)。
 
-固定和自适应背景自动按当前物体位置划分局部窗口。当窗口分离时，OverSet 多块可共用一次剩余区域判定。没有可靠的外部连通性保证时自动回退到全域检查。无需更改命令。只读取设备数组时使用 `deviceView()`，需要完整邻接时再调用 `deviceMesh()`。参见[双翼 L5、L7、L8 耗时、显存与复现实验](docs/local-partition-3d.md)。
+只读取设备数组时使用 `deviceView()`，需要完整邻接时调用 `deviceMesh()`。参见[双翼 L5、L7、L8 耗时和显存](docs/local-partition-3d.md)。
 
-三维尺寸查询、子单元生成及 OverSet 供体采样和壁面归属优化自动生效。参见[双翼独立运动与弯扭变形的 L5–L8 对照](docs/motion-hotspots-3d.md)，其中分别列出每步更新、全体单元中心尺寸查询、峰值显存和结果校验。
+[双翼独立运动与弯扭变形示例](docs/motion-hotspots-3d.md)提供复跑命令和分项耗时。
 
 ## 三维逐轴周期边界与新旧叶映射
 
@@ -513,9 +505,9 @@ cmake --build build-sdk -j 4
 
 输出包括 `mesh.dmh`、`FluidZone.vtu`、计算域六个边界和物面。IBM 另有 `CutZone.vtu`、`SolidZone.vtu`。OverSet 另有 Top。OverSet 的流体区域编号为 1，外边界编号为 1–6，物面编号从 7 开始。近壁体网格的外露面角点需与输入物面或 Top 匹配。
 
-**混合面插值**在 Full OverSet 中自动启用，无需额外参数。挖洞后，粗面若只与 1–3 个保留的细面相接，程序将粗面和这些细面登记为 OverSet 接收面，保留原有背景层级。保留象限使用对侧背景单元作为供体，挖除象限各自需要近壁供体。四个细面齐全时仍写出非共形连接。`--dmh` 日志中的 `mixed faces` 是混合粗面的数量。若出现 `missing near-wall donor for mixed quadrant`，请检查该处 Top 和近壁网格的覆盖范围。
+Full OverSet 自动处理混合面。查看 `--dmh` 日志的 `mixed faces` 了解数量。若出现 `missing near-wall donor for mixed quadrant`，请检查该处 Top 和近壁网格的覆盖范围。
 
-对于翘曲的 VTU Top 四边形，请保留原始 `VTK_QUAD`。背景挖洞时按双线性面的翘曲程度局部细分搜索用的三角面，原始近壁体网格保持不变。已三角化的输入沿用其三角形。详见[车身算例与适用范围](docs/overset-clearance.md)。
+对于翘曲的 VTU Top 四边形，请保留原始 `VTK_QUAD`。详见[车身算例与适用范围](docs/overset-clearance.md)。
 
 **重叠连接超限时**，程序报告关联超过 128 个接收面的供体数量和峰值，并停止发布。若超限来自纯 HEX8 近壁块，可在上述 OverSet 命令追加 `--repair-overlap`。每一轮对受影响的整块做 2×2×2 细分，块内单元数增至 8 倍，随后重建连接并复查。修复只作用于输出副本。若峰值停止下降、超限块含其他单元类型或背景供体超限，请调整对应的输入网格或背景分辨率。
 
