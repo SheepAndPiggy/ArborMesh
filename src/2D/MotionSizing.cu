@@ -130,7 +130,7 @@ void AdaptiveMotion2D::fitSizing(const Pose2D& pose) {
     tree_.levels_.fillBytes(quadtree::kBaseLevel);
     tree_.refineMoving(*sizing_,config_.level,false);
     if (blocks_) tree_.refineMoving(*sizing_,config_.level,true);
-    tree_.propagateLayers(sizing_->interface,config_.layers);
+    tree_.propagateLayers(sizing_->interface,config_.layers,&sizing_->fresh);
     counters_.resizeDiscard(1);
     const auto t=tree_.deviceView();
     checkSeed<<<1,1>>>(t,t.grid.pointKey(config_.seed),counters_.data());

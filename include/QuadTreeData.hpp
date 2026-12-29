@@ -204,13 +204,15 @@ private:
     void balanceView(mesh2d::SurfaceView surface);
     void refineMoving(mesh2d::motion::Sizing& sizing,Level level,bool top);
     bool splitMarked(gpu::DeviceArray<unsigned>* fresh=nullptr);
-    void propagateLayers(mesh2d::SurfaceView surface, unsigned layers);
+    void propagateLayers(mesh2d::SurfaceView surface, unsigned layers,
+                         gpu::DeviceArray<unsigned>* fresh=nullptr);
     GridGeometry grid_;
     gpu::DeviceArray<MortonCode> codes_, nextCodes_;
     gpu::DeviceArray<Level> levels_, nextLevels_;
     gpu::DeviceArray<std::uint8_t> flags_, nextFlags_, zones_;
     gpu::DeviceArray<std::uint32_t> split_;
     gpu::DeviceArray<std::uint64_t> offsets_;
+    gpu::DeviceArray<std::byte> scanScratch_;
     bool zonesValid_ = false;
     bool surfaceFlagsValid_ = false;
 };

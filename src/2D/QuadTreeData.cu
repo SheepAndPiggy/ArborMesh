@@ -4,8 +4,10 @@
 #include "VolumeMesh.hpp"
 #include "SurfaceQueries2D.cuh"
 #include "MotionSizing.hpp"
+#include <cub/device/device_scan.cuh>
 #include <thrust/count.h>
 #include <cfloat>
+#include <climits>
 #include <thrust/execution_policy.h>
 #include <thrust/reduce.h>
 #include <thrust/sort.h>
@@ -31,6 +33,30 @@ __global__ void roots(GridGeometry grid, unsigned n, MortonCode* codes, Level* l
 __global__ void surfaceFlags(DeviceView tree, mesh2d::SurfaceView surface, std::uint8_t* flags) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < tree.count) flags[i] = mesh2d::intersectsSurface(surface, cellBox(tree.grid, tree.codes[i], tree.levels[i]));
+}
+__global__ void newCutFlags(DeviceView tree,mesh2d::SurfaceView surface,std::uint8_t* flags,
+                            const unsigned* fresh,unsigned count) {
+    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k>=count) return;
+    const unsigned i=fresh[k];
+    if (flags[i]&LeafSurface)
+        flags[i]=mesh2d::intersectsSurface(surface,cellBox(tree.grid,tree.codes[i],tree.levels[i]));
+}
+__global__ void splitOffsets(unsigned n,const unsigned* split,std::uint64_t* sizes) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) sizes[i]=split[i] ? 4 : 1;
+    if (!i) sizes[n]=0;
+}
+
+// Only for disposable output or scratch. Small changes should not trigger
+// a free and allocation for every wave of the layer propagation.
+template<class T>
+void outputBuffer(gpu::DeviceArray<T>& a,std::size_t n,bool moving) {
+    if (moving && n>a.size()) {
+        const auto step=std::max<std::size_t>(32,std::bit_floor(n)/8);
+        a.resizeDiscard((n+step-1)/step*step);
+    }
+    a.resizeDiscard(n);
 }
 __global__ void markRefinement(DeviceView tree, Level target, mesh2d::SizeFieldView field,
                                 const RefineRegion* regions, unsigned regionCount, std::uint32_t* split) {
@@ -243,15 +269,30 @@ HostData QuadTreeData::download() const {
 }
 bool QuadTreeData::splitMarked(gpu::DeviceArray<unsigned>* fresh) {
     const auto n = codes_.size();
-    const auto count = thrust::count(thrust::device, split_.data(), split_.data() + n, 1u);
-    if (count == 0) return false;
-    const auto next = n + 3ull * count;
+    std::uint64_t next=0;
+    if (fresh && n<INT_MAX) {
+        outputBuffer(offsets_,n+1,true);
+        auto* p=offsets_.data();
+        splitOffsets<<<blocks(n),block>>>(n,split_.data(),p);
+        gpu::check(cudaGetLastError(),"motion output lengths");
+        std::size_t bytes=0;
+        gpu::check(cub::DeviceScan::ExclusiveSum(nullptr,bytes,p,p,int(n+1)),"size moving split scan");
+        outputBuffer(scanScratch_,bytes,true);
+        gpu::check(cub::DeviceScan::ExclusiveSum(scanScratch_.data(),bytes,p,p,int(n+1)),"moving split scan");
+        gpu::check(cudaMemcpy(&next,p+n,sizeof(next),cudaMemcpyDeviceToHost),"moving split count");
+        if (next==n) return false;
+    } else {
+        const auto count=thrust::count(thrust::device,split_.data(),split_.data()+n,1u);
+        if (!count) return false;
+        next=n+3ull*count;
+        offsets_.resizeDiscard(n);
+        thrust::transform_exclusive_scan(thrust::device, split_.data(), split_.data() + n, offsets_.data(),
+                                         ChildCount{}, std::uint64_t{0}, thrust::plus<std::uint64_t>{});
+    }
     if (next > std::numeric_limits<unsigned>::max()) throw std::length_error("2D leaf index overflow");
-    offsets_.resizeDiscard(n);
-    thrust::transform_exclusive_scan(thrust::device, split_.data(), split_.data() + n, offsets_.data(),
-                                     ChildCount{}, std::uint64_t{0}, thrust::plus<std::uint64_t>{});
-    nextCodes_.resizeDiscard(next); nextLevels_.resizeDiscard(next); nextFlags_.resizeDiscard(next);
-    if (fresh) fresh->resizeDiscard(4ull*count);
+    outputBuffer(nextCodes_,next,fresh); outputBuffer(nextLevels_,next,fresh);
+    outputBuffer(nextFlags_,next,fresh);
+    if (fresh) outputBuffer(*fresh,4*((next-n)/3),true);
     scatter<<<blocks(n), block>>>(deviceView(), split_.data(), offsets_.data(), nextCodes_.data(),
                                    nextLevels_.data(), nextFlags_.data(),fresh ? fresh->data() : nullptr);
     gpu::check(cudaGetLastError(), "2D leaf split");
@@ -268,11 +309,11 @@ void QuadTreeData::refineMoving(mesh2d::motion::Sizing& s,Level level,bool top) 
     for (;;) {
         const auto n=leafCount();
         const auto active=pass ? s.fresh.size() : n;
-        split_.resizeDiscard(n);
+        outputBuffer(split_,n,true);
         split_.fillBytes(0);
         if (!top && pass>=s.history.size()) s.history.emplace_back();
         auto* prior=top ? nullptr : &s.history[pass];
-        if (prior) s.scratch.resizeDiscard(active);
+        if (prior) outputBuffer(s.scratch,active,true);
         movingFront<<<blocks(active),block>>>(deviceView(),surface,s.view,level,pass ? s.fresh.data() : nullptr,
             active,flags_.data(),split_.data(),prior ? prior->data() : nullptr,prior ? prior->size() : 0,
             prior ? s.scratch.data() : nullptr,s.change,s.work.data());
@@ -348,8 +389,13 @@ void QuadTreeData::refineRegions(const mesh2d::SurfaceData& surface, const std::
 void QuadTreeData::refineCutLayers(const mesh2d::SurfaceData& surface, unsigned layers) {
     propagateLayers(surface.view(),layers);
 }
-void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface, unsigned layers) {
+void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface,unsigned layers,
+                                   gpu::DeviceArray<unsigned>* fresh) {
     if (layers == 0) return;
+    if (fresh) {
+        if (!surfaceFlagsValid_) throw std::logic_error("motion layer needs accurate CUT flags");
+        fresh->resizeDiscard(0);
+    }
     zonesValid_ = false;
     surfaceFlagsValid_ = false;
     gpu::DeviceArray<unsigned> targets, next;
@@ -357,9 +403,12 @@ void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface, unsigned layers)
         const auto n = codes_.size();
         // Adaptive motion already has exact flags at the maximum depth.
         // Only non-CUT leaves can split in that case, inheriting a zero flag.
-        if (surface.count) surfaceFlags<<<blocks(n), block>>>(deviceView(), surface, flags_.data());
-        targets.resizeDiscard(n);
-        next.resizeDiscard(n);
+        if (fresh) {
+            if (!fresh->empty()) newCutFlags<<<blocks(fresh->size()),block>>>(
+                deviceView(),surface,flags_.data(),fresh->data(),fresh->size());
+        } else if (surface.count) surfaceFlags<<<blocks(n), block>>>(deviceView(), surface, flags_.data());
+        outputBuffer(targets,n,fresh);
+        outputBuffer(next,n,fresh);
         initializeCutLevels<<<blocks(n), block>>>(deviceView(), targets.data());
         for (std::size_t layer = 0; layer < std::min<std::size_t>(layers, n); ++layer) {
             gpu::check(cudaMemcpy(next.data(), targets.data(), n * sizeof(unsigned), cudaMemcpyDeviceToDevice),
@@ -367,11 +416,11 @@ void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface, unsigned layers)
             propagateCutLevels<<<blocks(n), block>>>(deviceView(), targets.data(), next.data());
             targets.swap(next);
         }
-        split_.resizeDiscard(n);
+        outputBuffer(split_,n,fresh);
         markCutLevels<<<blocks(n), block>>>(deviceView(), targets.data(), split_.data());
         markBalance<<<blocks(n), block>>>(deviceView(), split_.data());
         gpu::check(cudaGetLastError(), "CUT level layer refinement");
-    } while (splitMarked());
+    } while (splitMarked(fresh));
     surfaceFlagsValid_ = true;
 }
 ZoneStats QuadTreeData::classifyZones(mesh2d::Vec2 seed) {
