@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -11,8 +12,6 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
-#include <optional>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -114,7 +113,8 @@ std::string decodeXmlEntities(std::string_view value) {
 struct XmlNode {
     std::string name;
     std::unordered_map<std::string, std::string> attributes;
-    std::string text;
+    // The input file outlives the parsed document. Most arrays are one span.
+    std::vector<std::string_view> text;
     std::vector<XmlNode> children;
 };
 
@@ -366,7 +366,7 @@ private:
                 if (end == std::string_view::npos) {
                     fail(path_, "unterminated CDATA block");
                 }
-                node.text.append(text_.substr(position_, end - position_));
+                node.text.push_back(text_.substr(position_, end - position_));
                 position_ = end + 3;
                 continue;
             }
@@ -380,7 +380,7 @@ private:
             if (end == std::string_view::npos) {
                 fail(path_, "unterminated element " + node.name);
             }
-            node.text.append(text_.substr(position_, end - position_));
+            node.text.push_back(text_.substr(position_, end - position_));
             position_ = end;
         }
 
@@ -586,11 +586,12 @@ std::uint64_t parseUnsignedAttribute(
             "' in " + std::string(context));
     }
 
-    const std::string_view normalized = trim(*value);
+    auto normalized = trim(*value);
+    if (normalized.starts_with('+')) normalized.remove_prefix(1);
     std::uint64_t result = 0;
-    std::istringstream stream{std::string(normalized)};
-    stream >> result;
-    if (!stream || !stream.eof()) {
+    const auto* end = normalized.data() + normalized.size();
+    const auto parsed = std::from_chars(normalized.data(), end, result);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) {
         fail(path, "invalid unsigned integer '" + *value +
             "' for XML attribute '" + std::string(name) + "'");
     }
@@ -627,19 +628,38 @@ void parseAsciiValues(
     std::string_view label,
     NumericArray& result
 ) {
-    const std::string_view text = trim(node.text);
+    // Comments and CDATA may split a single array, even inside a number.
+    std::string joined;
+    if (node.text.size() != 1) {
+        for (auto part : node.text) joined.append(part);
+    }
+    const auto text = trim(node.text.size() == 1 ? node.text.front() : std::string_view(joined));
     if (text.empty()) {
         return;
     }
 
-    std::istringstream stream{std::string(text)};
+    const char* first = text.data();
+    const char* end = first + text.size();
+    auto next = [&](auto& value) {
+        if (first == end) return false;
+        // from_chars accepts an exponent sign but not a leading plus.
+        if (*first == '+' && first + 1 != end && first[1] != '-') ++first;
+        const auto parsed = std::from_chars(first, end, value);
+        if (parsed.ec != std::errc{} ||
+            (parsed.ptr != end && !std::isspace(static_cast<unsigned char>(*parsed.ptr)))) {
+            fail(context.path, "invalid ASCII value in " + std::string(label));
+        }
+        first = parsed.ptr;
+        while (first != end && std::isspace(static_cast<unsigned char>(*first))) ++first;
+        return true;
+    };
     switch (type) {
     case ScalarType::Int8:
     case ScalarType::Int16:
     case ScalarType::Int32:
     case ScalarType::Int64: {
         std::int64_t value = 0;
-        while (stream >> value) {
+        while (next(value)) {
             if (type == ScalarType::Int8) {
                 ensureRange<std::int8_t>(value, context.path, label);
             } else if (type == ScalarType::Int16) {
@@ -656,7 +676,7 @@ void parseAsciiValues(
     case ScalarType::UInt32:
     case ScalarType::UInt64: {
         std::uint64_t value = 0;
-        while (stream >> value) {
+        while (next(value)) {
             if (type == ScalarType::UInt8) {
                 ensureUnsignedRange<std::uint8_t>(value, context.path, label);
             } else if (type == ScalarType::UInt16) {
@@ -671,15 +691,14 @@ void parseAsciiValues(
     case ScalarType::Float32:
     case ScalarType::Float64: {
         double value = 0.0;
-        while (stream >> value) {
+        while (next(value)) {
+            if (!std::isfinite(value)) {
+                fail(context.path, "non-finite ASCII value in " + std::string(label));
+            }
             result.floatingValues.push_back(value);
         }
         break;
     }
-    }
-
-    if (!stream.eof()) {
-        fail(context.path, "invalid ASCII value in " + std::string(label));
     }
 }
 
@@ -817,15 +836,12 @@ NumericArray parseNumericArray(
     NumericArray result;
     result.type = parseScalarType(typeText, context.path, name);
 
-    if (const std::string* components = findAttribute(
-            node,
-            "NumberOfComponents"
-        )) {
-        std::istringstream stream(*components);
-        stream >> result.components;
-        if (!stream || !stream.eof() || result.components == 0) {
+    if (findAttribute(node, "NumberOfComponents")) {
+        const auto count = parseUnsignedAttribute(node, "NumberOfComponents", context.path, name);
+        if (count == 0 || count > std::numeric_limits<std::size_t>::max()) {
             fail(context.path, name + " has invalid NumberOfComponents");
         }
+        result.components = static_cast<std::size_t>(count);
     }
 
     const std::string format = toLower(trim(attributeOr(node, "format")));
@@ -950,9 +966,8 @@ std::uint64_t valueAsUnsigned(
         fail(path, std::string(description) +
             " must contain non-negative integer values");
     }
-    if (value > static_cast<double>(
-            std::numeric_limits<std::uint64_t>::max()
-        )) {
+    // UINT64_MAX rounds up to 2^64 as a double. Reject that endpoint too.
+    if (value >= 0x1p64) {
         fail(path, std::string(description) + " is too large");
     }
     return static_cast<std::uint64_t>(value);
@@ -1125,24 +1140,6 @@ void checkDiagonals(std::vector<EdgeUse>& edges,std::vector<TriangleRecord>& fac
     }
 }
 
-std::optional<std::uint64_t> optionalCountAttribute(
-    const XmlNode& node,
-    std::string_view name
-) {
-    const std::string* value = findAttribute(node, name);
-    if (value == nullptr) {
-        return std::nullopt;
-    }
-
-    std::istringstream stream(*value);
-    std::uint64_t result = 0;
-    stream >> result;
-    if (!stream || !stream.eof()) {
-        return std::nullopt;
-    }
-    return result;
-}
-
 struct PieceCells {
     NumericArray connectivity;
     std::vector<std::uint64_t> offsets;
@@ -1174,13 +1171,9 @@ PieceCells readPiece(
     }
 
     const std::size_t localPointCount = pointArray.valueCount() / 3;
-    if (const auto declared = optionalCountAttribute(
-            piece,
-            "NumberOfPoints"
-        )) {
-        if (*declared != localPointCount) {
-            fail(context.path, "Piece NumberOfPoints does not match <Points>");
-        }
+    if (findAttribute(piece, "NumberOfPoints") &&
+        parseUnsignedAttribute(piece, "NumberOfPoints", context.path, "Piece") != localPointCount) {
+        fail(context.path, "Piece NumberOfPoints does not match <Points>");
     }
 
     const std::size_t vertexOffset = positions.size();
@@ -1247,10 +1240,9 @@ PieceCells readPiece(
     if (localCellCount == 0) {
         fail(context.path, "offsets must contain at least one cell end");
     }
-    if (const auto declared = optionalCountAttribute(piece, "NumberOfCells")) {
-        if (*declared != localCellCount) {
-            fail(context.path, "Piece NumberOfCells does not match offsets");
-        }
+    if (findAttribute(piece, "NumberOfCells") &&
+        parseUnsignedAttribute(piece, "NumberOfCells", context.path, "Piece") != localCellCount) {
+        fail(context.path, "Piece NumberOfCells does not match offsets");
     }
 
     std::vector<std::uint64_t> parsedOffsets(localCellCount + 1, 0);

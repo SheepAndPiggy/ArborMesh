@@ -152,6 +152,42 @@ void testAsciiPolyData(const std::filesystem::path& path) {
     }
 }
 
+void testNumericInput(const std::filesystem::path& path) {
+    const std::string xml = R"(<VTKFile type="UnstructuredGrid"><UnstructuredGrid>
+<Piece NumberOfPoints="3" NumberOfCells="+1">
+<Points><DataArray type="Float64" NumberOfComponents="3">
+0 -0.0 0 <![CDATA[ +1.0e+0 0 0 ]]> 0 <!-- y --> .1e1 0
+</DataArray></Points><Cells>
+<DataArray type="Int32" Name="connectivity">0 +1 2</DataArray>
+<DataArray type="Int64" Name="offsets">3</DataArray>
+<DataArray type="UInt8" Name="types">5</DataArray></Cells>
+<CellData><DataArray Name="source_face_ids" type="UInt64">+18446744073709551615</DataArray></CellData>
+</Piece></UnstructuredGrid></VTKFile>)";
+    writeFile(path, xml);
+    const auto valid = mesh::readVtu(path.string());
+    check(valid.attributes.source_face_ids.at(0) == UINT64_MAX &&
+          valid.geometry.positions.at(1).x == 1 && valid.geometry.positions.at(2).y == 1,
+          "signed prefixes, split text or maximum source ID");
+    auto reject = [&](const std::string& before, const std::string& after) {
+        auto invalid = xml;
+        invalid.replace(invalid.find(before), before.size(), after);
+        writeFile(path, invalid);
+        try { mesh::readVtu(path.string()); }
+        catch (const std::runtime_error&) { return; }
+        throw std::runtime_error("invalid VTU number accepted: " + after);
+    };
+    for (const auto* id : {"-1", "-", "++1", "18446744073709551616", "42 18446744073709551616"})
+        reject("+18446744073709551615", id);
+    reject("UInt64\">+18446744073709551615", "Float64\">18446744073709551616");
+    reject("UInt64\">+18446744073709551615", "Float64\">1e");
+    reject("0 +1 2", "0+1+2");
+    reject("0 +1 2", "0 +1 2 -");
+    reject("0 +1 2", "0 +1 2 9223372036854775808");
+    reject(".1e1 0", ".1e1 0 1e999");
+    reject("NumberOfCells=\"+1\"", "NumberOfCells=\"bad\"");
+    reject("NumberOfPoints=\"3\"", "NumberOfPoints=\"-18446744073709551613\"");
+}
+
 void testQuadProvenance(const std::filesystem::path& path) {
     writeFile(path, R"(<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">
 <UnstructuredGrid><Piece NumberOfPoints="4" NumberOfCells="3">
@@ -316,6 +352,7 @@ int main() {
             directory / ("arbormesh_raw_" + suffix + ".vtu");
 
         testAsciiPolyData(asciiPath);
+        testNumericInput(asciiPath);
         testQuadProvenance(asciiPath);
         testDiagonalGroups(asciiPath);
         testAppendedRawUnstructuredGrid(rawPath);
