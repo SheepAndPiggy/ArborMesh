@@ -211,7 +211,7 @@ struct Options {
         status == 0 ? stdout : stderr,
         "usage: %s --check-surface file.stl|file.vtu [--require-closed] [--resolve-quad-diagonals]\n"
         "   or: %s --check-volume volume.vtu [--min-scaled-jacobian value] [--check-interfaces]\n"
-        "   or: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
+        "   or: %s ( --stl <surface.stl> | --surface <surface.vtu> ) (--level L | --finest-edge h)\n"
         "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
         "          or --overset-config blocks.json; --seed is mandatory for OverSet\n"
@@ -265,6 +265,8 @@ Options parse(int argc, char** argv) {
     bool hasSizingParameter = false;
     bool hasDomain = false;
     bool hasRoot = false;
+    bool hasLevel=false;
+    std::optional<double> finest;
     unsigned roots[3]{};
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
@@ -431,6 +433,10 @@ Options parse(int argc, char** argv) {
         } else if (key == "--level") {
             need(1);
             o.level = integer();
+            hasLevel=true;
+        } else if (key=="--finest-edge") {
+            need(1);
+            finest=number();
         } else if (key == "--domain") {
             need(6);
             for (double& v : o.domain) v = number();
@@ -607,6 +613,14 @@ Options parse(int argc, char** argv) {
     }
     if (roots[0]) for (int a=0;a<3;++a)
         o.root[a]=mesh::rootSpacing(o.domain[a+3]-o.domain[a],roots[a]);
+    if (finest) {
+        if (hasLevel) throw std::invalid_argument("select --level or --finest-edge");
+        const auto g=octree::OcTreeData::describeGrid(
+            {{o.domain[0],o.domain[1],o.domain[2]},{o.domain[3],o.domain[4],o.domain[5]}},
+            {o.root[0],o.root[1],o.root[2]},!o.blocks.empty(),o.periodic);
+        o.level=mesh::levelForEdge(g.maxRootSize(),*finest,g.unitLevel);
+        std::cout<<"selected_level="<<o.level<<'\n';
+    }
     if (o.level < octree::kBaseLevel || o.level > 255) {
         throw std::invalid_argument("level must be in [1, 255] (1 = base grid, Foundation numbering)");
     }

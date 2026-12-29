@@ -84,6 +84,8 @@ Options parse(int argc,char** argv) {
     Options o;
     bool fieldParameter=false,featureSize=false;
     bool hasAxes=false,hasStride=false;
+    bool hasLevel=false;
+    std::optional<double> finest;
     feature::SizeFieldOptions field;
     int i=0;
     auto next=[&]() -> std::string_view {
@@ -125,7 +127,8 @@ Options parse(int argc,char** argv) {
         else if (key=="--export-every") {number(o.every);hasStride=true;}
         else if (key=="--domain") {point(o.domain.min);point(o.domain.max);}
         else if (key=="--root-count") {for (auto& count:o.roots) number(count);}
-        else if (key=="--level") number(o.level);
+        else if (key=="--level") {number(o.level);hasLevel=true;}
+        else if (key=="--finest-edge") number(finest.emplace());
         else if (key=="--repeat") {
             number(o.repeat);
             if (!o.repeat) throw std::invalid_argument("repeat count must be positive");
@@ -148,6 +151,15 @@ Options parse(int argc,char** argv) {
                 o.axes|=1u<<(c-'x');
             }
         } else throw std::invalid_argument("unknown option "+std::string(key));
+    }
+    if (finest) {
+        if (hasLevel) throw std::invalid_argument("select --level or --finest-edge");
+        const auto a=o.domain.min,b=o.domain.max;
+        const auto g=octree::OcTreeData::describeGrid(o.domain,
+            {mesh::rootSpacing(b.x-a.x,o.roots[0]),mesh::rootSpacing(b.y-a.y,o.roots[1]),
+             mesh::rootSpacing(b.z-a.z,o.roots[2])},false,octree::PeriodicAxes(o.axes));
+        o.level=mesh::levelForEdge(g.maxRootSize(),*finest,g.unitLevel);
+        std::cout<<"selected_level="<<o.level<<'\n';
     }
     if (o.devices.empty() || o.surface.empty() || !o.level || o.level>22 || o.seeds.empty() ||
         ((o.policy.forceStaging || o.policy.rebalance || o.policy.predict) && o.devices.size()==1))
@@ -339,7 +351,7 @@ int main(int argc,char** argv) {
         if (argc==2 && std::string_view(argv[1])=="--help") {
             std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] [--predict-load] [--rebalance] | --device i) --surface file\n"
                        "  [--feature-size [--gradation g] [--circle-points n] [--gap-layers n] [--sharp-angle d] [--stable-contacts]]\n"
-                       "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
+                       "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz (--level L | --finest-edge h)\n"
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
                        "  [--motion poses.txt [--pivot x y z] [--axis x y z] | --body-motion poses.txt]\n"
                        "  [--surface another.vtu ...] [--deform frames.txt] [--export-every N]\n"

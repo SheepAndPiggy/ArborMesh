@@ -5,6 +5,7 @@ import sys
 import tempfile
 from xml.etree import ElementTree as ET
 import re
+import struct
 
 
 def check(folder, two, three, inputs):
@@ -49,6 +50,23 @@ def check(folder, two, three, inputs):
             for suffix in ['.vtu','_periodic.csv']:
                 file=f'frame_{n}'+suffix
                 assert (folder/(filename+'root')/file).read_bytes()==(folder/(filename+'root-count')/file).read_bytes()
+
+        # Root widths follow actual tiling, including the OverSet end roots.
+        domain=['-2.125']+['-2']*(dims-1)+['2.125']+['2']*(dims-1)
+        common=[app,flag,inputs/filename,'--domain',*domain,'--seed',*(['1.8']*dims),
+                '--root',*(['1']*dims)]
+        threshold=(1.125 if filename=='blocks.json' else 1.0625)/16
+        bits,=struct.unpack('<Q',struct.pack('<d',threshold))
+        below,=struct.unpack('<d',struct.pack('<Q',bits-1))
+        for target,level in [(threshold,5),(below,6)]:
+            src=folder/(filename+str(level)+'-manual')
+            dst=folder/(filename+str(level)+'-auto')
+            call([*common,'--level',str(level)],src)
+            call([*common,'--finest-edge',str(target)],dst)
+            assert Path(str(src)+'.vtu').read_bytes()==Path(str(dst)+'.vtu').read_bytes()
+        for bad in [['--level','4','--finest-edge','.125'],['--finest-edge','.125','--level','4'],
+                    ['--finest-edge','0'],['--finest-edge','-1'],['--finest-edge','1.e-50']]:
+            call([*common,*bad],folder/'invalid-edge',False)
 
 
 if __name__=='__main__':

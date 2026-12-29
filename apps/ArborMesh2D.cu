@@ -40,7 +40,7 @@ struct Options {
 };
 void usage() {
     std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
-                 "  (--root dx dy | --root-count nx ny) --level L --seed x y --out prefix\n"
+                 "  (--root dx dy | --root-count nx ny) (--level L | --finest-edge h) --seed x y --out prefix\n"
                  "  Repeat --seed for separate static IBM fluid components.\n"
                  "  [--periodic x|y|xy]  pair translational edges in prefix_periodic.csv\n"
                  "  [--check-background]  audit complete background coverage, edges and balance\n"
@@ -64,6 +64,7 @@ void usage() {
 Options parse(int argc, char** argv) {
     Options o;
     bool domain = false, root = false, level = false;
+    std::optional<double> finest;
     unsigned roots[2]{};
     int index = 1;
     auto token = [&]() -> std::string {
@@ -151,6 +152,7 @@ Options parse(int argc, char** argv) {
         }
         else if (option == "--seed") o.seeds.push_back(point());
         else if (option == "--level") { o.level = depth(); level = true; }
+        else if (option == "--finest-edge") finest=number();
         else if (option == "--feature-size") o.feature = true;
         else if (option == "--wall-distance") o.distance = true;
         else if (option == "--tecplot") o.tecplot = true;
@@ -178,11 +180,17 @@ Options parse(int argc, char** argv) {
             o.regions.push_back(quadtree::RefineRegion::circle(center, radius, l, mode()));
         } else throw std::invalid_argument("Unknown option: " + option);
     }
-    if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || o.seeds.empty() || !level) {
-        throw std::invalid_argument("Required: --geometry or --overset-block, --root or --root-count, --domain --level --seed --out");
+    if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || o.seeds.empty()) {
+        throw std::invalid_argument("Required: --geometry or --overset-block, --root or --root-count, --domain --seed --out");
     }
+    if (level==bool(finest)) throw std::invalid_argument("select --level or --finest-edge");
     if (roots[0]) o.root={mesh::rootSpacing(o.domain.max.x-o.domain.min.x,roots[0]),
                           mesh::rootSpacing(o.domain.max.y-o.domain.min.y,roots[1])};
+    if (finest) {
+        const auto g=quadtree::QuadTreeData::describeGrid(o.domain,o.root,o.periodic);
+        o.level=mesh::levelForEdge(std::max(g.rootSize.x,g.rootSize.y),*finest,g.unitLevel);
+        std::cout<<"selected_level="<<unsigned(o.level)<<'\n';
+    }
     if (o.seeds.size()>1 && (!o.motion.empty() || !o.blocks.empty()))
         throw std::invalid_argument("2D motion and OverSet require exactly one --seed");
     if (o.cutFaces && !o.blocks.empty()) throw std::invalid_argument("--cut-faces requires 2D IBM");

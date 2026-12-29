@@ -260,6 +260,8 @@ class OcTreeData {
 public:
     OcTreeData() = default;
     OcTreeData(const Domain& domain, const mesh::Vec3d& baseSize, PeriodicAxes axes=PeriodicAxes::None);
+    // Query actual root widths and the lattice depth without allocating a tree.
+    static GridGeometry describeGrid(const Domain&,const mesh::Vec3d&,bool,PeriodicAxes);
 
     OcTreeData(const OcTreeData&) = delete;
     OcTreeData& operator=(const OcTreeData&) = delete;
@@ -366,7 +368,6 @@ private:
     friend class AdaptiveLayout3D;
     friend class Refinement3D;
     friend class MultiGpuIbm3D;
-    static GridGeometry describeGrid(const Domain&,const mesh::Vec3d&,bool,PeriodicAxes);
     struct LeafLimit {};
     BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit = 0,
                                  unsigned limit = 0);

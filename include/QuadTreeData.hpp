@@ -178,6 +178,7 @@ struct RefineRegion {
 class QuadTreeData {
 public:
     QuadTreeData(Domain domain, mesh2d::Vec2 baseSize,PeriodicAxes axes=PeriodicAxes::None);
+    static GridGeometry describeGrid(Domain domain,mesh2d::Vec2 baseSize,PeriodicAxes axes);
     void refineToSurface(const mesh2d::SurfaceData& surface, Level level);
     // Includes size refinement and balance, followed by exact CUT flags.
     void refineToSizeField(const mesh2d::SurfaceData& surface, const mesh2d::SizeField& field,

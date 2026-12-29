@@ -255,7 +255,8 @@ void validateLevel(GridGeometry grid, Level level) {
     }
 }
 }
-QuadTreeData::QuadTreeData(Domain domain, mesh2d::Vec2 baseSize,PeriodicAxes axes) {
+GridGeometry QuadTreeData::describeGrid(Domain domain,mesh2d::Vec2 baseSize,PeriodicAxes axes) {
+    GridGeometry grid_;
     if (unsigned(axes)>3) throw std::invalid_argument("Invalid 2D periodic axes");
     grid_.periodic=axes;
     grid_.upper=domain.max;
@@ -280,6 +281,11 @@ QuadTreeData::QuadTreeData(Domain domain, mesh2d::Vec2 baseSize,PeriodicAxes axe
     const std::uint64_t n = std::uint64_t{grid_.rootCount[0]} * grid_.rootCount[1];
     if (n > std::numeric_limits<unsigned>::max()) throw std::length_error("2D leaf index overflow");
     validateLevel(grid_, 1);
+    return grid_;
+}
+QuadTreeData::QuadTreeData(Domain domain,mesh2d::Vec2 baseSize,PeriodicAxes axes)
+    :grid_(describeGrid(domain,baseSize,axes)) {
+    const std::uint64_t n=std::uint64_t{grid_.rootCount[0]}*grid_.rootCount[1];
     codes_.resizeDiscard(n); levels_.resizeDiscard(n); flags_.resizeDiscard(n);
     flags_.fillBytes(0);
     roots<<<blocks(n), block>>>(grid_, n, codes_.data(), levels_.data());
