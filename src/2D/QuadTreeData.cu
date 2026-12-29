@@ -123,6 +123,31 @@ __global__ void scatter(DeviceView tree, const std::uint32_t* split, const std::
 }
 
 using Decision=mesh2d::motion::Sizing::Decision;
+// For a split, any witness strictly below the threshold is an upper
+// bound on the field. For a keep, clipping from above gives a valid
+// lower bound. Both can be carried as conservative signed margins.
+__device__ double sizeBound(mesh2d::SizeFieldView field,mesh2d::Vec2 point,double edge) {
+    double best=fmin(field.hMax,edge*1.25);
+    int stack[mesh2d::kStackSize],top=0;
+    stack[top++]=0;
+    while (top) {
+        const int node=stack[--top];
+        const auto box=field.surface.boxes[node];
+        const auto dx=fmax(0.,fmax(box.lo.x-point.x,point.x-box.hi.x));
+        const auto dy=fmax(0.,fmax(box.lo.y-point.y,point.y-box.hi.y));
+        // A max-norm lower bound avoids a square root on rejected nodes.
+        if (field.nodeMin[node]+field.gradient*fmax(dx,dy)>=best) continue;
+        if (node<field.surface.count-1) {
+            stack[top++]=field.surface.left[node];
+            stack[top++]=field.surface.right[node];
+        } else {
+            const auto& segment=field.sizedSegments[node-field.surface.count+1];
+            best=fmin(best,mesh2d::segmentEnvelope(segment,point,field.gradient));
+            if (edge>best*(1+8*DBL_EPSILON)) return best;
+        }
+    }
+    return best;
+}
 __global__ void movingFront(DeviceView tree,mesh2d::SurfaceView surface,mesh2d::SizeFieldView field,
                             Level limit,const unsigned* fresh,unsigned n,std::uint8_t* flags,
                             unsigned* split,const Decision* prior,unsigned count,Decision* saved,
@@ -150,7 +175,7 @@ __global__ void movingFront(DeviceView tree,mesh2d::SurfaceView surface,mesh2d::
         atomicAdd(&work->queries,1ull);
         double h=mesh2d::fieldInBox(field,box);
         for (int k=0;k<4 && !(edge>h*factor);++k)
-            h=fmin(h,mesh2d::fieldAt(field,{k&1 ? box.hi.x : box.lo.x,k&2 ? box.hi.y : box.lo.y}));
+            h=fmin(h,sizeBound(field,{k&1 ? box.hi.x : box.lo.x,k&2 ? box.hi.y : box.lo.y},edge));
         split[i]=edge>h*factor;
         return;
     }
@@ -175,7 +200,7 @@ __global__ void movingFront(DeviceView tree,mesh2d::SurfaceView surface,mesh2d::
         return;
     }
     atomicAdd(&work->queries,1ull);
-    const double target=mesh2d::fieldAt(field,point);
+    const double target=sizeBound(field,point,edge);
     saved[j].margin=target-edge/factor;
     split[i]=edge>target*factor;
 }
