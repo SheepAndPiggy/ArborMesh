@@ -1,0 +1,88 @@
+"""Create fixed-work motion inputs, or summarize runs of arbormesh_multi3d."""
+import argparse
+import csv
+import math
+from pathlib import Path
+import sys
+import xml.etree.ElementTree as ET
+
+
+def inputs(folder, template, cycles):
+    folder.mkdir()
+    tree = ET.parse(template)
+    points = tree.find('.//Points/DataArray')
+    xyz = list(map(float, points.text.split()))
+    if len(xyz) != 24 or any(abs(x) != .35 for x in xyz):
+        raise ValueError('expected examples/wall.vtu')
+    signs = [math.copysign(1., x) for x in xyz]
+
+    def wall(file, center, half):
+        points.text = ' '.join(str(center[i%3] + s*half[i%3]) for i, s in enumerate(signs))
+        tree.write(folder/file)
+
+    wall('moving.vtu', (0, 0, 0), (.176, .154, .139))
+    for label, side in zip(('1m', '10m', '50m', '100m'), (.645, 2.17, 5.10, 7.01)):
+        wall(label+'.vtu', (8, 2, 2), (side/2,)*3)
+    # The other body is stationary. Use identical modal coordinates even
+    # at cycle boundaries, so leaf count deltas can be compared exactly.
+    with (folder/'flex.disp').open('x') as out:
+        for sy in signs[1::3]:
+            print(.026, 0, .071+.019*sy, file=out)
+    with (folder/'move.txt').open('x') as out:
+        print('@mode flex.disp -', file=out)
+        for i in range(1 + 8*(cycles+1)):
+            print(i, math.sin((i%8)*math.pi/4), file=out)
+
+
+def samples(path, cycles):
+    records = []
+    for line in path.read_text().splitlines():
+        if line.startswith('frame='):
+            row = dict(item.split('=', 1) for item in line.split())
+            if int(row['frame']) != len(records) or int(row['held']) or float(row['write_s']):
+                raise ValueError(f'invalid timing frame in {path}')
+            records.append(dict(case=path.stem, **row, peak={}, live={}, calls={}))
+        elif line.startswith('device='):
+            fields = dict(item.split('=', 1) for item in line.split())
+            for key, name in [('peak','explicit_peak_bytes'), ('live','live_bytes'), ('calls','allocation_calls')]:
+                records[-1][key][int(fields['device'])] = fields[name]
+    if len(records) != 1 + 8*(cycles+1):
+        raise ValueError(f'incomplete timing series in {path}')
+    for i, row in enumerate(records):
+        if i >= 8 and row['leaves'] != records[i-8]['leaves']:
+            raise ValueError(f'inconsistent cycle in {path}')
+        for key in ('peak','live','calls'):
+            row[key] = '|'.join(row[key][k] for k in sorted(row[key]))
+    return records[9:]  # discard construction and one complete period
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('folder', type=Path)
+    p.add_argument('--wall', type=Path, default=Path('examples/wall.vtu'))
+    p.add_argument('--cycles', type=int, default=3)
+    p.add_argument('--summary', action='store_true', help='read *.log in folder and print measured frames')
+    args = p.parse_args()
+    if args.cycles <= 0:
+        p.error('need at least one measured cycle')
+    if not args.summary:
+        inputs(args.folder, args.wall, args.cycles)
+        return
+    writer = None
+    signature = None
+    for path in sorted(args.folder.glob('*.log')):
+        rows = samples(path, args.cycles)
+        delta = [int(row['leaves'])-int(rows[0]['leaves']) for row in rows]
+        if not any(delta) or (signature is not None and delta != signature):
+            raise ValueError(f'different local changes in {path}')
+        signature = delta
+        if writer is None:
+            writer = csv.DictWriter(sys.stdout, fieldnames=rows[0], lineterminator='\n')
+            writer.writeheader()
+        writer.writerows(rows)
+    if writer is None:
+        p.error('no motion logs')
+
+
+if __name__ == '__main__':
+    main()

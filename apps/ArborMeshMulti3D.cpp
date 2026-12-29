@@ -245,14 +245,26 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             write=elapsed(start);
         }
         const auto& s=mesh->stats();
+        rusage rss{};
+        getrusage(RUSAGE_SELF,&rss);
         std::cout<<"frame="<<i<<" time="<<poses.times[i]<<" held="<<s.held
                  <<" leaves="<<total<<" peak_owned="<<peak<<" changed_roots="<<s.changedRoots
                  <<" roots="<<s.rootCount<<" reused_leaves="<<s.reusedLeaves
                  <<" relocated="<<s.relocatedLeaves<<" migrated="<<s.migratedLeaves
+                 <<" assembled="<<s.assembledLeaves<<" balance_visits="<<s.balanceVisits
+                 <<" classified="<<s.classifiedLeaves<<" waves="<<s.waves
+                 <<" roots_s="<<s.roots<<" lbvh_s="<<s.geometry<<" adjacency_s="<<s.adjacency
+                 <<" host_merge_s="<<s.merge<<" halo_bytes="<<s.waveBytes
+                 <<" interface_host_bytes="<<s.hostInterfaceBytes<<" rss_kib="<<rss.ru_maxrss
                  <<" predict_s="<<s.prediction<<" refine_s="<<s.refine
                  <<" balance_s="<<s.balance<<" exchange_s="<<s.exchange
                  <<" migration_s="<<s.repartition<<" classify_s="<<s.classification
                  <<" update_s="<<update<<" write_s="<<write<<'\n';
+#ifdef ARBORMESH_TRACE_ALLOCATIONS
+        for (auto [device,info]:usage)
+            std::cout<<"device="<<device<<" explicit_peak_bytes="<<info.peak
+                     <<" live_bytes="<<info.live<<" allocation_calls="<<info.calls<<'\n';
+#endif
     }
     if (series) series->close();
 }

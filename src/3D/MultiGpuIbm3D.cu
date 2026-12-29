@@ -195,7 +195,7 @@ struct Part {
     gpu::DeviceArray<InterfaceFace3D> faces;
     gpu::DeviceArray<std::uint64_t> offsets;
     std::size_t splits=0;
-    std::uint64_t peerMoved=0,reused=0,relocated=0;
+    std::uint64_t peerMoved=0,reused=0,relocated=0,assembled=0;
     std::shared_ptr<Primary> primary;
 
     const gpu::DeviceArray<HaloLeaf3D>& outgoing(unsigned peer) const {
@@ -428,6 +428,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         if (!t.leafCount() && first==prior->plan.first[r] && end==prior->plan.first[r+1])
             p.primary=previous->parts[r]->primary;
         // Stitch contiguous old and new ranges once, just before balance.
+        p.assembled=total;
         t.nextCodes_.resizeDiscard(total);
         t.nextLevels_.resizeDiscard(total);
         t.nextFlags_.resizeDiscard(total);
@@ -466,6 +467,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     for (const auto& p:s.parts) {
         stats.reusedLeaves+=p->reused;
         stats.relocatedLeaves+=p->relocated;
+        stats.assembledLeaves+=p->assembled;
     }
 
     auto close=[&](bool useField) {
@@ -520,6 +522,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 }
             });
             ++stats.waves;
+            for (const auto& p:s.parts) stats.balanceVisits+=p->tree.leafCount();
             for (auto& p:s.parts) for (const auto& [peer,channel]:p->to) {
                 const auto bytes=p->outgoing(peer).size()*sizeof(HaloLeaf3D);
                 stats.waveBytes+=bytes;
@@ -671,6 +674,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     if (!options.sizing || stats.migratedLeaves) close(false);
 
     for (unsigned r=0;r<ranks;++r) s.offsets[r+1]=s.offsets[r]+s.parts[r]->tree.leafCount();
+    stats.classifiedLeaves=s.offsets.back();
     std::vector<partition::Border> borders(ranks);
     s.run(stats.adjacency,[&](unsigned r,Part& p) {
         p.to.clear();
