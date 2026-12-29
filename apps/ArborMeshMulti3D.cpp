@@ -1,5 +1,6 @@
 // Opt-in static IBM generator and matched one-device timing baseline.
 #include "MultiGpuIbm3D.hpp"
+#include "WindowIbm3D.hpp"
 #include "OcTreeVtuWriter.hpp"
 #include "RootSpacing.hpp"
 #include "SurfaceMesh.hpp"
@@ -72,6 +73,7 @@ struct Options {
     unsigned every=1;
     octree::Domain domain{};
     unsigned roots[3]{};
+    std::optional<octree::RootWindow3D> window;
     unsigned level=0;
     unsigned repeat=0;
     std::vector<mesh::Vec3d> seeds;
@@ -127,6 +129,12 @@ Options parse(int argc,char** argv) {
         else if (key=="--export-every") {number(o.every);hasStride=true;}
         else if (key=="--domain") {point(o.domain.min);point(o.domain.max);}
         else if (key=="--root-count") {for (auto& count:o.roots) number(count);}
+        else if (key=="--window-roots") {
+            if (o.window) throw std::invalid_argument("select one root window");
+            auto& box=o.window.emplace();
+            for (auto& begin:box.begin) number(begin);
+            for (auto& end:box.end) number(end);
+        }
         else if (key=="--level") {number(o.level);hasLevel=true;}
         else if (key=="--finest-edge") number(finest.emplace());
         else if (key=="--repeat") {
@@ -171,7 +179,8 @@ Options parse(int argc,char** argv) {
         throw std::invalid_argument("axis and pivot require --motion");
     if (!o.others.empty() && !o.policy.trackMotion)
         throw std::invalid_argument("multiple surfaces require a trajectory");
-    if (o.policy.trackMotion && (o.devices.size()<2 || o.repeat))
+    if (o.window && !o.policy.trackMotion) throw std::invalid_argument("--window-roots needs a trajectory");
+    if (o.policy.trackMotion && ((!o.window && o.devices.size()<2) || o.repeat))
         throw std::invalid_argument("moving IBM needs --devices without --repeat");
     if (hasStride && (!o.every || !o.policy.trackMotion || o.out.empty()))
         throw std::invalid_argument("--export-every requires motion, output, and a positive stride");
@@ -203,6 +212,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         series.emplace(dir/"motion.pvd");
     }
     std::unique_ptr<octree::MultiGpuIbm3D> mesh;
+    std::unique_ptr<octree::WindowIbm3D> window;
     mesh::Geometry wall;
     for (auto body:bodies) {
         if (body->positions.size()>UINT32_MAX-wall.positions.size())
@@ -225,14 +235,23 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             if (!(p.x>o.domain.min.x && p.x<o.domain.max.x && p.y>o.domain.min.y &&
                   p.y<o.domain.max.y && p.z>o.domain.min.z && p.z<o.domain.max.z))
                 throw std::invalid_argument("moving wall outside domain at frame "+std::to_string(i));
-        if (!mesh) mesh=std::make_unique<octree::MultiGpuIbm3D>(
+        if (o.window) {
+            if (!window) window=std::make_unique<octree::WindowIbm3D>(
+                o.devices,o.domain,size,wall,o.level,o.seeds,*o.window,axes,o.policy);
+            else window->updateGeometry(wall);
+        } else if (!mesh) mesh=std::make_unique<octree::MultiGpuIbm3D>(
             o.devices,o.domain,size,wall,o.level,o.seeds,axes,o.policy);
         else mesh->updateGeometry(wall);
         const double update=elapsed(begin);
         std::uint64_t total=0;
-        unsigned peak=0;
-        for (unsigned r=0;r<mesh->rankCount();++r) {
-            const auto n=mesh->view(r).count;
+        const auto regions=window ? window->regionCount() : 1u;
+        std::uint64_t peak=0,links=0;
+        for (unsigned r=0;r<o.devices.size();++r) {
+            std::uint64_t n=0;
+            for (unsigned j=0;j<regions;++j) {
+                n+=(window ? window->region(j) : *mesh).view(r).count;
+                if (window) links+=window->boundary(j,r).count;
+            }
             total+=n;
             peak=std::max(peak,n);
         }
@@ -240,14 +259,16 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         if (series && (i%o.every==0 || i+1==poses.times.size())) {
             const auto start=Clock::now();
             const auto name="frame_"+std::to_string(i);
-            mesh->write(dir/name,o.inlineVtu);
+            if (window) window->write(dir/name,o.inlineVtu);
+            else mesh->write(dir/name,o.inlineVtu);
             series->add(poses.times[i],name+"/mesh.pvtu");
             write=elapsed(start);
         }
-        const auto& s=mesh->stats();
+        const auto& s=window ? window->stats() : mesh->stats();
         rusage rss{};
         getrusage(RUSAGE_SELF,&rss);
         std::cout<<"frame="<<i<<" time="<<poses.times[i]<<" held="<<s.held
+                 <<" regions="<<regions<<" window_pairs="<<links/2
                  <<" leaves="<<total<<" peak_owned="<<peak<<" changed_roots="<<s.changedRoots
                  <<" roots="<<s.rootCount<<" reused_leaves="<<s.reusedLeaves
                  <<" relocated="<<s.relocatedLeaves<<" migrated="<<s.migratedLeaves
@@ -367,6 +388,7 @@ int main(int argc,char** argv) {
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
                        "  [--motion poses.txt [--pivot x y z] [--axis x y z] | --body-motion poses.txt]\n"
                        "  [--surface another.vtu ...] [--deform frames.txt] [--export-every N]\n"
+                       "  [--window-roots i0 j0 k0 i1 j1 k1] (motion only, zero-based, upper end excluded)\n"
                        "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";
             return 0;

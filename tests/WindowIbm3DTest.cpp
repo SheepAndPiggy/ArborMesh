@@ -1,0 +1,278 @@
+// Opt-in GPU test. The independent complete tree and its face table are
+// intentionally outside the timing driver and have their own memory cost.
+#include "WindowIbm3D.hpp"
+#include "FacePatches3D.hpp"
+#include "SurfaceMesh.hpp"
+#include "../apps/VertexSequence.hpp"
+#include <algorithm>
+#include <iostream>
+#include <numeric>
+#include <set>
+#include <tuple>
+
+namespace {
+using namespace octree;
+void check(bool ok,const char* reason) {if (!ok) throw std::runtime_error(reason);}
+template<class T>
+std::vector<T> read(const T* p,unsigned n) {
+    std::vector<T> out(n);
+    if (n) gpu::check(cudaMemcpy(out.data(),p,n*sizeof(T),cudaMemcpyDeviceToHost),"read window data");
+    return out;
+}
+
+struct Rank {
+    std::vector<unsigned> global;
+    std::vector<InterfaceFace3D> faces;
+    std::vector<HaloLeaf3D> ghosts;
+    std::vector<WindowFace3D> links;
+};
+
+void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHostData& data,bool allFaces) {
+    const unsigned n=mesh.region(0).rankCount();
+    const auto count=data.codes.size();
+    std::vector<unsigned> owner(count,UINT32_MAX);
+    std::vector<Rank> ranks(mesh.regionCount()*n);
+    for (unsigned w=0;w<mesh.regionCount();++w) {
+        const auto& part=mesh.region(w);
+        unsigned pos=0;
+        std::vector<std::uint64_t> offsets{0};
+        for (unsigned r=0;r<n;++r) offsets.push_back(offsets.back()+part.view(r).count);
+        for (unsigned r=0;r<n;++r) {
+            gpu::check(cudaSetDevice(part.device(r)),"select test rank");
+            const auto v=part.view(r);
+            const auto leaves=part.download(r);
+            check(v.grid==reference.grid() && v.rank==r && v.base==offsets[r] && v.rankCount==n &&
+                  read(v.offsets,n+1)==offsets,"lattice or prefix");
+            auto& row=ranks[w*n+r];
+            row.global.reserve(v.count);
+            for (unsigned k=0;k<v.count;++k) {
+                while (pos<count && data.codes[pos]<leaves.codes[k]) ++pos;
+                check(pos<count && data.codes[pos]==leaves.codes[k] && data.levels[pos]==leaves.levels[k] &&
+                      data.flags[pos]==leaves.flags[k] && data.zones[pos]==leaves.zones[k],"wrong leaf or zone");
+                check(owner[pos]==UINT32_MAX,"duplicate leaf");
+                owner[pos]=w*n+r;
+                row.global.push_back(pos++);
+            }
+            row.faces=read(v.faces,v.faceCount);
+            row.ghosts=read(v.ghosts,v.ghostCount);
+            const auto seam=mesh.boundary(w,r);
+            row.links=read(seam.data,seam.count);
+        }
+    }
+    check(std::find(owner.begin(),owner.end(),UINT32_MAX)==owner.end(),"missing leaf");
+
+    using Key=std::tuple<unsigned,unsigned,unsigned,unsigned,bool>;
+    std::set<Key> actual;
+    unsigned seam=0,hanging=0;
+    for (unsigned p=0;p<ranks.size();++p) {
+        const auto w=p/n,r=p%n;
+        const auto& a=ranks[p];
+        for (unsigned i=0;i<a.faces.size();++i) {
+            const auto f=a.faces[i];
+            check(f.peer<n && f.peer!=r,"wrong peer");
+            const auto& b=ranks.at(w*n+f.peer);
+            const auto back=b.faces.at(f.reverse);
+            const auto g=a.ghosts.at(f.ghost);
+            const auto remote=b.global.at(g.local);
+            check(back.peer==r && back.reverse==i && back.local==g.local && back.owner!=f.owner &&
+                  back.direction==(f.direction^1) && back.quadrant==f.quadrant && back.periodic==f.periodic,
+                  "wrong reverse face");
+            check(data.codes[remote]==g.code && data.levels[remote]==g.level &&
+                  data.flags[remote]==g.flags && data.zones[remote]==g.zone,"stale ghost");
+            if (f.owner) check(actual.emplace(a.global.at(f.local),remote,f.direction,f.quadrant,f.periodic).second,
+                               "duplicate face");
+        }
+        for (unsigned i=0;i<a.links.size();++i) {
+            const auto f=a.links[i];
+            check(mesh.regionCount()==2 && f.peer<n,"wrong peer on window");
+            const auto& b=ranks.at((1-w)*n+f.peer);
+            const auto back=b.links.at(f.reverse);
+            check(back.peer==r && back.reverse==i && back.local==f.remote && back.remote==f.local &&
+                  back.owner!=f.owner && back.direction==(f.direction^1) && back.quadrant==f.quadrant,
+                  "wrong reverse on window");
+            if (f.owner) {
+                check(actual.emplace(a.global.at(f.local),b.global.at(f.remote),f.direction,f.quadrant,false).second,
+                      "duplicate window face");
+                ++seam;
+                hanging+=f.quadrant<4;
+            }
+        }
+    }
+    check((seam!=0)==(mesh.regionCount()==2),"missing window pairs");
+    gpu::check(cudaSetDevice(0),"restore reference device");
+    if (allFaces) {
+        mesh3d::FacePatches3D faces;
+        const auto v=faces.build(reference.deviceView());
+        for (unsigned i=0;i<v.count;) {
+            const unsigned chunk=std::min(v.count-i,1u<<20);
+            for (auto f:read(v.patches+i,chunk)) {
+                if (f.neighbor==mesh3d::missing || owner[f.owner]==owner[f.neighbor]) continue;
+                check(actual.erase(Key{f.owner,f.neighbor,f.direction,f.ownerPart,
+                                       f.boundary==mesh3d::Boundary::Periodic})==1,"missing interface");
+            }
+            i+=chunk;
+        }
+        check(actual.empty(),"extra interface");
+    }
+    std::cout<<" seam="<<seam<<" hanging="<<hanging<<" checked_faces="<<allFaces;
+}
+
+mesh::Geometry combine(mesh::Geometry wall,const mesh::Geometry& other) {
+    const unsigned n=wall.positions.size();
+    for (auto p:other.positions) wall.positions.push_back(p);
+    for (auto t:other.triangles) wall.triangles.push_back({n+t.v0,n+t.v1,n+t.v2});
+    return wall;
+}
+
+struct Test {
+    Domain domain{{-4,-4,-4},{12,8,8}};
+    mesh::Vec3d spacing{1,1,1};
+    std::vector<mesh::Vec3d> seeds{{-3.5,-3.5,-3.5}};
+    RootWindow3D window{{2,2,2},{6,6,6}};
+    PeriodicAxes axes=PeriodicAxes::X|PeriodicAxes::Z;
+    Level level=6;
+    MultiGpuIbmOptions policy;
+    std::unique_ptr<WindowIbm3D> mesh;
+    std::vector<PartitionView3D> frozen;
+    OcTreeHostData previous;
+
+    void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,bool faces=true) {
+        gpu::check(cudaSetDevice(0),"reference device");
+        if (!mesh) mesh=std::make_unique<WindowIbm3D>(devices,domain,spacing,wall,level,seeds,window,axes,policy);
+        else mesh->updateGeometry(wall);
+        int device;
+        gpu::check(cudaGetDevice(&device),"current device");
+        check(!device && mesh->stats().held==hold,"frame state");
+        const auto& stats=mesh->stats();
+        std::cout<<"frame="<<stats.frame<<" regions="<<mesh->regionCount();
+        check(mesh->regionCount()==(local ? 2u : 1u),"unexpected regional fallback");
+        if (local) {
+            for (unsigned r=0;r<devices.size();++r) {
+                const auto v=mesh->region(0).view(r);
+                if (stats.frame==1) frozen.push_back(v);
+                const auto old=frozen.at(r);
+                check(v.count==old.count && v.codes==old.codes && v.levels==old.levels &&
+                      v.flags==old.flags && v.zones==old.zones && v.ghosts==old.ghosts &&
+                      v.faces==old.faces && v.offsets==old.offsets,"background was replaced");
+            }
+            if (!hold && stats.frame>1) {
+                std::uint64_t expected=0;
+                for (unsigned r=0;r<devices.size();++r) expected+=mesh->region(1).view(r).count;
+                check(expected==stats.classifiedLeaves,"global labeling reached background");
+            }
+        }
+        surface::SurfaceData shape(wall);
+        OcTreeData tree(domain,spacing,axes);
+        if (policy.sizing) {
+            const auto h=tree.grid().maxRootSize();
+            feature::SizeField field(shape,std::ldexp(h,1-int(level)),h,*policy.sizing);
+            tree.refineToSizeField(shape,field,level);
+        } else {
+            tree.refineToSurface(shape,level);
+            tree.balance();
+        }
+        tree.classifyZonesFromSeeds(seeds);
+        auto current=tree.download();
+        compare(*mesh,tree,current,faces);
+        std::size_t kept=0,changed=0,i=0;
+        for (unsigned k=0;k<current.codes.size();++k) {
+            while (i<previous.codes.size() && previous.codes[i]<current.codes[k]) ++i;
+            if (i<previous.codes.size() && previous.codes[i]==current.codes[k] && previous.levels[i]==current.levels[k]) {
+                ++kept;
+                changed+=current.flags[k]!=previous.flags[i] || current.zones[k]!=previous.zones[i];
+            }
+        }
+        std::cout<<" leaves="<<current.codes.size()<<" new="<<current.codes.size()-kept
+                 <<" removed="<<previous.codes.size()-kept<<" changed="<<changed<<std::endl;
+        previous=std::move(current);
+    }
+};
+
+void run(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,bool large) {
+    mesh::Geometry small=mesh::SurfaceMesh((dir/"moving.vtu").string()).geometry();
+    mesh::Geometry far=mesh::SurfaceMesh((dir/(scale+".vtu")).string()).geometry();
+    const mesh::Geometry* bodies[]={&small,&far};
+    motion_io::VertexSequence frames(dir/"move.txt",bodies);
+    Test t;
+    t.policy.predict=true;
+    if (large) t.level=9;
+    for (unsigned i=0;i<=8;++i) {
+        auto body=small;
+        body.positions=frames.read(i,0,small);
+        t.step(devices,combine(body,far),true,false,!large || i==2);
+    }
+    if (large) return;
+    auto wall=combine(small,far);
+    t.step(devices,wall,true,true);
+    auto invalid=wall;
+    invalid.triangles.front().v0=12;
+    bool rejected=false;
+    try {t.mesh->updateGeometry(invalid);}
+    catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected && t.mesh->stats().frame==10,"bad topology published");
+    invalid=wall;
+    invalid.positions[0]=t.seeds.front();
+    rejected=false;
+    try {t.mesh->updateGeometry(invalid);}
+    catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected && t.mesh->stats().frame==10,"seed CUT damaged the committed window");
+    auto moved=wall;
+    for (unsigned i=0;i<8;++i) moved.positions[i].z+=.055;
+    t.step(devices,moved,true);
+    for (unsigned i=0;i<8;++i) moved.positions[i].x+=3.1;
+    t.step(devices,moved,false);
+    t.step(devices,moved,false,true);
+    t.step(devices,wall,false);
+
+    // A stationary enclosing shell separates the moving fluid cavity
+    // from the only seed. No window component may become fluid.
+    Test cavity;
+    cavity.domain={{-7,-7,-7},{7,7,7}};
+    cavity.window={{5,5,5},{9,9,9}};
+    cavity.seeds={{-6.5,-6.5,-6.5}};
+    cavity.policy.rebalance=cavity.policy.forceStaging=true;
+    cavity.level=4;
+    auto shell=small;
+    for (auto& p:shell.positions) p={std::copysign(4.41,p.x),std::copysign(4.37,p.y),std::copysign(4.23,p.z)};
+    cavity.step(devices,combine(small,shell),true);
+    auto bend=small;
+    for (auto& p:bend.positions) p.x+=p.y*.6;
+    cavity.step(devices,combine(bend,shell),true);
+
+    Test inside;
+    inside.seeds.push_back({.61,.41,.36});
+    inside.step(devices,wall,false);
+    Test guard;
+    for (auto& p:moved.positions) p.x-=1.52;
+    guard.step(devices,moved,false);
+    Test sized;
+    sized.policy.sizing.emplace();
+    sized.policy.sizing->gradation=2.5;
+    sized.policy.sizing->stableContacts=true;
+    sized.level=5;
+    sized.step(devices,wall,false);
+
+    Test anisotropic;
+    anisotropic.domain={{-4,-3,-5},{12,6,10}};
+    anisotropic.spacing={1,.75,1.25};
+    anisotropic.seeds={{-3.9,-2.8,-4.9}};
+    anisotropic.axes=PeriodicAxes::All;
+    anisotropic.policy.predict=anisotropic.policy.rebalance=true;
+    anisotropic.step(devices,wall,true);
+    anisotropic.step(devices,combine(bend,far),true);
+}
+
+} // namespace
+
+int main(int argc,char** argv) {
+    try {
+        check(argc==2 || argc==3,"usage: window_ibm_test input-directory [1m|10m|50m|100m]");
+        int n;
+        gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
+        check(n>0,"select idle GPUs with CUDA_VISIBLE_DEVICES");
+        std::vector<int> devices(n);
+        std::iota(devices.rbegin(),devices.rend(),0);
+        run(devices,argv[1],argc==3 ? argv[2] : "1m",argc==3);
+        std::cout<<"window checks passed on "<<n<<" devices\n";
+    } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
+}

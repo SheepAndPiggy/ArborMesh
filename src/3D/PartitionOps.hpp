@@ -37,6 +37,19 @@ struct Roots {
 };
 Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=nullptr,bool exterior=false);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
+
+struct Subdomain {
+    const RootWindow3D* window=nullptr;
+    bool exterior=false;
+    // Innermost or outermost one-root shell, including edges and corners.
+    std::vector<std::vector<HaloLeaf3D>> shell;
+};
+void selectShell(const GridGeometry& grid,const Roots& plan,Subdomain& part);
+
+struct Changes {
+    surface::BoxD before,after;
+};
+Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool all);
 // Closed old/new bounds of changed triangles. For nonlocal sizing, pass
 // the field's full support radius to expand both complete surface bounds.
 std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& grid,

@@ -49,7 +49,7 @@ def series(pvd):
     return result
 
 
-def compare(ref,actual):
+def compare(ref,actual,by_position=False):
     original = series(ref)
     computed = series(actual)
     if not original or original.keys()!=computed.keys():
@@ -57,12 +57,23 @@ def compare(ref,actual):
     total = 0
     for time,file in computed.items():
         expected = arrays(original[time])
+        if by_position:
+            # Disjoint root windows have independent Morton sequences.
+            # A non-overlapping leaf tiling has unique minimum corners.
+            index = {tuple(x):i for i,x in enumerate(expected['corners'].min(axis=1))}
+            if len(index)!=len(expected['types']):
+                raise ValueError('duplicate reference leaf')
         start = 0
         for piece in ET.parse(file).iter('Piece'):
             part = arrays(file.parent/piece.get('Source'))
             end = start+len(part['types'])
+            selection = slice(start,end)
+            if by_position:
+                selection = [index.pop(tuple(x), -1) for x in part['corners'].min(axis=1)]
+                if -1 in selection:
+                    raise ValueError(f'{file} missing or duplicate leaf at t={time}')
             for name in ('types','level','surface','zone','corners'):
-                if not np.array_equal(part[name],expected[name][start:end]):
+                if not np.array_equal(part[name],expected[name][selection]):
                     raise ValueError(f'{file} {piece.get("Source")} {name} differs at t={time}')
             start = end
         if not start or start!=len(expected['types']):
@@ -75,5 +86,6 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference',type=Path)
     parser.add_argument('partitions',type=Path)
+    parser.add_argument('--by-position',action='store_true',help='match disjoint regions by minimum corner')
     args=parser.parse_args()
-    compare(args.reference,args.partitions)
+    compare(args.reference,args.partitions,args.by_position)

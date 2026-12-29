@@ -118,6 +118,22 @@ __global__ void gatherLabels(const unsigned* labels,const HaloLeaf3D* border,uns
     if (k<n) out[k]=labels[border[k].local];
 }
 
+__global__ void gatherShell(OcTreeDeviceView t,Range rank,HaloLeaf3D* shell,unsigned n) {
+    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k>=n) return;
+    const auto i=locate(t,rank,shell[k].code);
+    if (i>=t.count || t.codes[i]!=shell[k].code) return;
+    const auto level=t.levels[i];
+    // One L1 leaf or exactly eight L2 siblings. An invalid row stays
+    // at level zero so the caller cannot reuse an unverified boundary.
+    if (level>kBaseLevel+1) return;
+    const auto count=level==kBaseLevel ? 1u : 8u;
+    if (count>t.count-i) return;
+    for (unsigned j=i;j<i+count;++j)
+        if (t.levels[j]!=level || (t.flags[j]&LeafSurface) || t.zones[j]!=t.zones[i]) return;
+    shell[k]={t.codes[i],i,level,0,t.zones[i]};
+}
+
 __global__ void assignZones(OcTreeDeviceView t,const unsigned* labels,const unsigned* fluid,
                             unsigned n,std::uint8_t* zones) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -298,19 +314,22 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
 
 MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
                      const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
-                     PeriodicAxes axes,const MultiGpuIbmOptions& options,const State* previous) {
+                     PeriodicAxes axes,const MultiGpuIbmOptions& options,const State* previous,
+                     partition::Subdomain* region) {
     const bool forceStaging=options.forceStaging;
     const std::set<int> unique(devices.begin(),devices.end());
-    if (devices.size()<2 || devices.size()>UINT32_MAX || unique.size()!=devices.size() || *unique.begin()<0)
+    if (devices.size()<(region ? 1u : 2u) || devices.size()>UINT32_MAX ||
+        unique.size()!=devices.size() || *unique.begin()<0)
         throw std::invalid_argument("at least two distinct device ordinals required");
     const unsigned ranks=devices.size();
     const auto start=Clock::now();
     const auto g=OcTreeData::describeGrid(domain,spacing,false,axes);
     if (surface.triangles.empty()) throw std::invalid_argument("static IBM needs a surface");
-    if (level<kBaseLevel || level>g.unitLevel || seeds.empty() || seeds.size()>UINT32_MAX)
+    if (level<kBaseLevel || level>g.unitLevel || (seeds.empty() && !region) || seeds.size()>UINT32_MAX)
         throw std::invalid_argument("invalid static IBM depth or seeds");
     const auto* prior=previous ? previous->history.get() : nullptr;
-    auto plan=prior ? prior->plan : partition::divide(g,ranks);
+    auto plan=prior ? prior->plan : partition::divide(g,ranks,region ? region->window : nullptr,
+                                                     region && region->exterior);
     const auto radius=options.sizing ? (g.maxRootSize()-std::ldexp(g.maxRootSize(),1-int(level)))/
                                       (options.sizing->gradation-1) : 0.;
     const auto dirty=prior ? partition::changedRoots(plan,g,prior->wall,surface,radius) :
@@ -353,7 +372,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             p.sizing.emplace(p.geometry,std::ldexp(h,1-int(level)),h,*options.sizing);
         }
     });
-    if (options.predict && level>1) {
+    if (options.predict && ranks>1 && level>1) {
         const auto begin=Clock::now();
         auto weights=prior ? prior->forecast : std::vector<unsigned>(plan.codes.size());
         s.run(stats.prediction,[&](unsigned r,Part& p) {
@@ -495,6 +514,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             });
             // Only indices are compacted. No host copy of either leaf array.
             s.run(stats.balance,[&](unsigned r,Part& p) {
+                if (p.to.empty()) return;
                 const auto t=p.tree.deviceView();
                 auto& ids=p.tree.front_;
                 ids.resizeDiscard(t.count);
@@ -585,7 +605,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
 
     for (const auto& p:s.parts) stats.maxBefore=std::max(stats.maxBefore,unsigned(p->tree.leafCount()));
     stats.maxAfter=stats.maxBefore;
-    if (options.rebalance || s.history) {
+    if ((options.rebalance && ranks>1) || s.history) {
         const auto before=Clock::now();
         s.run(stats.repartition,[&](unsigned r,Part& p) {
             auto& t=p.tree;
@@ -620,8 +640,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             std::inclusive_scan(weights.begin(),weights.end(),prefix.begin()+1,
                                 std::plus<std::uint64_t>{},std::uint64_t{0});
         }
-        const auto move=options.rebalance ? partition::rebalance(plan,g,weights) : Migration{};
-        if (options.rebalance) stats.maxAfter=move.after;
+        const auto move=options.rebalance && ranks>1 ? partition::rebalance(plan,g,weights) : Migration{};
+        if (options.rebalance && ranks>1) stats.maxAfter=move.after;
         stats.migratedLeaves=move.moved;
         if (move.moved) {
             if (options.sizing) s.run(stats.repartition,[](unsigned,Part& p) {p.to.clear();});
@@ -693,12 +713,14 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         const auto t=p.tree.deviceView();
         const auto* labels=p.tree.labelComponents(t.flags,p.bits.data());
         p.bits.reset();
-        gpu::DeviceArray<unsigned> gathered(p.border.size());
-        gatherLabels<<<blocks(p.border.size()),threads>>>(labels,p.border.data(),p.border.size(),gathered.data());
-        check(cudaGetLastError(),"gather interface labels");
-        b.labels=gathered.download();
-        b.leaves=p.border.download();
-        p.border.reset();
+        if (!p.border.empty()) {
+            gpu::DeviceArray<unsigned> gathered(p.border.size());
+            gatherLabels<<<blocks(p.border.size()),threads>>>(labels,p.border.data(),p.border.size(),gathered.data());
+            check(cudaGetLastError(),"gather interface labels");
+            b.labels=gathered.download();
+            b.leaves=p.border.download();
+            p.border.reset();
+        }
         for (auto seed:points[r]) {
             const auto i=p.tree.locateSeed(seed);
             std::uint8_t flags;
@@ -718,6 +740,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     }
     stats.merge=std::chrono::duration<double>(Clock::now()-reconcile).count();
     stats.classification+=stats.merge;
+    if (region && region->window) partition::selectShell(g,plan,*region);
     s.run(stats.classification,[&](unsigned r,Part& p) {
         p.ghosts.upload(result[r].ghosts);
         p.offsets.upload(s.offsets);
@@ -731,7 +754,17 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         check(cudaGetLastError(),"classify partition");
         t.zonesValid_=true;
         t.labels_.reset();
+        if (region && region->window && !region->shell[r].empty()) {
+            auto& rows=region->shell[r];
+            p.border.upload(rows);
+            gatherShell<<<blocks(rows.size()),threads>>>(t.deviceView(),plan.ranges[r],p.border.data(),rows.size());
+            check(cudaGetLastError(),"inspect window guard layer");
+            rows=p.border.download();
+            p.border.reset();
+        }
     });
+    if (region) for (const auto& rows:region->shell)
+        stats.hostInterfaceBytes+=2*rows.size()*sizeof(HaloLeaf3D);
     s.workers.reset();
     stats.total=std::chrono::duration<double>(Clock::now()-start).count();
 }
@@ -785,14 +818,21 @@ OcTreeHostData MultiGpuIbm3D::download(unsigned rank) const {
 }
 
 void MultiGpuIbm3D::write(const std::filesystem::path& dir,bool inlineVtu) const {
+    const MultiGpuIbm3D* pieces[]={this};
+    writePieces(pieces,dir,inlineVtu);
+}
+
+void MultiGpuIbm3D::writePieces(std::span<const MultiGpuIbm3D* const> pieces,
+                               const std::filesystem::path& dir,bool inlineVtu) {
     if (!std::filesystem::create_directory(dir))
         throw std::invalid_argument("partition output requires a new directory");
     RestoreDevice restore;
-    for (unsigned r=0;r<rankCount();++r) {
-        check(cudaSetDevice(device(r)),"write IBM partition");
-        const auto file=(dir/("part"+std::to_string(r)+".vtu")).string();
-        if (inlineVtu) writeVtuInline(file,state_->parts[r]->tree);
-        else writeVtu(file,state_->parts[r]->tree);
+    unsigned count=0;
+    for (auto* part:pieces) for (unsigned r=0;r<part->rankCount();++r) {
+        check(cudaSetDevice(part->device(r)),"write IBM partition");
+        const auto file=(dir/("part"+std::to_string(count++)+".vtu")).string();
+        if (inlineVtu) writeVtuInline(file,part->state_->parts[r]->tree);
+        else writeVtu(file,part->state_->parts[r]->tree);
     }
     std::ofstream out(dir/"mesh.pvtu");
     out.exceptions(std::ios::failbit|std::ios::badbit);
@@ -805,7 +845,7 @@ void MultiGpuIbm3D::write(const std::filesystem::path& dir,bool inlineVtu) const
 </PCellData>
 <PPoints><PDataArray type="Float64" Name="Points" NumberOfComponents="3"/></PPoints>
 )";
-    for (unsigned r=0;r<rankCount();++r)
+    for (unsigned r=0;r<count;++r)
         out<<"<Piece Source=\"part"<<r<<".vtu\"/>\n";
     out<<R"(</PUnstructuredGrid>
 </VTKFile>

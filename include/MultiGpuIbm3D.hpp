@@ -8,6 +8,8 @@
 
 namespace octree {
 
+namespace partition {struct Subdomain;}
+
 struct MultiGpuIbmOptions {
     bool forceStaging=false, rebalance=false, predict=false;
     std::optional<feature::SizeFieldOptions> sizing{};
@@ -58,11 +60,15 @@ public:
     // Creates one VTU per device and a PVTU descriptor in a new directory.
     void write(const std::filesystem::path& directory,bool inlineVtu=false) const;
 private:
+    friend class WindowIbm3D;
     struct State;
     std::unique_ptr<State> state_;
     MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
         const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
-        PeriodicAxes axes,const MultiGpuIbmOptions& options,const State* previous);
+        PeriodicAxes axes,const MultiGpuIbmOptions& options,const State* previous,
+        partition::Subdomain* region=nullptr);
+    static void writePieces(std::span<const MultiGpuIbm3D* const> pieces,
+                            const std::filesystem::path& directory,bool inlineVtu);
 };
 
 } // namespace octree

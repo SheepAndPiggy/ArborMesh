@@ -7,8 +7,7 @@
 
 namespace octree::partition {
 
-std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
-    const mesh::Geometry& old,const mesh::Geometry& next,double support) {
+Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool all) {
     if (old.positions.size()!=next.positions.size() || old.triangles.size()!=next.triangles.size())
         throw std::invalid_argument("moving surface must retain its connectivity");
     auto differs=[&](unsigned i) {
@@ -31,12 +30,19 @@ std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
         const auto& b=next.triangles[i];
         if (a.v0!=b.v0 || a.v1!=b.v1 || a.v2!=b.v2)
             throw std::invalid_argument("changed moving triangle indices");
-        if (!support && !differs(a.v0) && !differs(a.v1) && !differs(a.v2)) continue;
+        if (!all && !differs(a.v0) && !differs(a.v1) && !differs(a.v2)) continue;
         for (auto j:{a.v0,a.v1,a.v2}) {
             include(before,old.positions[j]);
             include(after,next.positions[j]);
         }
     }
+    return {before,after};
+}
+
+std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
+    const mesh::Geometry& old,const mesh::Geometry& next,double support) {
+    const auto [before,after]=changedBounds(old,next,support!=0);
+    const auto inf=std::numeric_limits<double>::infinity();
     std::vector<std::uint8_t> changed(plan.codes.size());
     for (std::size_t i=0;i<plan.codes.size();++i) {
         const auto root=cellBox(g,plan.codes[i],kBaseLevel);
@@ -130,7 +136,7 @@ Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,boo
                      morton::encode(last[0],last[1],last[2]),exterior};
         total=exterior ? total-volume : volume;
     }
-    if (!ranks || (!window && ranks<2) || total<ranks || total>UINT32_MAX)
+    if (!ranks || total<ranks || total>UINT32_MAX)
         throw std::invalid_argument("partition requires at least one root per device and 32-bit root indices");
     plan.codes.reserve(total);
     for (unsigned z=lo[2];z<hi[2];z+=h)
@@ -144,6 +150,34 @@ Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,boo
     for (std::uint64_t i=0;i<=ranks;++i) plan.first.push_back(unsigned(total*i/ranks));
     discover(plan,g);
     return plan;
+}
+
+void selectShell(const GridGeometry& g,const Roots& plan,Subdomain& part) {
+    const auto& box=*part.window;
+    unsigned lo[3],hi[3];
+    for (int a=0;a<3;++a) {
+        if (!box.begin[a] || box.end[a]>=g.rootCount[a] || box.end[a]-box.begin[a]<3)
+            throw std::invalid_argument("root window needs an interior and an exterior guard layer");
+        lo[a]=box.begin[a]-part.exterior;
+        hi[a]=box.end[a]+part.exterior;
+    }
+    const auto h=unitsPerRoot(g);
+    part.shell.assign(plan.ranges.size(),{});
+    // Visit only the six faces. Shrink the tangential ranges after
+    // each axis so edges and corners are emitted exactly once.
+    unsigned u[3];
+    for (int a=0;a<3;++a) {
+        const auto b=(a+1)%3,c=(a+2)%3;
+        for (auto side:{lo[a],hi[a]-1}) {
+            u[a]=side;
+            for (u[b]=lo[b];u[b]<hi[b];++u[b]) for (u[c]=lo[c];u[c]<hi[c];++u[c]) {
+                const auto code=morton::encode(u[0]*h,u[1]*h,u[2]*h);
+                part.shell[owner(plan.ranges,code)].push_back({code,0,0,0,0});
+            }
+        }
+        ++lo[a];
+        --hi[a];
+    }
 }
 
 Migration rebalance(Roots& plan,const GridGeometry& g,std::span<const unsigned> weights) {
@@ -233,10 +267,17 @@ std::uint64_t id(unsigned rank,unsigned component) {
 
 std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> ranges,
                            std::span<Border> border) {
-    if (ranges.size()!=border.size() || ranges.size()<2 || ranges.size()>UINT32_MAX)
+    if (ranges.size()!=border.size() || ranges.empty() || ranges.size()>UINT32_MAX)
         throw std::invalid_argument("invalid interface partition count");
     const unsigned ranks=ranges.size();
     std::vector<Stitch> result(ranks);
+    if (ranks==1) {
+        auto& labels=result.front().fluidLabels;
+        labels=border.front().seeds;
+        std::sort(labels.begin(),labels.end());
+        labels.erase(std::unique(labels.begin(),labels.end()),labels.end());
+        return result;
+    }
     Components sets;
     for (unsigned r=0;r<ranks;++r) {
         const auto& b=border[r];

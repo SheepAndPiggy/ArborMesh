@@ -442,6 +442,21 @@ cmake --build build -j 2 --target arbormesh_multi3d
 
 在 ParaView 中打开 `results/parallel-motion/motion.pvd`。每个 `frame_N` 目录中保留 `mesh.pvtu` 和所有分片。需要减少写盘时追加 `--export-every 8`。运动时各物面必须留在域内，变形文件应保留顶点对应关系。日志中 `held=1` 表示物面未变，`changed_roots` 是需要复查的根数，`relocated` 和 `migrated` 分别对应跨帧换卡的保留叶和本帧重分区搬移的叶。
 
+### 物体只在局部运动
+
+使用 `--window-roots i0 j0 k0 i1 j1 k1` 指定运动范围。按 `--root-count` 的三个方向从 0 开始编号，包含前三个下标，排除后三个。例如下面的 X 方向包含第 1 至 8 个下标。让运动物体和种子点分别留在窗口内外，窗口边缘与物体、计算域边界之间都留出空白。可将设备列表替换为 `--device 0` 做单卡运行，单卡时去掉 `--predict-load` 和 `--rebalance`。
+
+```bash
+./build/arbormesh_multi3d --devices 2 0 1 \
+  --surface examples/wall.vtu --surface examples/wall.vtu \
+  --body-motion examples/two-bodies.txt --domain -5 -4 -4 5 4 4 \
+  --root-count 10 8 8 --window-roots 1 1 1 9 7 7 \
+  --level 5 --seed -4.6 -3.6 -3.6 --periodic xz \
+  --predict-load --rebalance --inline-vtu --out results/window
+```
+
+打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。如果物体越过窗口、边缘过密或启用 `--feature-size`，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
+
 ## 三维近壁体网格预检
 
 可单独检查 HEX8、HEX27、TET4 和 TET10。只读取文件，无需 GPU。第二条命令另外要求最小归一化 Jacobian 达到 0.1，阈值按项目要求选择。
