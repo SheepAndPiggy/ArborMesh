@@ -61,6 +61,23 @@ struct IsSplit {
     }
 };
 
+// Propagate a depth violation through the existing rank scan. UINT32_MAX
+// valid splits could never fit the 32-bit leaf count after subdivision.
+struct CheckedMark {
+    const std::uint8_t* marks;
+    const Level* levels;
+    unsigned limit;
+    __device__ unsigned operator()(unsigned i) const {
+        if (!marks[i]) return 0;
+        return levels[i]<limit ? 1u : UINT32_MAX;
+    }
+};
+struct SplitSum {
+    __host__ __device__ unsigned operator()(unsigned a,unsigned b) const {
+        return a==UINT32_MAX || b==UINT32_MAX ? UINT32_MAX : a+b;
+    }
+};
+
 __global__ void buildRootCells(GridGeometry grid, std::uint32_t count, MortonCode* codes) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) {
@@ -691,11 +708,20 @@ std::size_t OcTreeData::splitMarked(
     // The front has already been consumed on this stream. A prefix
     // of split counts fits in 32 bits even when the output would not.
     front_.resizeDiscard(n);
-    thrust::transform_inclusive_scan(thrust::device,split,split+n,front_.data(),
-                                     IsSplit{},thrust::plus<unsigned>{});
+    if (split==split_.data()) {
+        // Internal refinement and balance kernels already enforce their level caps.
+        thrust::transform_inclusive_scan(thrust::device,split,split+n,front_.data(),
+                                         IsSplit{},thrust::plus<unsigned>{});
+    } else {
+        const auto first=thrust::counting_iterator<unsigned>(0);
+        thrust::transform_inclusive_scan(thrust::device,first,first+n,front_.data(),
+                                         CheckedMark{split,levels_.data(),grid_.unitLevel},SplitSum{});
+    }
     unsigned splits=0;
     gpu::check(cudaMemcpy(&splits,front_.data()+n-1,sizeof(splits),cudaMemcpyDeviceToHost),
                "read split count");
+    if (splits==UINT32_MAX)
+        throw std::invalid_argument("OcTreeData: cannot split a leaf at the Morton depth limit");
     const std::uint64_t total=n+7ull*splits;
     if (splits == 0) {
         return 0;
@@ -981,6 +1007,7 @@ BalanceStats OcTreeData::propagateBalance(surface::LbvhView bvh,
 }
 
 std::size_t OcTreeData::splitLeaves(const std::uint8_t* split) {
+    if (!split && leafCount()) throw std::invalid_argument("OcTreeData: missing device split mask");
     const std::size_t splits = splitMarked(split, nullptr);
     state_.fillBytes(0);
     return splits;

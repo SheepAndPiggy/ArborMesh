@@ -1,5 +1,6 @@
 #include "Motion2D.hpp"
 #include "OutputPaths.hpp"
+#include "RootSpacing.hpp"
 #include "SurfaceQueries2D.cuh"
 #include "MedialPointsWriter.hpp"
 #include <algorithm>
@@ -35,7 +36,7 @@ struct Options {
 };
 void usage() {
     std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
-                 "  --root dx dy --level L --seed x y --out prefix\n"
+                 "  (--root dx dy | --root-count nx ny) --level L --seed x y --out prefix\n"
                  "  [--periodic x|y|xy]  pair translational edges in prefix_periodic.csv\n"
                  "  [--export-every N]  with --motion, export every N steps plus the first and last frames\n"
                  "  [--adaptive-motion]  locally refine/coarsen with --motion; reuse validated OverSet donors\n"
@@ -56,6 +57,7 @@ void usage() {
 Options parse(int argc, char** argv) {
     Options o;
     bool domain = false, root = false, seed = false, level = false;
+    unsigned roots[2]{};
     int index = 1;
     auto token = [&]() -> std::string {
         if (index >= argc) throw std::invalid_argument("Missing option value");
@@ -116,7 +118,23 @@ Options parse(int argc, char** argv) {
         else if (option == "--medial-points") o.medialPoints = token();
         else if (option == "--size-field-csv") o.sizeOutput = token();
         else if (option == "--domain") { o.domain.min = point(); o.domain.max = point(); domain = true; }
-        else if (option == "--root") { o.root = point(); root = true; }
+        else if (option == "--root") {
+            if (roots[0]) throw std::invalid_argument("select --root or --root-count");
+            o.root=point();
+            root=true;
+        }
+        else if (option == "--root-count") {
+            if (root) throw std::invalid_argument("select --root or --root-count");
+            for (auto& n:roots) {
+                const auto text=token();
+                std::size_t used;
+                const auto count=std::stoll(text,&used);
+                if (used!=text.size() || count<=0 || count>UINT32_MAX)
+                    throw std::invalid_argument("--root-count needs positive integers");
+                n=unsigned(count);
+            }
+            root=true;
+        }
         else if (option == "--seed") { o.seed = point(); seed = true; }
         else if (option == "--level") { o.level = depth(); level = true; }
         else if (option == "--feature-size") o.feature = true;
@@ -147,8 +165,10 @@ Options parse(int argc, char** argv) {
         } else throw std::invalid_argument("Unknown option: " + option);
     }
     if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || !seed || !level) {
-        throw std::invalid_argument("Required: exactly one of --geometry or --overset-block, plus --domain --root --level --seed --out");
+        throw std::invalid_argument("Required: --geometry or --overset-block, --root or --root-count, --domain --level --seed --out");
     }
+    if (roots[0]) o.root={mesh::rootSpacing(o.domain.max.x-o.domain.min.x,roots[0]),
+                          mesh::rootSpacing(o.domain.max.y-o.domain.min.y,roots[1])};
     if (o.exportEvery && o.motion.empty()) throw std::invalid_argument("--export-every requires --motion");
     if (o.adaptiveMotion && o.motion.empty()) throw std::invalid_argument("--adaptive-motion requires --motion");
     if (o.pivot && o.motion.empty()) throw std::invalid_argument("--pivot requires --motion");

@@ -110,6 +110,9 @@ if(BUILD_TESTING)
         add_test(NAME output_paths_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/output_paths.py $<TARGET_FILE:arbormesh2d>
             $<TARGET_FILE:arbormesh3d> $<TARGET_FILE:arbormesh_iso> ${CMAKE_CURRENT_SOURCE_DIR}/examples)
+        add_test(NAME root_counts_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/root_counts.py $<TARGET_FILE:arbormesh2d>
+            $<TARGET_FILE:arbormesh3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples)
         arbormesh_executable(surface_output3d_test tests/SurfaceOutput3DTest.cpp)
         add_test(NAME surface_output3d_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/surface_output3d.py $<TARGET_FILE:surface_output3d_test>)

@@ -29,6 +29,8 @@ void firstFrame(const mesh::Geometry& reference, const mesh::Vec3d* devicePoints
 
 ## 唯一面片和逐面反查
 
+要固定每轴根数，可包含 `RootSpacing.hpp`，逐轴调用 `mesh::rootSpacing(域长, 根数)`，用返回值构造树或设置运动的 root。示例为 `mesh::rootSpacing(1.,93)`。直接传入双精度的 `1./93` 会使原有 floor 规则只创建 92 个根。读取实际网格宽度请用 `tree.grid()` 和 `cellBox`，不要把请求步长当成最终宽度。两种维度的命令行均支持 `--root-count`，原有 `--root` 规则不变。
+
 需要按面遍历时，调用 [FacePatches3D](../include/FacePatches3D.hpp)。它覆盖完整的 2:1 平衡背景树，包括物理外边界、平移周期和非共形交界。IBM 保留所有区域；OverSet 编号为挖洞前的叶号。若只处理活动单元，分别检查两侧的 `deviceMesh().cellId(leaf)`，不要将缺失的单元当成物理域边界。近壁体与 Top 仍使用原有连接接口。
 
 ```cpp

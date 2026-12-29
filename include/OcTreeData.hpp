@@ -321,7 +321,8 @@ public:
 
     // Splits every leaf with split[i] != 0 (device array of leafCount()
     // bytes). Children get LeafFresh | LeafPending (see LeafFlags).
-    // Returns the split count.
+    // Returns the split count. Rejects a null mask or marked maximum-depth
+    // leaf before changing any leaves in a nonempty tree.
     std::size_t splitLeaves(const std::uint8_t* split);
 
     // Repair both balance rules starting from the new leaves carrying any

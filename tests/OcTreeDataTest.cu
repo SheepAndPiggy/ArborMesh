@@ -1,6 +1,7 @@
 #include "OcTreeData.hpp"
 #include "OcTreeVtuWriter.hpp"
 #include "RefineRegion.hpp"
+#include "RootSpacing.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -124,6 +125,12 @@ std::size_t countBalanceViolations(const GridGeometry& grid, const octree::OcTre
 }
 
 void testBaseGrid() {
+    for (double extent:{1.,2.,3.141592653589793,1.e-35,1.e35}) {
+        for (unsigned n=1;n<4096;++n) {
+            const auto step=mesh::rootSpacing(extent,n);
+            check(std::floor(extent/step)==n,"requested root count lost to rounding");
+        }
+    }
     // Anisotropic roots: 3 x 4 x 4 roots of size 1 x 0.5 x 0.25.
     const octree::Domain domain{{-1.0, 0.0, 2.0}, {2.0, 2.0, 3.0}};
     octree::OcTreeData tree(domain, {1.0, 0.5, 0.25});
@@ -306,6 +313,35 @@ void testSplitFamilies() {
     }
 }
 
+void testDepthLimit() {
+    octree::OcTreeData tree({{0,0,0},{1,1,1}},{1,1,1});
+    bool rejected=false;
+    try {tree.splitLeaves(nullptr);} catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected && tree.leafCount()==1,"accepted a missing split mask");
+    gpu::DeviceArray<std::uint8_t> device;
+    for (unsigned k=1;k<tree.grid().unitLevel;++k) {
+        std::vector<std::uint8_t> mask(tree.leafCount());
+        mask.front()=255;
+        device.upload(mask);
+        check(tree.splitLeaves(device.data())==1,"valid split at depth limit");
+    }
+    const auto before=tree.download();
+    check(before.levels.front()==tree.grid().unitLevel,"did not reach depth limit");
+    std::vector<std::uint8_t> mask(tree.leafCount());
+    mask.at(0)=mask.at(mask.size()-1)=1;
+    device.upload(mask);
+    rejected=false;
+    try {tree.splitLeaves(device.data());} catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected,"accepted a split beyond the Morton limit");
+    const auto after=tree.download();
+    check(before.codes==after.codes && before.levels==after.levels && before.flags==after.flags,
+          "invalid split modified the tree");
+    mask.front()=0;
+    device.upload(mask);
+    check(tree.splitLeaves(device.data())==1,"unmarked maximum-depth leaf prevented another split");
+    checkPartition(tree.grid(),tree.download());
+}
+
 void testCutLayers(unsigned layers, bool overset=false) {
     const double lo[3] = {0.31, 0.32, 0.33};
     const double hi[3] = {0.69, 0.68, 0.67};
@@ -444,6 +480,7 @@ int main() {
         testOversetGrid();
         testCutNeighborBalance();
         testSplitFamilies();
+        testDepthLimit();
         for (unsigned layers : {0u, 1u, 2u, 3u, 5u}) {
             testCutLayers(layers);
             testCutLayers(layers,true);

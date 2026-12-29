@@ -54,6 +54,7 @@ OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保�
 |---|---|---|---|
 | `--domain` | `xmin ymin xmax ymax` | `xmin ymin zmin xmax ymax zmax` | 计算域范围，每轴最大值须大于最小值。 |
 | `--root` | `dx dy` | `dx dy dz` | 正的基准单元边长，各轴可不同。 |
+| `--root-count` | `nx ny` | `nx ny nz` | 用每轴正整数指定根网格数量，替代 `--root`，适合固定网格数或周期方向。 |
 | `--level L` | 必填 | 必填 | 基准层为 1，每升一级，各轴边长减半。可用上限由根单元数量和 Morton 编码位数决定。 |
 | `--seed` | `x y` | `x y z` | 选在计算域内的目标流体中，避开 CUT 和 Top。二维与 OverSet 必填。三维 IBM 省略时仅生成未分区网格。 |
 | `--cut-layers N` | 默认 0 | 默认 0 | 以 CUT 为第 0 层，沿面邻接向两侧扩展 N 层，至少加密到对应 CUT 层级。多重约束取较细要求。 |

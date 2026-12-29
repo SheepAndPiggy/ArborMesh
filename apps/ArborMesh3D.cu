@@ -52,6 +52,7 @@
 #include "SurfaceSampling3D.hpp"
 #include "TopologyOutput3D.hpp"
 #include "OutputPaths.hpp"
+#include "RootSpacing.hpp"
 
 #include <cuda_runtime.h>
 
@@ -205,7 +206,7 @@ struct Options {
         "          [--co-resident-extra-level N] [--seam-extra-level N]\n"
         "          [--donors]  add native OverSet receiver CSV alongside binary VTU\n"
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
-        "          --root <dx> <dy> <dz> --out <prefix>\n"
+        "          ( --root dx dy dz | --root-count nx ny nz ) --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
         "          [--box x0 y0 z0 x1 y1 z1 L surface|volume] [--sphere cx cy cz r L surface|volume]\n"
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
@@ -247,6 +248,7 @@ Options parse(int argc, char** argv) {
     bool hasSizingParameter = false;
     bool hasDomain = false;
     bool hasRoot = false;
+    unsigned roots[3]{};
     for (int i = 1; i < argc; ++i) {
         const std::string key = argv[i];
         auto need = [&](int count) {
@@ -412,8 +414,18 @@ Options parse(int argc, char** argv) {
             hasDomain = true;
         } else if (key == "--root") {
             need(3);
+            if (roots[0]) throw std::invalid_argument("select --root or --root-count");
             for (double& v : o.root) v = number();
             hasRoot = true;
+        } else if (key == "--root-count") {
+            need(3);
+            if (hasRoot) throw std::invalid_argument("select --root or --root-count");
+            for (auto& n:roots) {
+                const int count=integer();
+                if (count<=0) throw std::invalid_argument("--root-count needs positive integers");
+                n=count;
+            }
+            hasRoot=true;
         } else if (key == "--out") {
             need(1);
             o.out = argv[++i];
@@ -559,6 +571,8 @@ Options parse(int argc, char** argv) {
     if ((o.surfacePath.empty() && o.blocks.empty()) || o.out.empty() || !hasDomain || !hasRoot) {
         usage(argv[0]);
     }
+    if (roots[0]) for (int a=0;a<3;++a)
+        o.root[a]=mesh::rootSpacing(o.domain[a+3]-o.domain[a],roots[a]);
     if (o.level < octree::kBaseLevel || o.level > 255) {
         throw std::invalid_argument("level must be in [1, 255] (1 = base grid, Foundation numbering)");
     }
