@@ -259,6 +259,19 @@ void testSeedErrors() {
     }
     check(onSurface, "a seed in a cut cell must be rejected");
     check(!tree.hasZones(), "failed classification must not mark zones valid");
+    const mesh::Vec3d valid[]={{2.,1.5,1.},{.05,.05,.05},{2.,1.5,1.}};
+    const auto stats=tree.classifyZonesFromSeeds(valid);
+    check(stats.componentCount==2 && !stats.geomCount && stats.fluidCount &&
+          stats.cutCount+stats.fluidCount==tree.leafCount(),"three seeds selecting two components");
+    const auto prior=tree.download();
+    const mesh::Vec3d invalid[]={{.05,.05,.05},{lo[0],1.5,1.}};
+    for (auto seeds:{std::span<const mesh::Vec3d>{},std::span<const mesh::Vec3d>(invalid,2)}) {
+        bool failed=false;
+        try {tree.classifyZonesFromSeeds(seeds);}
+        catch (const std::invalid_argument&) {failed=true;}
+        check(failed && tree.download().zones==prior.zones,"failed selection damaged valid 3D zones");
+    }
+    check(tree.classifyZones(valid[1]).geomCount>0,"selection leaked into next call");
 }
 
 }  // namespace

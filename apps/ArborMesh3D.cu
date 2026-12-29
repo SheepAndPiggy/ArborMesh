@@ -210,6 +210,7 @@ struct Options {
         "          --domain <xmin> <ymin> <zmin> <xmax> <ymax> <zmax>\n"
         "          ( --root dx dy dz | --root-count nx ny nz ) --out <prefix>\n"
         "          [--seed <x> <y> <z>] [--parts] [--no-full] [--slice <axis> <value>]\n"
+        "          Repeat --seed to retain separate static fluid components.\n"
         "          [--box x0 y0 z0 x1 y1 z1 L surface|volume] [--sphere cx cy cz r L surface|volume]\n"
         "          [--cylinder x0 y0 z0 x1 y1 z1 r L surface|volume]\n"
         "          [--region-mesh <file> L surface|volume]\n"
@@ -1228,7 +1229,7 @@ int main(int argc, char** argv) {
             }
             field.reset();
             if (o.seed) {
-                zones = tree.classifyZones(*o.seed);
+                zones = tree.classifyZonesFromSeeds(o.seeds);
                 tZones = lap(mark);
             }
             if (o.surfaceFrames || !o.samplePoints.empty()) {
@@ -1320,9 +1321,8 @@ int main(int argc, char** argv) {
         std::printf("base:   requested %g x %g x %g -> %u x %u x %u cells of %.9g x %.9g x %.9g\n",
                     rootSize.x, rootSize.y, rootSize.z, g.rootCount[0], g.rootCount[1], g.rootCount[2],
                     g.rootSize[0], g.rootSize[1], g.rootSize[2]);
-        if (o.seed) {
-            std::printf("seed:   (%g, %g, %g)\n", o.seed->x, o.seed->y, o.seed->z);
-        }
+        for (const auto& seed:o.seeds)
+            std::printf("seed:   (%g, %g, %g)\n",seed.x,seed.y,seed.z);
         std::printf("\nstage timings (wall clock, GPU synchronized after each stage)\n");
         row("CUDA context init", tContext);
         row(o.surfaceVtu ? "read surface VTU" : "read STL", tRead);

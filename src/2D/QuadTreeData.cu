@@ -1,8 +1,9 @@
 #include "QuadTreeData.hpp"
+#include "Components.cuh"
+#include "../tools/SeedZones.cuh"
 #include "VolumeMesh.hpp"
 #include "SurfaceQueries2D.cuh"
 #include <thrust/count.h>
-#include <thrust/binary_search.h>
 #include <cfloat>
 #include <thrust/execution_policy.h>
 #include <thrust/reduce.h>
@@ -92,16 +93,11 @@ __global__ void scatter(DeviceView tree, const std::uint32_t* split, const std::
         flags[start + c] = tree.flags[i];
     }
 }
-__device__ unsigned rootOf(unsigned* parent, unsigned i) {
-    unsigned next = atomicAdd(parent + i, 0u);
-    while (next != i) { i = next; next = atomicAdd(parent + i, 0u); }
-    return i;
-}
 __global__ void initParents(unsigned count, unsigned* parent) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) parent[i] = i;
 }
-__global__ void connect(DeviceView tree, unsigned* parent, unsigned* changed) {
+__global__ void connect(DeviceView tree, unsigned* parent) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count || (tree.flags[i] & LeafSurface)) return;
     unsigned x, y;
@@ -111,17 +107,8 @@ __global__ void connect(DeviceView tree, unsigned* parent, unsigned* changed) {
         unsigned j;
         if (!neighbor(tree, x, y, size, axis == 0 ? side : 0, axis == 1 ? side : 0, j) ||
             (tree.flags[j] & LeafSurface)) continue;
-        const unsigned a = rootOf(parent, i), b = rootOf(parent, j);
-        if (a != b) {
-            const unsigned hi = max(a, b), lo = min(a, b);
-            if (atomicMin(parent + hi, lo) > lo) atomicExch(changed, 1u);
-        }
+        if (j!=i) mesh2d::components::unite(parent,i,j);
     }
-}
-__global__ void classify(DeviceView tree, unsigned* parent, unsigned seed, std::uint8_t* zones) {
-    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < tree.count) zones[i] = tree.flags[i] & LeafSurface ? mesh::CUT_ZONE :
-        (rootOf(parent, i) == rootOf(parent, seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
 }
 __global__ void initializeCutLevels(DeviceView tree, unsigned* targets) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -292,35 +279,27 @@ void QuadTreeData::propagateLayers(const mesh2d::SurfaceData* surface, unsigned 
     surfaceFlagsValid_ = true;
 }
 ZoneStats QuadTreeData::classifyZones(mesh2d::Vec2 seed) {
+    return classifyZonesFromSeeds({&seed,1});
+}
+ZoneStats QuadTreeData::classifyZonesFromSeeds(std::span<const mesh2d::Vec2> seeds) {
     if (!surfaceFlagsValid_) throw std::logic_error("Refine or balance against 2D geometry before classification");
-    const auto n = codes_.size();
-    const double highX = grid_.upper.x;
-    const double highY = grid_.upper.y;
-    if (!(seed.x >= grid_.origin.x && seed.x < highX && seed.y >= grid_.origin.y && seed.y < highY)) {
-        throw std::invalid_argument("Seed must lie inside the half-open 2D domain");
+    if (seeds.empty() || seeds.size()>UINT32_MAX) throw std::invalid_argument("invalid number of 2D seeds");
+    const auto n=codes_.size();
+    std::vector<MortonCode> keys;
+    keys.reserve(seeds.size());
+    for (const auto p:seeds) {
+        if (!(p.x>=grid_.origin.x && p.x<grid_.upper.x && p.y>=grid_.origin.y && p.y<grid_.upper.y))
+            throw std::invalid_argument("2D seed "+std::to_string(keys.size()+1)+" outside the half-open domain");
+        keys.push_back(grid_.pointKey(p));
     }
-    const auto code = grid_.pointKey(seed);
-    const auto leaf = thrust::upper_bound(thrust::device, codes_.data(), codes_.data() + n, code) - codes_.data() - 1;
-    std::uint8_t flag;
-    gpu::check(cudaMemcpy(&flag, flags_.data() + leaf, sizeof(flag), cudaMemcpyDeviceToHost), "2D seed flag");
-    if (flag & LeafSurface) throw std::invalid_argument("Seed lies in a CUT cell");
-    gpu::DeviceArray<unsigned> parent(n), changed(1);
-    initParents<<<blocks(n), block>>>(n, parent.data());
-    unsigned again;
-    do {
-        changed.fillBytes(0);
-        connect<<<blocks(n), block>>>(deviceView(), parent.data(), changed.data());
-        gpu::check(cudaMemcpy(&again, changed.data(), sizeof(again), cudaMemcpyDeviceToHost), "2D component convergence");
-    } while (again);
-    zones_.resizeDiscard(n);
-    classify<<<blocks(n), block>>>(deviceView(), parent.data(), leaf, zones_.data());
-    gpu::check(cudaGetLastError(), "2D zones");
-    ZoneStats stats;
-    stats.fluidCount = thrust::count(thrust::device, zones_.data(), zones_.data() + n, mesh::FLUID_ZONE);
-    stats.cutCount = thrust::count(thrust::device, zones_.data(), zones_.data() + n, mesh::CUT_ZONE);
-    stats.geomCount = n - stats.fluidCount - stats.cutCount;
-    zonesValid_ = true;
-    return stats;
+    split_.resizeDiscard(n+seed_zones::words(n));
+    auto* parents=split_.data();
+    initParents<<<blocks(n),block>>>(n,parents);
+    connect<<<blocks(n),block>>>(deviceView(),parents);
+    gpu::check(cudaGetLastError(),"join 2D fluid components");
+    const auto counts=seed_zones::classify(deviceView(),parents,keys,parents+n,zones_);
+    zonesValid_=true;
+    return {counts.fluid,counts.cut,n-counts.fluid-counts.cut};
 }
 RefineRegion RefineRegion::box(mesh2d::Box bounds, Level level, bool surfaceOnly) {
     if (!(std::isfinite(bounds.lo.x) && std::isfinite(bounds.lo.y) && std::isfinite(bounds.hi.x) &&

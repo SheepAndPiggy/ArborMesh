@@ -91,6 +91,7 @@ if(BUILD_TESTING)
     arbormesh_executable(pitch3d tests/Pitch3D.cpp)
     arbormesh_executable(refinement_bench tests/RefinementBench3D.cu)
     arbormesh_executable(face_index_bench tests/FaceIndexBench3D.cu)
+    arbormesh_executable(zone_bench tests/ZoneBench.cpp)
     arbormesh_executable(visibility_bench tests/VisibilityBench3D.cu)
     arbormesh_executable(proximity_bench tests/ProximityBench3D.cu)
     arbormesh_executable(surface_map_bench tests/SurfaceMapBench3D.cpp)
@@ -108,6 +109,9 @@ if(BUILD_TESTING)
     arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME seed_regions_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/seed_regions.py $<TARGET_FILE:arbormesh2d>
+            $<TARGET_FILE:arbormesh3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples)
         add_test(NAME output_paths_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/output_paths.py $<TARGET_FILE:arbormesh2d>
             $<TARGET_FILE:arbormesh3d> $<TARGET_FILE:arbormesh_iso> ${CMAKE_CURRENT_SOURCE_DIR}/examples)

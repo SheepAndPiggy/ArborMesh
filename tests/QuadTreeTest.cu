@@ -79,6 +79,17 @@ void holesAndValidation() {
     tree.classifyZones({0.5, 0.5});
     const auto inside = tree.download();
     require(std::count(inside.zones.begin(), inside.zones.end(), mesh::FLUID_ZONE) > 0, "hole seed");
+    const mesh2d::Vec2 both[]={{.03,.03},{.5,.5},{.03,.03}};
+    auto unionStats=tree.classifyZonesFromSeeds(both);
+    const auto combined=tree.download();
+    for (std::size_t i=0;i<combined.codes.size();++i)
+        require(combined.zones[i]==std::min(inside.zones[i],leaves.zones[i]),"two-seed union");
+    require(unionStats.geomCount>0 && unionStats.fluidCount>stats.fluidCount &&
+            unionStats.cutCount==stats.cutCount,"unselected shell lost");
+    rejects([&]{tree.classifyZonesFromSeeds({});},"no seeds accepted");
+    const mesh2d::Vec2 invalid[]={{.15,.15},{.5,.5}};
+    rejects([&]{tree.classifyZonesFromSeeds(invalid);},"bad seed in batch accepted");
+    require(tree.download().zones==combined.zones,"failed selection discarded valid 2D zones");
     rejects([&] { tree.classifyZones({2, 2}); }, "outside seed accepted");
     rejects([&] { tree.classifyZones({0.15, 0.15}); }, "CUT seed accepted");
     rejects([] { mesh2d::SurfaceData bad({{{{0, 0}, {1, 1}, {0, 1}, {1, 0}}}}); }, "self intersection accepted");

@@ -1,7 +1,8 @@
 #include "OcTreeData.hpp"
+#include "../tools/SeedZones.cuh"
 #include "AdaptiveLayout3D.hpp"
 #include "LocalPartition.cuh"
-#include "OctreeNeighbors.cuh"
+#include "FaceAnchors.cuh"
 #include "SizeField.hpp"
 
 #include <thrust/binary_search.h>
@@ -456,21 +457,6 @@ __global__ void scatterFamilies(OcTreeDeviceView tree, const std::uint8_t* split
 // Zone classification: lock-free union-find over the face adjacency of the
 // non-cut leaves (the scheme of ECL-CC, Jaiganesh & Burtscher 2018).
 
-struct IsOwnLabel {
-    const std::uint32_t* labels;
-    const std::uint8_t* flags;
-    __device__ bool operator()(std::uint32_t i) const {
-        return (flags[i] & LeafSurface) == 0 && labels[i] == i;
-    }
-};
-
-struct IsZone {
-    std::uint8_t zone;
-    __host__ __device__ bool operator()(std::uint8_t value) const {
-        return value == zone;
-    }
-};
-
 __global__ void initLabels(std::uint32_t count, std::uint32_t* labels) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
@@ -539,9 +525,9 @@ __global__ void visitComponents(OcTreeDeviceView tree, const std::uint8_t* flags
                                 LocalGraph graph) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count || (flags[i] & LeafSurface)) return;
-    unsigned u[3];
-    if (!local && !cache) morton::decode(tree.codes[i], u[0], u[1], u[2]);
-    const auto size = local ? 0 : cellUnits(tree.grid, tree.levels[i]);
+    unsigned ids[6];
+    if (!local && !cache) faceAnchors(tree,i,ids);
+    #pragma unroll
     for (int face = 0; face < 6; ++face) {
         unsigned j;
         if (local) {
@@ -550,8 +536,9 @@ __global__ void visitComponents(OcTreeDeviceView tree, const std::uint8_t* flags
         } else if (cache) {
             j = cache[std::size_t(face) * tree.count + i];
             if (j == i) continue;
-        } else if (!faceNeighbor(tree.grid, tree.codes, tree.count, u, size, face / 2, face % 2, j)) {
-            continue;
+        } else {
+            j=ids[face];
+            if (j==UINT32_MAX || j==i) continue;
         }
         if (flags[j] & LeafSurface) continue;
         if constexpr (verify) {
@@ -567,24 +554,6 @@ __global__ void flattenLabels(std::uint32_t count, std::uint32_t* labels) {
     const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) {
         labels[i] = findRoot(labels, i);
-    }
-}
-
-__global__ void assignZones(
-    const std::uint8_t* flags,
-    const std::uint32_t* labels,
-    std::uint32_t count,
-    std::uint32_t fluidLabel,
-    std::uint8_t* zones
-) {
-    const std::uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= count) {
-        return;
-    }
-    if ((flags[i] & LeafSurface) != 0) {
-        zones[i] = mesh::CUT_ZONE;
-    } else {
-        zones[i] = labels[i] == fluidLabel ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
     }
 }
 
@@ -1068,7 +1037,10 @@ const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
     auto view = deviceView();
     view.count = n;
     const auto count = static_cast<std::uint32_t>(n);
-    labels_.resizeDiscard(n);
+    // Keep the convergence flag next to the labels. Local graphs can
+    // still borrow the refinement front for their leaf-to-tree map.
+    labels_.resizeDiscard(n+1);
+    auto* mismatch=labels_.data()+n;
     if (local) {
         seedLocal<<<blocksFor(n), kBlockSize>>>(*local,barriers,labels_.data());
         checkLaunch("initialize local face links");
@@ -1078,7 +1050,6 @@ const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
     // Union passes until no adjacent non-cut pair has different labels.
     // One pass normally suffices; the check makes the result independent of
     // how concurrent hooks interleave.
-    gpu::DeviceArray<std::uint32_t> mismatches(1);
     for (int pass = 0;; ++pass) {
         if (local) visitComponents<false,true><<<blocksFor(n), kBlockSize>>>(
             view, barriers, nullptr, labels_.data(), nullptr,*local);
@@ -1087,13 +1058,15 @@ const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
         checkLaunch("uniteFaceNeighbors");
         flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
         checkLaunch("flattenLabels");
-        mismatches.fillBytes(0);
+        gpu::check(cudaMemset(mismatch,0,sizeof(unsigned)),"clear component check");
         if (local) visitComponents<true,true><<<blocksFor(n), kBlockSize>>>(
-            view, barriers, nullptr, labels_.data(), mismatches.data(),*local);
+            view, barriers, nullptr, labels_.data(), mismatch,*local);
         else visitComponents<true><<<blocksFor(n), kBlockSize>>>(
-            view, barriers, faceCache, labels_.data(), mismatches.data(),{});
+            view, barriers, faceCache, labels_.data(), mismatch,{});
         checkLaunch("countSplitPairs");
-        if (mismatches.download()[0] == 0) {
+        unsigned pending;
+        gpu::check(cudaMemcpy(&pending,mismatch,sizeof(pending),cudaMemcpyDeviceToHost),"check components");
+        if (!pending) {
             break;
         }
         if (pass == 32) {
@@ -1105,55 +1078,21 @@ const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
 }
 
 ZoneStats OcTreeData::classifyZones(const mesh::Vec3d& seed) {
-    const std::size_t n = leafCount();
-    if (n == 0) {
-        throw std::logic_error("OcTreeData: classifyZones needs a base grid");
-    }
-    const auto count = static_cast<std::uint32_t>(n);
+    return classifyZonesFromSeeds({&seed,1});
+}
 
-    const auto seedLeaf = locateSeed(seed);
-    std::uint8_t seedFlags = 0;
-    gpu::check(
-        cudaMemcpy(&seedFlags, flags_.data() + seedLeaf, sizeof(seedFlags), cudaMemcpyDeviceToHost),
-        "read seed flags"
-    );
-    if ((seedFlags & LeafSurface) != 0) {
-        throw std::invalid_argument(
-            "OcTreeData: the seed point lies in a cell cut by the surface; "
-            "move it at least one cell away from the surface"
-        );
-    }
-
+ZoneStats OcTreeData::classifyZonesFromSeeds(std::span<const mesh::Vec3d> seeds) {
+    if (!leafCount()) throw std::logic_error("OcTreeData: classifyZones needs a base grid");
+    if (seeds.empty() || seeds.size()>UINT32_MAX) throw std::invalid_argument("invalid number of 3D seeds");
+    std::vector<MortonCode> keys(seeds.size());
+    for (std::size_t i=0;i<seeds.size();++i)
+        if (!pointCode(grid_,seeds[i],keys[i]))
+            throw std::invalid_argument("3D seed "+std::to_string(i+1)+" lies outside the domain");
     labelComponents(flags_.data());
-    std::uint32_t fluidLabel = 0;
-    gpu::check(
-        cudaMemcpy(&fluidLabel, labels_.data() + seedLeaf, sizeof(fluidLabel), cudaMemcpyDeviceToHost),
-        "read seed label"
-    );
-    zones_.resizeDiscard(n);
-    assignZones<<<blocksFor(n), kBlockSize>>>(
-        flags_.data(), labels_.data(), count, fluidLabel, zones_.data()
-    );
-    checkLaunch("assignZones");
-    zonesValid_ = true;
-
-    ZoneStats stats;
-    const std::uint8_t* zones = zones_.data();
-    stats.fluidCount = static_cast<std::size_t>(
-        thrust::count_if(thrust::device, zones, zones + n, IsZone{mesh::FLUID_ZONE})
-    );
-    stats.cutCount = static_cast<std::size_t>(
-        thrust::count_if(thrust::device, zones, zones + n, IsZone{mesh::CUT_ZONE})
-    );
-    stats.geomCount = n - stats.fluidCount - stats.cutCount;
-    stats.componentCount = static_cast<std::size_t>(thrust::count_if(
-        thrust::device,
-        thrust::counting_iterator<std::uint32_t>(0),
-        thrust::counting_iterator<std::uint32_t>(count),
-        IsOwnLabel{labels_.data(), flags_.data()}
-    ));
-    gpu::check(cudaDeviceSynchronize(), "OcTreeData::classifyZones");
-    return stats;
+    front_.resizeDiscard(seed_zones::words(leafCount()));
+    const auto counts=seed_zones::classify(deviceView(),labels_.data(),keys,front_.data(),zones_);
+    zonesValid_=true;
+    return {counts.fluid,counts.cut,leafCount()-counts.fluid-counts.cut,counts.components};
 }
 
 OcTreeDeviceView OcTreeData::deviceView() const noexcept {

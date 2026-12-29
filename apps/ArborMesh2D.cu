@@ -28,7 +28,8 @@ struct Options {
     std::optional<mesh2d::Vec2> pivot;
     quadtree::Domain domain;
     quadtree::PeriodicAxes periodic=quadtree::PeriodicAxes::None;
-    mesh2d::Vec2 root, seed;
+    mesh2d::Vec2 root;
+    std::vector<mesh2d::Vec2> seeds;
     quadtree::Level level = 1;
     mesh2d::SizeFieldOptions field;
     std::vector<quadtree::RefineRegion> regions;
@@ -38,6 +39,7 @@ struct Options {
 void usage() {
     std::cout << "arbormesh2d (--geometry outline.xy | --overset-block layers.xy ...) --domain xmin ymin xmax ymax\n"
                  "  (--root dx dy | --root-count nx ny) --level L --seed x y --out prefix\n"
+                 "  Repeat --seed for separate static IBM fluid components.\n"
                  "  [--periodic x|y|xy]  pair translational edges in prefix_periodic.csv\n"
                  "  [--check-background]  audit complete background coverage, edges and balance\n"
                  "  [--export-every N]  with --motion, export every N steps plus the first and last frames\n"
@@ -58,7 +60,7 @@ void usage() {
 }
 Options parse(int argc, char** argv) {
     Options o;
-    bool domain = false, root = false, seed = false, level = false;
+    bool domain = false, root = false, level = false;
     unsigned roots[2]{};
     int index = 1;
     auto token = [&]() -> std::string {
@@ -138,7 +140,7 @@ Options parse(int argc, char** argv) {
             }
             root=true;
         }
-        else if (option == "--seed") { o.seed = point(); seed = true; }
+        else if (option == "--seed") o.seeds.push_back(point());
         else if (option == "--level") { o.level = depth(); level = true; }
         else if (option == "--feature-size") o.feature = true;
         else if (option == "--wall-distance") o.distance = true;
@@ -167,11 +169,13 @@ Options parse(int argc, char** argv) {
             o.regions.push_back(quadtree::RefineRegion::circle(center, radius, l, mode()));
         } else throw std::invalid_argument("Unknown option: " + option);
     }
-    if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || !seed || !level) {
+    if (o.geometry.empty() == o.blocks.empty() || o.output.empty() || !domain || !root || o.seeds.empty() || !level) {
         throw std::invalid_argument("Required: --geometry or --overset-block, --root or --root-count, --domain --level --seed --out");
     }
     if (roots[0]) o.root={mesh::rootSpacing(o.domain.max.x-o.domain.min.x,roots[0]),
                           mesh::rootSpacing(o.domain.max.y-o.domain.min.y,roots[1])};
+    if (o.seeds.size()>1 && (!o.motion.empty() || !o.blocks.empty()))
+        throw std::invalid_argument("2D motion and OverSet require exactly one --seed");
     if (o.exportEvery && o.motion.empty()) throw std::invalid_argument("--export-every requires --motion");
     if (o.adaptiveMotion && o.motion.empty()) throw std::invalid_argument("--adaptive-motion requires --motion");
     if (o.pivot && o.motion.empty()) throw std::invalid_argument("--pivot requires --motion");
@@ -230,7 +234,7 @@ int main(int argc, char** argv) {
         const auto geometry = blocks ? blocks->wall : mesh2d::readGeometry(options.geometry);
         if (!options.motion.empty()) {
             const auto run = options.adaptiveMotion ? runMotion<mesh2d::AdaptiveMotion2D> : runMotion<mesh2d::FixedMotion2D>;
-            run({options.domain,options.root,options.seed,options.level,{},options.cutLayers,options.periodic},
+            run({options.domain,options.root,options.seeds.front(),options.level,{},options.cutLayers,options.periodic},
                       readMotion(options.motion,options.pivot.value_or(mesh2d::Vec2{})),
                       geometry,blocks.get(),options.output,options.distance,options.tecplot,options.exportEvery,
                       options.checkBackground);
@@ -249,13 +253,13 @@ int main(int argc, char** argv) {
         }
         if (blocks) {
             mesh2d::SurfaceData top(blocks->top);
-            if (top.signedDistances({options.seed}).front() <= 0)
+            if (top.signedDistances({options.seeds.front()}).front() <= 0)
                 throw std::invalid_argument("OverSet seed must lie outside every Top");
             tree.refineToSurface(top, options.level);
             if (!options.regions.empty()) tree.refineRegions(top, options.regions);
             tree.refineCutLayers(top, options.cutLayers);
             if (options.checkBackground) mesh_io::checkBackground(tree.deviceView(),"static");
-            tree.classifyZones(options.seed);
+            tree.classifyZones(options.seeds.front());
             auto result = mesh2d::assembleOverset(*blocks, tree);
             if (options.periodic!=quadtree::PeriodicAxes::None)
                 result.mesh.writePeriodic(options.output+"_periodic.csv",options.periodic);
@@ -272,7 +276,7 @@ int main(int argc, char** argv) {
         if (!options.regions.empty()) tree.refineRegions(surface, options.regions);
         tree.refineCutLayers(surface, options.cutLayers);
         if (options.checkBackground) mesh_io::checkBackground(tree.deviceView(),"static");
-        const auto stats = tree.classifyZones(options.seed);
+        const auto stats = tree.classifyZonesFromSeeds(options.seeds);
         const auto refineEnd = std::chrono::steady_clock::now();
         auto mesh = mesh2d::makeMesh(tree);
         if (options.periodic!=quadtree::PeriodicAxes::None)

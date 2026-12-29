@@ -1,6 +1,6 @@
 #include "AdaptiveMotion2D.hpp"
 #include "VolumeMesh.hpp"
-#include <cuda/atomic>
+#include "Components.cuh"
 #include <cub/device/device_scan.cuh>
 #include "AdaptiveTree.cuh"
 #include "MotionPose.cuh"
@@ -68,16 +68,6 @@ __global__ void raster(DeviceView tree, unsigned level, const Segment* segments,
     }
 }
 
-__device__ unsigned root(unsigned* parents, unsigned i) {
-    for (;;) {
-        const auto next = cuda::atomic_ref<unsigned,cuda::thread_scope_device>(parents[i]).load(cuda::memory_order_relaxed);
-        if (i == next) return i;
-        const auto grand = cuda::atomic_ref<unsigned,cuda::thread_scope_device>(parents[next]).load(cuda::memory_order_relaxed);
-        if (grand == next) return next;
-        atomicMin(parents+i,grand);
-        i = grand;
-    }
-}
 __global__ void reset(unsigned n, unsigned* parents) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i<n) parents[i] = i;
@@ -92,19 +82,14 @@ __global__ void join(unsigned n, const unsigned* neighbors, const Flag* mask, un
     for (int f=0;f<4;++f) {
         const auto j = neighbors[std::size_t(f)*n+i];
         if (i==j || mask[j]) continue;
-        for (;;) {
-            const auto a = root(parents,i), b = root(parents,j);
-            if (a==b) break;
-            const auto hi = max(a,b);
-            if (atomicCAS(parents+hi,hi,min(a,b))==hi) break;
-        }
+        components::unite(parents,i,j);
     }
 }
 template<class Flag>
 __global__ void label(unsigned n, unsigned seed, unsigned* parents, const Flag* mask, std::uint8_t* zones) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i<n) zones[i] = mask[i] ? mesh::CUT_ZONE :
-        (root(parents,i)==root(parents,seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
+        (components::root(parents,i)==components::root(parents,seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
 }
 }
 
@@ -198,7 +183,7 @@ __global__ void packZones(DeviceView tree, const unsigned* seed, unsigned* paren
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=tree.count) return;
     zones[i]=tree.flags[i] ? mesh::CUT_ZONE :
-        (root(parents,i)==root(parents,*seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
+        (components::root(parents,i)==components::root(parents,*seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
 }
 
 void AdaptiveMotion2D::classify() {

@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <vector>
 
 #if defined(__CUDACC__)
@@ -306,6 +307,8 @@ public:
     // geometry. The seed must lie inside the domain, in a leaf that does
     // not intersect the surface. Any later split invalidates the zones.
     ZoneStats classifyZones(const mesh::Vec3d& seed);
+    // Union of all seeded non-CUT components. The span is on the host.
+    ZoneStats classifyZonesFromSeeds(std::span<const mesh::Vec3d> seeds);
 
     // GPU connected components for an arbitrary per-leaf barrier array.
     // Only bit LeafSurface blocks a leaf. Labels live until the next pass/split.

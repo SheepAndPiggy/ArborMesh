@@ -1,6 +1,7 @@
 #pragma once
 #include "SurfaceData2D.hpp"
 #include <cstdint>
+#include <span>
 namespace mesh2d { class AdaptiveMotion2D; }
 namespace quadtree {
 using MortonCode = std::uint64_t;
@@ -187,6 +188,8 @@ public:
     // Finer cells are retained. Run after all other refinement, before zones.
     void refineCutLayers(const mesh2d::SurfaceData& surface, unsigned layers);
     ZoneStats classifyZones(mesh2d::Vec2 seed);
+    // Union of all seeded non-CUT components. The span is on the host.
+    ZoneStats classifyZonesFromSeeds(std::span<const mesh2d::Vec2> seeds);
     bool hasZones() const noexcept { return zonesValid_; }
     const GridGeometry& grid() const noexcept { return grid_; }
     std::size_t leafCount() const noexcept { return codes_.size(); }

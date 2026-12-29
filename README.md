@@ -56,7 +56,7 @@ OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保�
 | `--root` | `dx dy` | `dx dy dz` | 正的基准单元边长，各轴可不同。 |
 | `--root-count` | `nx ny` | `nx ny nz` | 用每轴正整数指定根网格数量，替代 `--root`，适合固定网格数或周期方向。 |
 | `--level L` | 必填 | 必填 | 基准层为 1，每升一级，各轴边长减半。可用上限由根单元数量和 Morton 编码位数决定。 |
-| `--seed` | `x y` | `x y z` | 选在计算域内的目标流体中，避开 CUT 和 Top。二维与 OverSet 必填。三维 IBM 省略时仅生成未分区网格。 |
+| `--seed` | `x y` | `x y z` | 选在域内目标流体中，避开 CUT 和 Top。静态 IBM 可重复指定，保留所有被选中的连通域。二维与 OverSet 必填。三维静态 IBM 省略时仅生成未分区网格。 |
 | `--cut-layers N` | 默认 0 | 默认 0 | 以 CUT 为第 0 层，沿面邻接向两侧扩展 N 层，至少加密到对应 CUT 层级。多重约束取较细要求。 |
 | `--out` | 文件前缀 | 文件前缀或目录 | 普通输出自动追加扩展名，父目录须已存在。Foundation 模式使用新目录或空目录。 |
 
@@ -67,6 +67,18 @@ IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个�
 二维或三维命令追加 `--check-background`。静态网格检查一次，动网格检查每个时间步，包括 `--export-every` 跳过的帧。检查失败会停止本次运行并报告原因。成功时终端显示 `background OK`、叶数、最小和最大层级、实际最短和最长边、最大长宽比及其首个叶号、粗细交接处的细侧子面数。长宽比使用同一单元的最长边除以最短边。
 
 检查范围为完整笛卡尔背景，包含 IBM 内部和 OverSet 挖洞前的叶单元。检查内容包括编码顺序、层级对齐、无重叠和无缺口、边长正且有限，以及跨周期面的 2:1 平衡。近壁体网格、供体覆盖、流场守恒需另行验证。库调用方可包含 [BackgroundQuality.hpp](include/BackgroundQuality.hpp)，用 `mesh::checkBackground(tree.deviceView())` 读取汇总；该操作会等待指定 CUDA 流上的检查完成。
+
+### 保留多个流体区域
+
+静态 IBM 算例若包含封闭内腔和外部流体，可在两者各放一个种子。下面的二维方环会同时保留外流场和方环内的流体。用 ParaView 按 `zone` 查看，两个流体区均为 0，环内实体为 2，与轮廓相交的单元为 1。
+
+```bash
+./build/arbormesh2d --geometry examples/annulus.xy \
+  --domain 0 0 1 1 --root-count 4 4 --level 5 \
+  --seed .05 .05 --seed .5 .5 --out results/annulus
+```
+
+二维和三维静态 IBM 的 C++ 接口 `tree.classifyZonesFromSeeds(seeds)` 接收主机上的点数组。多个种子落在同一区域只计一次；任意一个种子无效会拒绝整次选择。单点可继续调用 `tree.classifyZones(seed)`。动网格和二维 OverSet 使用一个外部流体种子。三维静态 OverSet 仍可重复传入背景流体种子。
 
 ## 二维 IBM
 
