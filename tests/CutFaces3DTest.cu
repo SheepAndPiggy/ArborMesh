@@ -20,15 +20,58 @@ std::vector<T> copy(const T* d,std::size_t n) {
 }
 
 __global__ void measure(CutFaceView3D v,OcTreeDeviceView tree,surface::TriangleView3D wall,
-                        FaceMeasure3D* fragments) {
+                        FaceMeasure3D* fragments,CutPolygon3D* polys) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<v.count) fragments[i]=v.faces[i].measure(tree,wall);
+    if (i<v.count) {
+        fragments[i]=v.faces[i].measure(tree,wall);
+        v.faces[i].polygon(tree,wall,polys[i]);
+    }
+}
+
+void checkPolygon(const CutPolygon3D& poly,const surface::TriangleD& tri,
+                  const surface::BoxD& box,const FaceMeasure3D& part) {
+    check(poly.count>=0 && poly.count<=9,"clip size");
+    double area=0;
+    auto normal=[](const double* p,const double* a,const double* b) {
+        std::array<double,3> n;
+        for (int j=0;j<3;++j) {
+            const int u=(j+1)%3,v=(j+2)%3;
+            n[j]=(a[u]-p[u])*(b[v]-p[v])-(a[v]-p[v])*(b[u]-p[u]);
+        }
+        return n;
+    };
+    const auto n=normal(tri.v[0],tri.v[1],tri.v[2]);
+    for (int k=0;k<poly.count;++k) {
+        const auto& p=poly.vertices[k];
+        const auto w=p.barycentric;
+        check(std::abs(w[0]+w[1]+w[2]-1)<2e-14,"barycentric sum");
+        unsigned mask=0;
+        for (int a=0;a<3;++a) {
+            check(w[a]>=-1e-14 && w[a]<=1+1e-14,"negative barycentric weight");
+            const double x=w[0]*tri.v[0][a]+w[1]*tri.v[1][a]+w[2]*tri.v[2][a];
+            check(std::abs(x-p.xyz[a])<1e-13 && x>=box.lo[a]-1e-13 && x<=box.hi[a]+1e-13,
+                  "clipped point reconstruction");
+            if (p.xyz[a]==box.lo[a]) mask|=1u<<(2*a);
+            if (p.xyz[a]==box.hi[a]) mask|=1u<<(2*a+1);
+        }
+        check(poly.planeMask[k]==mask,"clip plane bits");
+        if (k>=2) {
+            const auto m=normal(poly.vertices[0].xyz,poly.vertices[k-1].xyz,p.xyz);
+            check(n[0]*m[0]+n[1]*m[1]+n[2]*m[2]>=-1e-15,"reversed winding");
+            area+=.5*std::hypot(m[0],m[1],m[2]);
+        }
+    }
+    check(std::abs((poly.ownsArea ? area : 0.)-part.area)<1e-13,"polygon area ownership");
 }
 
 void verify(CutFaces3D& table,OcTreeDeviceView tree,surface::TriangleView3D wall,cudaStream_t stream) {
     const auto v=table.build(tree,wall,stream);
     gpu::DeviceArray<FaceMeasure3D> fragments(v.count);
-    if (v.count) measure<<<(v.count+127)/128,128,0,stream>>>(v,tree,wall,fragments.data());
+    gpu::DeviceArray<CutPolygon3D> polys(v.count);
+    if (v.count) {
+        gpu::check(cudaMemsetAsync(polys.data(),0,v.count*sizeof(CutPolygon3D),stream),"clear polygon test");
+        measure<<<(v.count+127)/128,128,0,stream>>>(v,tree,wall,fragments.data(),polys.data());
+    }
     gpu::check(cudaStreamSynchronize(stream),"finish CUT associations");
     const auto offsets=copy(v.offsets,v.leaves+1);
     const auto rows=copy(v.faces,v.count);
@@ -39,6 +82,7 @@ void verify(CutFaces3D& table,OcTreeDeviceView tree,surface::TriangleView3D wall
     const auto ids=copy(wall.inputIds,wall.inputIds ? triangles.size() : 0);
     const auto bodies=copy(wall.bodyIds,wall.bodyIds ? triangles.size() : 0);
     const auto pieces=fragments.download();
+    const auto polygons=polys.download();
     std::vector<std::array<double,4>> sum(triangles.size());
     check(v.leaves==tree.count && offsets.front()==0 && offsets.back()==v.count,"bad CUT table bounds");
     for (unsigned i=0;i<tree.count;++i) {
@@ -52,6 +96,8 @@ void verify(CutFaces3D& table,OcTreeDeviceView tree,surface::TriangleView3D wall
             const auto id=ids.empty() ? r.triangle : ids.at(r.triangle);
             check(r.leaf==i && r.inputId==id && r.bodyId==(bodies.empty()?0:bodies.at(id)),"identity lost");
             const auto part=pieces[k];
+            check(polygons[k].inputId==r.inputId && polygons[k].bodyId==r.bodyId,"polygon provenance");
+            checkPolygon(polygons[k],triangles[r.triangle],box,part);
             check(std::isfinite(part.area) && part.area>=0,"invalid fragment");
             if (part.area>0) {
                 auto& total=sum[r.triangle];
@@ -78,6 +124,35 @@ void verify(CutFaces3D& table,OcTreeDeviceView tree,surface::TriangleView3D wall
         check(std::abs(sum[j][0]-area)<1e-13,"duplicate or lost triangle area");
         for (int k=0;k<3;++k)
             check(std::abs(sum[j][k+1]-area*(p[0][k]+p[1][k]+p[2][k])/3)<1e-13,"first moment");
+    }
+}
+
+void analyticPolygon() {
+    GridGeometry g;
+    g.rootCount[2]=g.unitCount[2]=2;
+    g.upper[0]=g.upper[1]=1.;
+    g.upper[2]=2.;
+    MortonCode codes[]={0,morton::encode(0,0,1)};
+    Level levels[]={1,1};
+    OcTreeDeviceView tree{codes,levels,nullptr,nullptr,2,g};
+    surface::TriangleD tri{{{-.5,.25,1},{.5,.25,1},{.5,.75,1}}};
+    surface::TriangleView3D wall{};
+    wall.bvh.triangles=&tri;
+    for (unsigned i=0;i<2;++i) {
+        const CutFace3D f{i,0,77,3};
+        CutPolygon3D poly{};
+        f.polygon(tree,wall,poly);
+        check(poly.inputId==77 && poly.bodyId==3 && poly.count==4,"analytic clipped trapezoid");
+        check(poly.ownsArea==bool(i),"coplanar side");
+        unsigned intersections=0;
+        for (unsigned j=0;j<4;++j) {
+            const auto mask=poly.edgePlanes(j);
+            check(mask&(1u<<(5-i)),"missing coplanar edge");
+            if (mask&1u) ++intersections;
+        }
+        check(intersections==1 && !poly.edgePlanes(4),"box plane segment");
+        checkPolygon(poly,tri,cellBox(g,codes[i],levels[i]),f.measure(tree,wall));
+        check(std::abs(f.measure(tree,wall).area-(i ? .1875 : 0.))<1.e-15,"analytic area");
     }
 }
 
@@ -154,6 +229,7 @@ void cases(CutFaces3D& table,cudaStream_t stream) {
 }
 }
 int main() try {
+    analyticPolygon();
     cudaStream_t stream;
     gpu::check(cudaStreamCreateWithFlags(&stream,cudaStreamNonBlocking),"create stream");
     CutFaces3D table;

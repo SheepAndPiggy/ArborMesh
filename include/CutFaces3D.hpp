@@ -9,10 +9,55 @@ struct FaceMeasure3D {
     mesh::Vec3d centroid{}; // defined only for positive area
 };
 
+// Optional geometric detail for one closed contact. Only vertices [0,count)
+// are defined. A point or line touch is not a positive-area surface patch.
+struct CutPolygon3D {
+    surface::TrianglePoint3D vertices[10];
+    unsigned inputId,bodyId;
+    int count; // negative if the bounded clip buffer overflowed
+    bool ownsArea;
+    std::uint8_t planeMask[10]; // bits -x,+x,-y,+y,-z,+z
+
+    // Edge i goes from i to (i+1)%count. A two-point line has one edge.
+    OCTREE_HD unsigned edgePlanes(unsigned i) const {
+        if (count<2 || i>=unsigned(count==2 ? 1 : count)) return 0;
+        return planeMask[i]&planeMask[i+1==unsigned(count) ? 0 : i+1];
+    }
+};
+
 // One closed triangle/leaf contact. The two indices differ under BVH sorting.
 struct CutFace3D {
     unsigned leaf,triangle; // complete background, current BVH
     unsigned inputId,bodyId; // concatenated input triangle and zero-based body
+
+    OCTREE_HD static bool owns(const octree::GridGeometry& g,const surface::BoxD& box,
+                               const surface::TriangleD& tri) {
+        for (int d=0;d<3;++d)
+            if (box.hi[d]!=g.upper[d] && box.hi[d]==tri.v[0][d] &&
+                box.hi[d]==tri.v[1][d] && box.hi[d]==tri.v[2][d]) return false;
+        return true;
+    }
+
+    // Vertices retain triangle winding. Barycentric coordinates are clipped
+    // with the points, avoiding an inverse solve on thin triangles.
+    OCTREE_HD void polygon(octree::OcTreeDeviceView t,surface::TriangleView3D wall,
+                           CutPolygon3D& out) const {
+        const auto box=octree::cellBox(t.grid,t.codes[leaf],t.levels[leaf]);
+        const auto& tri=wall.bvh.triangles[triangle];
+        surface::TrianglePoint3D scratch[10];
+        out.inputId=inputId;
+        out.bodyId=bodyId;
+        out.count=surface::clip_detail::clip(tri,box,out.vertices,scratch);
+        out.ownsArea=owns(t.grid,box,tri);
+        for (int i=0;i<out.count;++i) {
+            unsigned mask=0;
+            for (int d=0;d<3;++d) {
+                mask|=unsigned(out.vertices[i].xyz[d]==box.lo[d])<<(2*d);
+                mask|=unsigned(out.vertices[i].xyz[d]==box.hi[d])<<(2*d+1);
+            }
+            out.planeMask[i]=std::uint8_t(mask);
+        }
+    }
 
     // A coplanar fragment belongs to the leaf with the matching lower
     // face. The upper domain plane is included as well. Never discard a
@@ -20,9 +65,7 @@ struct CutFace3D {
     OCTREE_HD FaceMeasure3D measure(octree::OcTreeDeviceView t,surface::TriangleView3D wall) const {
         const auto box=octree::cellBox(t.grid,t.codes[leaf],t.levels[leaf]);
         const auto& tri=wall.bvh.triangles[triangle];
-        for (int d=0;d<3;++d)
-            if (box.hi[d]!=t.grid.upper[d] && box.hi[d]==tri.v[0][d] &&
-                box.hi[d]==tri.v[1][d] && box.hi[d]==tri.v[2][d]) return {};
+        if (!owns(t.grid,box,tri)) return {};
         surface::clip_detail::Vertex poly[2][10];
         const int count=surface::clip_detail::polygon(tri,box,poly);
         if (count<0) return {NAN,{}};
