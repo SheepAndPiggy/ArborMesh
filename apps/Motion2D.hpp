@@ -2,6 +2,7 @@
 #include "AdaptiveMotion2D.hpp"
 #include "CheckBackground.hpp"
 #include "CutOutput2D.hpp"
+#include "MotionCollection.hpp"
 #include <type_traits>
 
 #include <chrono>
@@ -66,11 +67,9 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
     if (cutFaces) contacts.readRegions(edgeRegions,reference->hostSegments().size());
     const bool device=exportEvery || checkBackground || cutFaces;
     std::filesystem::create_directories(directory);
-    std::ofstream pvd(directory/"motion.pvd"), log(directory/"steps.csv");
-    pvd.exceptions(std::ios::failbit | std::ios::badbit);
+    motion_io::Collection pvd(directory/"motion.pvd",true);
+    std::ofstream log(directory/"steps.csv");
     log.exceptions(std::ios::failbit | std::ios::badbit);
-    pvd << std::setprecision(17)
-        << "<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n<Collection>\n";
     log << std::setprecision(17) << "frame,time,update_ms,";
     if constexpr (adaptive)
         log << "leaves,cells,splits,merges,retained,links,reused_links,cached_edges,searched_edges\n";
@@ -109,7 +108,6 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
         if (blocks) frame.writeLinks(prefix+"_links.csv");
         if (config.periodic!=quadtree::PeriodicAxes::None)
             frame.mesh.writePeriodic(prefix+"_periodic.csv",config.periodic);
-        pvd << "<DataSet timestep=\"" << step.time << "\" part=\"0\" file=\"" << name << ".vtu\"/>\n";
         log << i << ',' << step.time << ',' << ms << ',';
         if constexpr (adaptive) {
             const auto& stats = grid.stats();
@@ -121,8 +119,9 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
             log << grid.changedCells().size() << ',' << grid.exposedCells().size()
                 << ',' << frame.links.size() << '\n';
         }
+        log.flush();
+        pvd.add(step.time,name+".vtu");
     }
-    pvd << "</Collection>\n</VTKFile>\n";
     pvd.close();
     log.close();
     std::cout << (adaptive ? "Final adaptive background: " : "Fixed background: ") << grid.layout().codes.size() << " leaves, "

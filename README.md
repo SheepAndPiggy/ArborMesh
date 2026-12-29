@@ -175,6 +175,7 @@ python3 examples/pitch2d.py pitch --steps 64
 ```
 
 - 在 ParaView 中打开各目录的 `motion.pvd`。IBM 按 `zone` 着色，OverSet 按 `overset_state` 着色。动网格保留原始背景编号，OverSet 的挖洞单元标为 0 并设为 VTK 隐藏单元。读取 Tecplot 时请过滤状态 0。
+- 二维固定和自适应运动都可以在运行中打开 `motion.pvd` 查看已保存的帧。若后续姿态覆盖种子点，程序会报错退出，已有帧仍可打开。调整种子点后请换新目录重新运行。
 - `frame_N_links.csv` 对应当帧 VTU 中的固定单元编号。`steps.csv` 记录更新毫秒数、区域状态改变数、新露出单元数和插值段数，首帧将全部背景单元记为初始化。更新时间不含壁距和文件写出。
 - 程序将所有输入姿态的界面范围预加密到 `--level`，按 `--cut-layers` 扩展并预留一圈邻居。支持 `--wall-distance` 和 `--tecplot`。当前运动模式不叠加特征尺寸场、额外局部加密和中轴输出。无 `--motion` 时仍使用原静态模式。
 - [C++ 更新接口、性能对照及范围限制](docs/moving-mesh.md)。

@@ -50,6 +50,7 @@
 #include "VertexSequence.hpp"
 #include "SurfaceNormals3D.hpp"
 #include "SurfaceSampling3D.hpp"
+#include "MotionCollection.hpp"
 #include "TopologyOutput3D.hpp"
 #include "OutputPaths.hpp"
 #include "RootSpacing.hpp"

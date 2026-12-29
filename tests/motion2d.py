@@ -109,8 +109,33 @@ def aligned_blocks(root):
             assert (folder/f'frame_{i}{suffix}').read_bytes()==(root/('ref'+suffix)).read_bytes()
 
 
+def interrupted_series(root):
+    # The last pose covers the seed. Both the PVD and the step log must
+    # still list exactly the completed exports, including sparse output.
+    wall = root/'square.xy'
+    wall.write_text('.31 .32\n.69 .32\n.69 .68\n.31 .68\n')
+    poses = root/'interrupted.txt'
+    poses.write_text('0 0 0 0\n.25 0 .05 0\n.5 0 .1 0\n1 0 .6 0\n')
+    for name, extra, saved in [('fixed', [], [0,1,2]),
+                               ('adaptive', ['--adaptive-motion','--export-every','2'], [0,2])]:
+        folder = root/('interrupted-'+name)
+        result = subprocess.run([app,'--geometry',wall,'--domain','-1','-1','2','2',
+                                 '--root','.5','.5','--level','4','--seed','1.1','.5',
+                                 '--motion',poses,'--out',folder,*extra], capture_output=True)
+        assert result.returncode and b'seed' in result.stderr
+        entries = ET.parse(folder/'motion.pvd').findall('.//DataSet')
+        assert [e.get('file') for e in entries] == [f'frame_{i}.vtu' for i in saved]
+        assert [float(e.get('timestep')) for e in entries] == [.25*i for i in saved]
+        for e in entries:
+            ET.parse(folder/e.get('file'))
+        with (folder/'steps.csv').open() as log:
+            assert [int(row['frame']) for row in csv.DictReader(log)] == saved
+        assert not (folder/'frame_3.vtu').exists()
+
+
 with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
+    interrupted_series(root)
     aligned_blocks(root)
     subprocess.run([sys.executable,example,tmp,'--steps','8'],check=True)
     subprocess.run([device,tmp],check=True)
