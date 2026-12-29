@@ -5,10 +5,12 @@
 #include <bit>
 #include <charconv>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <locale>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -75,7 +77,8 @@ std::ofstream openOutput(const std::filesystem::path& path) {
 // Format directly into a bounded chunk, with the same precision as openOutput.
 class AsciiBuffer {
 public:
-    explicit AsciiBuffer(std::ostream& out) : out_(out) {}
+    explicit AsciiBuffer(std::ostream& out) : out_(&out) {}
+    explicit AsciiBuffer(std::FILE* file) : file_(file) {}
 
     template <typename T>
     void put(T value, char separator) {
@@ -96,12 +99,15 @@ public:
     }
 
     void flush() {
-        out_.write(data_, size_);
+        if (out_) out_->write(data_, size_);
+        else if (std::fwrite(data_, 1, size_, file_) != size_)
+            throw std::runtime_error("Overset: cannot write donor CSV");
         size_ = 0;
     }
 
 private:
-    std::ostream& out_;
+    std::ostream* out_ = nullptr;
+    std::FILE* file_ = nullptr;
     char data_[65536];
     std::size_t size_ = 0;
 };
@@ -137,6 +143,22 @@ void arrayValues(std::ostream& out, bool ascii, const std::vector<T>& data) {
 }
 
 }  // namespace
+
+void writeConnections(const std::filesystem::path& file, const std::vector<Connection>& links) {
+    // Keep exclusive creation even on platforms without C++23 ios::noreplace.
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> out(std::fopen(file.c_str(), "wx"), std::fclose);
+    if (!out) throw std::runtime_error("cannot create new donor CSV: " + file.string());
+    std::fputs("receiver,side,donor\n", out.get());
+    AsciiBuffer buffer(out.get());
+    for (const auto& link : links) {
+        buffer.put(link.receiver.cell, ',');
+        buffer.put(link.receiver.side, ',');
+        buffer.put(link.donor, '\n');
+    }
+    buffer.flush();
+    const bool error = std::ferror(out.get());
+    if (std::fclose(out.release()) || error) throw std::runtime_error("cannot write " + file.string());
+}
 
 void writeVtu(const std::filesystem::path& path, const Background& bg,
               const std::vector<Block>& blocks, bool ascii) {

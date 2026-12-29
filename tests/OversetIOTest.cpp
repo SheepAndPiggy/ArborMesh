@@ -85,6 +85,30 @@ void roundTrip(const std::filesystem::path& directory) {
           != std::string::npos, "linearized tet");
 }
 
+void donorCsv(const std::filesystem::path& directory) {
+    const auto file = directory / "donors.csv";
+    std::vector<overset::Connection> links;
+    std::string expected = "receiver,side,donor\n";
+    // Cross several buffer boundaries with short and full-width IDs.
+    for (unsigned i = 0; i < 12345; ++i) {
+        links.push_back({{i, int(i % 6)}, UINT32_MAX - i});
+        expected += std::to_string(i) + "," + std::to_string(i % 6) + "," +
+                    std::to_string(UINT32_MAX - i) + "\n";
+    }
+    overset::writeConnections(file, links);
+    bool rejected = false;
+    try { overset::writeConnections(file, {}); }
+    catch (const std::runtime_error&) { rejected = true; }
+    std::ifstream in(file, std::ios::binary);
+    check(rejected && std::string(std::istreambuf_iterator<char>(in), {}) == expected,
+          "donor CSV changed or overwritten");
+    const auto empty = directory / "empty.csv";
+    overset::writeConnections(empty, {});
+    std::ifstream header(empty, std::ios::binary);
+    check(std::string(std::istreambuf_iterator<char>(header), {}) == "receiver,side,donor\n",
+          "empty donor CSV");
+}
+
 void rejectInvalid(const std::filesystem::path& file) {
     for (const char* indices : {"0 1 2", "0 1 2 4", "0 1 2 2"}) {
         std::ofstream(file) << R"(<VTKFile type="UnstructuredGrid"><UnstructuredGrid><Piece>
@@ -109,6 +133,7 @@ int main() {
             ("arbormesh_overset_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
         check(std::filesystem::create_directory(directory), "test directory");
         roundTrip(directory);
+        donorCsv(directory);
         rejectInvalid(directory / "invalid.vtu");
         std::cout << "Overset IO tests passed in " << directory << '\n';
         return 0;
