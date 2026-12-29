@@ -56,6 +56,7 @@
 #include "RootSpacing.hpp"
 #include "CheckBackground.hpp"
 #include "CheckSurface.hpp"
+#include "VolumeQuality.hpp"
 #include "CutOutput3D.cuh"
 
 #include <cuda_runtime.h>
@@ -207,6 +208,7 @@ struct Options {
     std::fprintf(
         status == 0 ? stdout : stderr,
         "usage: %s --check-surface file.stl|file.vtu [--require-closed] [--resolve-quad-diagonals]\n"
+        "   or: %s --check-volume volume.vtu [--min-scaled-jacobian value]\n"
         "   or: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
         "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
@@ -246,7 +248,7 @@ struct Options {
 #else
         "          Foundation export unavailable in this build.\n",
 #endif
-        program,program
+        program,program,program
     );
     std::exit(status);
 }
@@ -1133,6 +1135,27 @@ int runOverset(const Options& o, const octree::Domain& domain, const mesh::Vec3d
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") usage(argv[0], 0);
+        if (argc>=2 && std::string(argv[1])=="--check-volume") {
+            if (argc!=3 && (argc!=5 || std::string(argv[3])!="--min-scaled-jacobian")) usage(argv[0]);
+            double threshold=0;
+            if (argc==5) {
+                std::size_t used=0;
+                const std::string token=argv[4];
+                threshold=std::stod(token,&used);
+                if (used!=token.size() || !(threshold>=0 && threshold<=1))
+                    throw std::invalid_argument("min scaled Jacobian must be in [0,1]");
+            }
+            const auto q=overset::inspectVolume(overset::readVolume(argv[2]),threshold);
+            std::cout<<std::setprecision(17)<<"cells="<<q.cells<<" negative_volume="<<q.negativeVolume
+                     <<" flipped="<<q.flipped<<" folded="<<q.folded<<" degenerate="<<q.degenerate
+                     <<" unresolved="<<q.unresolved<<" sampled_high_order="<<q.sampledHighOrder
+                     <<" below_threshold="<<q.belowThreshold<<"\nsigned_volume="<<q.signedVolume
+                     <<" min_volume="<<q.minVolume<<" min_jacobian="<<q.minJacobian
+                     <<" min_scaled_jacobian="<<q.minScaledJacobian<<" worst_scaled="<<q.worstScaled
+                     <<" max_stretch="<<q.maxStretch<<'\n';
+            if (!q.valid()) std::cout<<"first_bad="<<q.firstBad<<'\n';
+            return q.valid() ? 0 : 1;
+        }
         if (argc>=2 && std::string(argv[1])=="--check-surface") {
             if (argc<3) usage(argv[0]);
             bool closed=false;
