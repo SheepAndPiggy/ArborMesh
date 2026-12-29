@@ -15,6 +15,7 @@
 #include <functional>
 #include <map>
 #include <set>
+#include <numeric>
 #include <thread>
 
 namespace octree {
@@ -94,9 +95,9 @@ __global__ void markSplits(OcTreeDeviceView t,Range range,const HaloLeaf3D* remo
     if (i<n) mark(t,range,remote[i].code,remote[i].level,remote[i].flags,bits);
 }
 
-__global__ void unpack(unsigned n,const unsigned* bits,std::uint8_t* split) {
+__global__ void unpack(unsigned n,const unsigned* bits,std::uint8_t* split,bool merge) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i<n) split[i]=(bits[i/32]>>(i%32))&1;
+    if (i<n) split[i]=(merge && split[i]) || ((bits[i/32]>>(i%32))&1);
 }
 
 __global__ void indexLocal(OcTreeDeviceView t,Range range,unsigned* cache) {
@@ -166,6 +167,24 @@ struct Channel {
     std::vector<HaloLeaf3D> staging;
 };
 
+struct FrameHistory {
+    MultiGpuIbmOptions options;
+    Domain domain;
+    mesh::Vec3d spacing;
+    mesh::Geometry wall;
+    Level level;
+    std::vector<mesh::Vec3d> seeds;
+    Roots plan;
+    std::vector<unsigned> forecast;
+    std::vector<std::uint64_t> prefix;
+};
+
+struct Primary {
+    gpu::DeviceArray<MortonCode> codes;
+    gpu::DeviceArray<Level> levels;
+    gpu::DeviceArray<std::uint8_t> flags;
+};
+
 struct Part {
     OcTreeData tree;
     surface::SurfaceData geometry;
@@ -176,7 +195,8 @@ struct Part {
     gpu::DeviceArray<InterfaceFace3D> faces;
     gpu::DeviceArray<std::uint64_t> offsets;
     std::size_t splits=0;
-    std::uint64_t peerMoved=0;
+    std::uint64_t peerMoved=0,reused=0,relocated=0;
+    std::shared_ptr<Primary> primary;
 
     const gpu::DeviceArray<HaloLeaf3D>& outgoing(unsigned peer) const {
         return to.size()==1 ? border : to.at(peer).send;
@@ -234,6 +254,7 @@ struct MultiGpuIbm3D::State {
     std::vector<std::unique_ptr<Part>> parts;
     std::vector<std::uint64_t> offsets;
     MultiGpuIbmStats stats;
+    std::unique_ptr<FrameHistory> history;
     std::unique_ptr<Workers> workers;
 
     explicit State(const std::vector<int>& ids):devices(ids),parts(ids.size()),offsets(ids.size()+1) {}
@@ -272,7 +293,12 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
 
 MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
                      const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
-                     PeriodicAxes axes,const MultiGpuIbmOptions& options) {
+                     PeriodicAxes axes,const MultiGpuIbmOptions& options)
+    :MultiGpuIbm3D(devices,domain,spacing,surface,level,seeds,axes,options,nullptr) {}
+
+MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
+                     const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
+                     PeriodicAxes axes,const MultiGpuIbmOptions& options,const State* previous) {
     const bool forceStaging=options.forceStaging;
     const std::set<int> unique(devices.begin(),devices.end());
     if (devices.size()<2 || devices.size()>UINT32_MAX || unique.size()!=devices.size() || *unique.begin()<0)
@@ -283,7 +309,13 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     if (surface.triangles.empty()) throw std::invalid_argument("static IBM needs a surface");
     if (level<kBaseLevel || level>g.unitLevel || seeds.empty() || seeds.size()>UINT32_MAX)
         throw std::invalid_argument("invalid static IBM depth or seeds");
-    auto plan=partition::divide(g,ranks);
+    const auto* prior=previous ? previous->history.get() : nullptr;
+    auto plan=prior ? prior->plan : partition::divide(g,ranks);
+    const auto radius=options.sizing ? (g.maxRootSize()-std::ldexp(g.maxRootSize(),1-int(level)))/
+                                      (options.sizing->gradation-1) : 0.;
+    const auto dirty=prior ? partition::changedRoots(plan,g,prior->wall,surface,radius) :
+                             std::vector<std::uint8_t>(plan.codes.size(),1);
+
     std::vector<MortonCode> seedKeys;
     for (auto p:seeds) {
         MortonCode key;
@@ -298,6 +330,19 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     state_=std::make_unique<State>(devices);
     auto& s=*state_;
     auto& stats=s.stats;
+    stats.frame=previous ? previous->stats.frame+1 : 1;
+    stats.rootCount=plan.codes.size();
+    stats.changedRoots=std::count(dirty.begin(),dirty.end(),1);
+    if (options.trackMotion) {
+        s.history=std::make_unique<FrameHistory>();
+        auto& h=*s.history;
+        h.domain=domain;
+        h.spacing=spacing;
+        h.level=level;
+        h.seeds.assign(seeds.begin(),seeds.end());
+        h.wall=surface;
+        h.options=options;
+    }
     s.workers=std::make_unique<Workers>(ranks);
     for (auto& part:s.parts) part=std::make_unique<Part>();
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
@@ -310,77 +355,273 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     });
     if (options.predict && level>1) {
         const auto begin=Clock::now();
-        std::vector<unsigned> weights(plan.codes.size());
+        auto weights=prior ? prior->forecast : std::vector<unsigned>(plan.codes.size());
         s.run(stats.prediction,[&](unsigned r,Part& p) {
-            const auto start=plan.first[r],n=plan.first[r+1]-start;
-            p.tree.codes_.upload(plan.codes.data()+start,n);
+            const auto first=plan.first[r],end=plan.first[r+1];
+            std::vector<MortonCode> candidates;
+            for (auto i=first;i<end;++i) if (dirty[i]) candidates.push_back(plan.codes[i]);
+            if (candidates.empty()) return;
+            const unsigned n=candidates.size();
+            p.tree.codes_.upload(candidates);
             p.bits.resizeDiscard(n);
             predictWork<<<std::min(n,65535u),64>>>(g,p.tree.codes_.data(),n,p.geometry.view(),
                 p.sizing ? p.sizing->view() : feature::SizeFieldView{},level,p.bits.data());
             check(cudaGetLastError(),"predict root workload");
-            check(cudaMemcpy(weights.data()+start,p.bits.data(),n*sizeof(unsigned),cudaMemcpyDeviceToHost),
-                  "read pilot workload");
+            const auto costs=p.bits.download();
+            unsigned j=0;
+            for (auto i=first;i<end;++i) if (dirty[i]) weights[i]=costs[j++];
         });
+        if (s.history) s.history->forecast=weights;
         const auto forecast=partition::rebalance(plan,g,weights);
         stats.predictedBefore=forecast.before;
         stats.predictedAfter=forecast.after;
         stats.prediction=std::chrono::duration<double>(Clock::now()-begin).count();
     }
+    std::vector<unsigned> weights;
+    if (s.history || options.rebalance) weights.resize(plan.codes.size());
     s.run(stats.roots,[&](unsigned r,Part& p) {
         auto& t=p.tree;
         t.grid_=g;
-        const unsigned first=plan.first[r];
-        const unsigned n=plan.first[r+1]-first;
-        t.codes_.upload(plan.codes.data()+first,n);
-        t.levels_.resizeDiscard(n);
+        const auto first=plan.first[r],end=plan.first[r+1];
+        if (prior && !options.sizing) {
+            // Keep the unchanged leaves out of every refinement scan.
+            // A forest of just the changed roots needs no adjacency here.
+            std::vector<MortonCode> active;
+            for (auto i=first;i<end;++i) if (dirty[i]) active.push_back(plan.codes[i]);
+            t.codes_.upload(active);
+            t.state_.resizeDiscard(active.size());
+        } else {
+            t.codes_.upload(plan.codes.data()+first,end-first);
+            // Outside the full size-field support an unchanged root
+            // cannot require geometry refinement. Balance may still split it.
+            t.state_.upload(dirty.data()+first,end-first);
+            if (prior) p.reused=std::count(dirty.begin()+first,dirty.begin()+end,0);
+        }
+        t.levels_.resizeDiscard(t.leafCount());
         t.levels_.fillBytes(kBaseLevel);
-        t.flags_.resizeDiscard(n);
+        t.flags_.resizeDiscard(t.leafCount());
         t.flags_.fillBytes(0);
-        t.state_.resizeDiscard(n);
     });
-    auto fitField=[&](Part& p,bool firstRound) {
+    if (!options.sizing) s.run(stats.refine,[&](unsigned r,Part& p) {
         auto& t=p.tree;
-        t.state_.fillBytes(1);
-        while (const unsigned count=t.collectFront()) {
-            t.split_.resizeDiscard(t.leafCount());
-            t.split_.fillBytes(0);
-            applySizeFieldFront<<<blocks(count),threads>>>(p.sizing->view(),t.deviceView(),
-                    t.front_.data(),count,level,firstRound,t.flags_.data(),t.split_.data());
-            check(cudaGetLastError(),"refine local size front");
-            if (!t.splitMarked(t.split_.data(),nullptr)) break;
-            firstRound=false;
+        if (t.leafCount()) t.refineToSurface(p.geometry,level);
+        p.geometry={};
+        if (!prior) return;
+        const auto first=plan.first[r],end=plan.first[r+1];
+        std::vector<unsigned> offsets(end-first+1);
+        if (t.leafCount()) {
+            t.nextCodes_.upload(plan.codes.data()+first,end-first);
+            t.front_.resizeDiscard(end-first);
+            thrust::lower_bound(thrust::device,t.codes_.data(),t.codes_.data()+t.leafCount(),
+                                t.nextCodes_.data(),t.nextCodes_.data()+(end-first),t.front_.data());
+            check(cudaMemcpy(offsets.data(),t.front_.data(),(end-first)*sizeof(unsigned),
+                             cudaMemcpyDeviceToHost),"read compact root offsets");
+            offsets.back()=unsigned(t.leafCount());
         }
-        t.clearFlags(LeafFresh|LeafPending);
-    };
-    s.run(stats.refine,[&](unsigned,Part& p) {
-        if (p.sizing) fitField(p,true);
-        else {
-            p.tree.refineToSurface(p.geometry,level);
-            p.geometry={};
+        std::size_t total=0;
+        for (auto i=first;i<end;++i) {
+            weights[i]=dirty[i] ? offsets[i-first+1]-offsets[i-first] : prior->prefix[i+1]-prior->prefix[i];
+            total+=weights[i];
         }
+        if (total==t.leafCount()) return;
+        if (total>UINT32_MAX) throw std::length_error("incremental root layout too large");
+        if (!t.leafCount() && first==prior->plan.first[r] && end==prior->plan.first[r+1])
+            p.primary=previous->parts[r]->primary;
+        // Stitch contiguous old and new ranges once, just before balance.
+        t.nextCodes_.resizeDiscard(total);
+        t.nextLevels_.resizeDiscard(total);
+        t.nextFlags_.resizeDiscard(total);
+        std::vector<unsigned char> staging;
+        std::size_t pos=0;
+        for (auto i=first;i<end;) {
+            const auto src=dirty[i] ? r : partition::owner(prior->plan.ranges,plan.codes[i]);
+            auto j=i+1;
+            while (j<end && dirty[j]==dirty[i] && (dirty[i] || j<prior->plan.first[src+1])) ++j;
+            const auto n=dirty[i] ? offsets[j-first]-offsets[i-first] : prior->prefix[j]-prior->prefix[i];
+            const auto offset=dirty[i] ? offsets[i-first] :
+                prior->prefix[i]-prior->prefix[prior->plan.first[src]];
+            const bool peer=r!=src && peerCapable(devices[r],devices[src],forceStaging);
+            auto copy=[&](auto* out,const auto* in) {
+                transfer(out+pos,devices[r],in+offset,devices[src],n*sizeof(*out),peer,staging);
+            };
+            if (dirty[i]) {
+                copy(t.nextCodes_.data(),t.codes_.data());
+                copy(t.nextLevels_.data(),t.levels_.data());
+                copy(t.nextFlags_.data(),t.flags_.data());
+            } else {
+                const auto& old=*previous->parts[src]->primary;
+                copy(t.nextCodes_.data(),old.codes.data());
+                copy(t.nextLevels_.data(),old.levels.data());
+                copy(t.nextFlags_.data(),old.flags.data());
+                p.reused+=n;
+                if (r!=src) p.relocated+=n;
+            }
+            pos+=n;
+            i=j;
+        }
+        t.codes_.swap(t.nextCodes_);
+        t.levels_.swap(t.nextLevels_);
+        t.flags_.swap(t.nextFlags_);
     });
+    for (const auto& p:s.parts) {
+        stats.reusedLeaves+=p->reused;
+        stats.relocatedLeaves+=p->relocated;
+    }
+
+    auto close=[&](bool useField) {
+        bool stageAny=false;
+        for (unsigned r=0;r<ranks;++r) for (auto peer:plan.peers[r]) {
+            const bool capable=peerCapable(devices[peer],devices[r],forceStaging);
+            s.parts[r]->to[peer].peerCopy=capable;
+            stageAny|=!capable;
+        }
+
+        for (;;) {
+            // In the single-device field algorithm a CUT parent constrains
+            // nearby edges in the same round that splits it. Delaying balance
+            // until after the field converges loses that transient constraint.
+            if (useField) s.run(stats.refine,[&](unsigned,Part& p) {
+                auto& t=p.tree;
+                const unsigned n=t.collectFront();
+                t.split_.resizeDiscard(t.leafCount());
+                t.split_.fillBytes(0);
+                if (n) {
+                    applySizeFieldFront<<<blocks(n),threads>>>(p.sizing->view(),t.deviceView(),
+                        t.front_.data(),n,level,stats.waves==0,t.flags_.data(),t.split_.data());
+                    check(cudaGetLastError(),"classify partition size front");
+                }
+            });
+            // Only indices are compacted. No host copy of either leaf array.
+            s.run(stats.balance,[&](unsigned r,Part& p) {
+                const auto t=p.tree.deviceView();
+                auto& ids=p.tree.front_;
+                ids.resizeDiscard(t.count);
+                auto first=thrust::make_counting_iterator(0u);
+                auto end=thrust::copy_if(thrust::device,first,first+t.count,ids.data(),
+                                         Export{t,plan.ranges[r],true});
+                const unsigned borderCount=end-ids.data();
+                if (!borderCount) throw std::logic_error("empty partition interface");
+                p.border.resizeDiscard(borderCount);
+                pack<<<blocks(borderCount),threads>>>(t,ids.data(),borderCount,p.border.data());
+                check(cudaGetLastError(),"pack partition interface");
+                // Re-filter just the compact boundary, not every local leaf for
+                // every possible peer. Edge-only neighbors may receive no data.
+                if (p.to.size()>1) {
+                    p.bits.resizeDiscard(borderCount);
+                    for (auto& [peer,channel]:p.to) {
+                        const auto stop=thrust::copy_if(thrust::device,ids.data(),end,p.bits.data(),
+                                                        Export{t,plan.ranges[peer]});
+                        const unsigned n=stop-p.bits.data();
+                        channel.send.resizeDiscard(n);
+                        if (!n) continue;
+                        pack<<<blocks(n),threads>>>(t,p.bits.data(),n,channel.send.data());
+                        check(cudaGetLastError(),"pack peer leaves");
+                    }
+                }
+            });
+            ++stats.waves;
+            for (auto& p:s.parts) for (const auto& [peer,channel]:p->to) {
+                const auto bytes=p->outgoing(peer).size()*sizeof(HaloLeaf3D);
+                stats.waveBytes+=bytes;
+                if (channel.peerCopy) stats.peerBytes+=bytes;
+                else stats.stagedBytes+=bytes;
+            }
+            stats.peerCopy=stats.peerBytes!=0;
+            if (stageAny) s.run(stats.exchange,[](unsigned,Part& p) {
+                for (auto& [peer,channel]:p.to) {
+                    if (channel.peerCopy) continue;
+                    const auto& send=p.outgoing(peer);
+                    channel.staging.resize(send.size());
+                    if (!send.empty())
+                        check(cudaMemcpy(channel.staging.data(),send.data(),send.size()*sizeof(HaloLeaf3D),
+                                         cudaMemcpyDeviceToHost),"stage boundary leaves");
+                }
+            });
+            s.run(stats.exchange,[&](unsigned r,Part& p) {
+                std::size_t total=0;
+                for (auto peer:plan.peers[r]) total+=s.parts[peer]->outgoing(r).size();
+                if (total>UINT32_MAX) throw std::length_error("too many received boundary leaves");
+                p.ghosts.resizeDiscard(total);
+                unsigned first=0;
+                for (auto peer:plan.peers[r]) {
+                    const auto& src=*s.parts[peer];
+                    const auto& send=src.outgoing(r);
+                    if (send.empty()) continue;
+                    const auto& channel=src.to.at(r);
+                    auto* dest=p.ghosts.data()+first;
+                    const auto bytes=send.size()*sizeof(HaloLeaf3D);
+                    if (channel.peerCopy) {
+                        check(cudaMemcpyPeerAsync(dest,devices[r],send.data(),devices[peer],bytes,nullptr),
+                              "copy partition halo");
+                    } else {
+                        check(cudaMemcpy(dest,channel.staging.data(),bytes,cudaMemcpyHostToDevice),
+                              "load staged boundary leaves");
+                    }
+                    first+=send.size();
+                }
+            });
+            s.run(stats.balance,[&](unsigned r,Part& p) {
+                const auto t=p.tree.deviceView();
+                p.bits.resizeDiscard((t.count-1)/32+1);
+                p.bits.fillBytes(0);
+                const unsigned n=p.ghosts.size();
+                markSplits<<<blocks(std::max(t.count,n)),threads>>>(t,plan.ranges[r],p.ghosts.data(),n,p.bits.data());
+                check(cudaGetLastError(),"mark local and cross-partition splits");
+                auto& split=p.tree.split_;
+                split.resizeDiscard(t.count);
+                unpack<<<blocks(t.count),threads>>>(t.count,p.bits.data(),split.data(),useField);
+                check(cudaGetLastError(),"expand partition split mask");
+                p.splits=p.tree.splitMarked(split.data(),nullptr);
+                if (!p.splits) p.tree.state_.fillBytes(0);
+            });
+            if (std::none_of(s.parts.begin(),s.parts.end(),[](const auto& p){return p->splits!=0;})) break;
+        }
+
+    };
+    if (options.sizing) close(true);
 
     for (const auto& p:s.parts) stats.maxBefore=std::max(stats.maxBefore,unsigned(p->tree.leafCount()));
     stats.maxAfter=stats.maxBefore;
-    if (options.rebalance) {
+    if (options.rebalance || s.history) {
         const auto before=Clock::now();
-        std::vector<unsigned> weights(plan.codes.size());
         s.run(stats.repartition,[&](unsigned r,Part& p) {
             auto& t=p.tree;
-            const unsigned begin=plan.first[r],n=plan.first[r+1]-begin;
-            // The two scratch buffers have no live refinement data here.
-            t.nextCodes_.upload(plan.codes.data()+begin,n);
-            t.front_.resizeDiscard(n);
-            thrust::lower_bound(thrust::device,t.codes_.data(),t.codes_.data()+t.leafCount(),
-                                t.nextCodes_.data(),t.nextCodes_.data()+n,t.front_.data());
-            const auto index=t.front_.download();
-            for (unsigned i=0;i<n;++i)
-                weights[begin+i]=(i+1<n ? index[i+1] : unsigned(t.leafCount()))-index[i];
+            if (!prior || options.sizing) {
+                const unsigned begin=plan.first[r],n=plan.first[r+1]-begin;
+                t.nextCodes_.upload(plan.codes.data()+begin,n);
+                t.front_.resizeDiscard(n);
+                thrust::lower_bound(thrust::device,t.codes_.data(),t.codes_.data()+t.leafCount(),
+                                    t.nextCodes_.data(),t.nextCodes_.data()+n,t.front_.data());
+                const auto index=t.front_.download();
+                for (unsigned i=0;i<n;++i)
+                    weights[begin+i]=(i+1<n ? index[i+1] : unsigned(t.leafCount()))-index[i];
+            }
+            if (s.history && !options.sizing && !p.primary) {
+                // Never cache balance-only cells: their support may disappear
+                // when an adjacent root coarsens on the next frame.
+                auto save=[&](auto& to,const auto& from) {
+                    to.resizeDiscard(from.size());
+                    check(cudaMemcpyAsync(to.data(),from.data(),from.size()*sizeof(*from.data()),
+                                          cudaMemcpyDeviceToDevice),"retain primary subtree");
+                };
+                p.primary=std::make_shared<Primary>();
+                save(p.primary->codes,t.codes_);
+                save(p.primary->levels,t.levels_);
+                save(p.primary->flags,t.flags_);
+            }
         });
-        const auto move=partition::rebalance(plan,g,weights);
-        stats.maxAfter=move.after;
+        if (s.history) {
+            s.history->plan=plan;
+            auto& prefix=s.history->prefix;
+            prefix.resize(weights.size()+1);
+            std::inclusive_scan(weights.begin(),weights.end(),prefix.begin()+1,
+                                std::plus<std::uint64_t>{},std::uint64_t{0});
+        }
+        const auto move=options.rebalance ? partition::rebalance(plan,g,weights) : Migration{};
+        if (options.rebalance) stats.maxAfter=move.after;
         stats.migratedLeaves=move.moved;
         if (move.moved) {
+            if (options.sizing) s.run(stats.repartition,[](unsigned,Part& p) {p.to.clear();});
             // All source views remain live until every destination has
             // finished. Only changed intervals allocate replacement storage.
             s.run(stats.repartition,[&](unsigned r,Part& p) {
@@ -427,99 +668,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     std::vector<std::vector<mesh::Vec3d>> points(ranks);
     for (std::size_t i=0;i<seeds.size();++i)
         points[partition::owner(plan.ranges,seedKeys[i])].push_back(seeds[i]);
-    bool stageAny=false;
-    for (unsigned r=0;r<ranks;++r) for (auto peer:plan.peers[r]) {
-        const bool capable=peerCapable(devices[peer],devices[r],forceStaging);
-        s.parts[r]->to[peer].peerCopy=capable;
-        stageAny|=!capable;
-    }
-
-    for (;;) {
-        // Only indices are compacted. No host copy of either leaf array.
-        s.run(stats.balance,[&](unsigned r,Part& p) {
-            const auto t=p.tree.deviceView();
-            auto& ids=p.tree.front_;
-            ids.resizeDiscard(t.count);
-            auto first=thrust::make_counting_iterator(0u);
-            auto end=thrust::copy_if(thrust::device,first,first+t.count,ids.data(),
-                                     Export{t,plan.ranges[r],true});
-            const unsigned borderCount=end-ids.data();
-            if (!borderCount) throw std::logic_error("empty partition interface");
-            p.border.resizeDiscard(borderCount);
-            pack<<<blocks(borderCount),threads>>>(t,ids.data(),borderCount,p.border.data());
-            check(cudaGetLastError(),"pack partition interface");
-            // Re-filter just the compact boundary, not every local leaf for
-            // every possible peer. Edge-only neighbors may receive no data.
-            if (p.to.size()>1) {
-                p.bits.resizeDiscard(borderCount);
-                for (auto& [peer,channel]:p.to) {
-                    const auto stop=thrust::copy_if(thrust::device,ids.data(),end,p.bits.data(),
-                                                    Export{t,plan.ranges[peer]});
-                    const unsigned n=stop-p.bits.data();
-                    channel.send.resizeDiscard(n);
-                    if (!n) continue;
-                    pack<<<blocks(n),threads>>>(t,p.bits.data(),n,channel.send.data());
-                    check(cudaGetLastError(),"pack peer leaves");
-                }
-            }
-        });
-        ++stats.waves;
-        for (auto& p:s.parts) for (const auto& [peer,channel]:p->to) {
-            const auto bytes=p->outgoing(peer).size()*sizeof(HaloLeaf3D);
-            stats.waveBytes+=bytes;
-            if (channel.peerCopy) stats.peerBytes+=bytes;
-            else stats.stagedBytes+=bytes;
-        }
-        stats.peerCopy=stats.peerBytes!=0;
-        if (stageAny) s.run(stats.exchange,[](unsigned,Part& p) {
-            for (auto& [peer,channel]:p.to) {
-                if (channel.peerCopy) continue;
-                const auto& send=p.outgoing(peer);
-                channel.staging.resize(send.size());
-                if (!send.empty())
-                    check(cudaMemcpy(channel.staging.data(),send.data(),send.size()*sizeof(HaloLeaf3D),
-                                     cudaMemcpyDeviceToHost),"stage boundary leaves");
-            }
-        });
-        s.run(stats.exchange,[&](unsigned r,Part& p) {
-            std::size_t total=0;
-            for (auto peer:plan.peers[r]) total+=s.parts[peer]->outgoing(r).size();
-            if (total>UINT32_MAX) throw std::length_error("too many received boundary leaves");
-            p.ghosts.resizeDiscard(total);
-            unsigned first=0;
-            for (auto peer:plan.peers[r]) {
-                const auto& src=*s.parts[peer];
-                const auto& send=src.outgoing(r);
-                if (send.empty()) continue;
-                const auto& channel=src.to.at(r);
-                auto* dest=p.ghosts.data()+first;
-                const auto bytes=send.size()*sizeof(HaloLeaf3D);
-                if (channel.peerCopy) {
-                    check(cudaMemcpyPeerAsync(dest,devices[r],send.data(),devices[peer],bytes,nullptr),
-                          "copy partition halo");
-                } else {
-                    check(cudaMemcpy(dest,channel.staging.data(),bytes,cudaMemcpyHostToDevice),
-                          "load staged boundary leaves");
-                }
-                first+=send.size();
-            }
-        });
-        s.run(stats.balance,[&](unsigned r,Part& p) {
-            const auto t=p.tree.deviceView();
-            p.bits.resizeDiscard((t.count-1)/32+1);
-            p.bits.fillBytes(0);
-            const unsigned n=p.ghosts.size();
-            markSplits<<<blocks(std::max(t.count,n)),threads>>>(t,plan.ranges[r],p.ghosts.data(),n,p.bits.data());
-            check(cudaGetLastError(),"mark local and cross-partition splits");
-            auto& split=p.tree.split_;
-            split.resizeDiscard(t.count);
-            unpack<<<blocks(t.count),threads>>>(t.count,p.bits.data(),split.data());
-            check(cudaGetLastError(),"expand partition split mask");
-            p.splits=p.tree.splitLeaves(split.data());
-            if (p.splits && p.sizing) fitField(p,false);
-        });
-        if (std::none_of(s.parts.begin(),s.parts.end(),[](const auto& p){return p->splits!=0;})) break;
-    }
+    if (!options.sizing || stats.migratedLeaves) close(false);
 
     for (unsigned r=0;r<ranks;++r) s.offsets[r+1]=s.offsets[r]+s.parts[r]->tree.leafCount();
     std::vector<partition::Border> borders(ranks);
@@ -581,6 +730,36 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     });
     s.workers.reset();
     stats.total=std::chrono::duration<double>(Clock::now()-start).count();
+}
+
+void MultiGpuIbm3D::updateGeometry(const mesh::Geometry& wall) {
+    if (!state_->history) throw std::logic_error("enable trackMotion before updating a multi-GPU mesh");
+    const auto& h=*state_->history;
+    const auto begin=Clock::now();
+    const bool same=h.wall.positions.size()==wall.positions.size() &&
+        h.wall.triangles.size()==wall.triangles.size() &&
+        std::equal(wall.positions.begin(),wall.positions.end(),h.wall.positions.begin(),
+            [](auto a,auto b){return a.x==b.x && a.y==b.y && a.z==b.z;}) &&
+        std::equal(wall.triangles.begin(),wall.triangles.end(),h.wall.triangles.begin(),
+            [](auto a,auto b){return a.v0==b.v0 && a.v1==b.v1 && a.v2==b.v2;});
+    if (same) {
+        const auto frame=state_->stats.frame;
+        state_->stats={};
+        auto& stats=state_->stats;
+        stats.held=true;
+        stats.frame=frame+1;
+        stats.rootCount=h.plan.codes.size();
+        stats.reusedLeaves=h.prefix.back();
+        stats.total=std::chrono::duration<double>(Clock::now()-begin).count();
+        return;
+    }
+    // Commit only after all devices have classified the new geometry.
+    {
+        MultiGpuIbm3D next(state_->devices,h.domain,h.spacing,wall,h.level,h.seeds,
+                           view(0).grid.periodic,h.options,state_.get());
+        state_.swap(next.state_);
+    }
+    state_->stats.total=std::chrono::duration<double>(Clock::now()-begin).count();
 }
 
 unsigned MultiGpuIbm3D::rankCount() const {return state_->devices.size();}

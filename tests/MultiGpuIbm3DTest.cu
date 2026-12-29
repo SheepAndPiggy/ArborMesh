@@ -8,6 +8,8 @@
 #include <set>
 #include <numeric>
 #include <algorithm>
+#include <chrono>
+#include <memory>
 #include <tuple>
 
 namespace {
@@ -50,68 +52,34 @@ __global__ void consume(PartitionView3D v,unsigned* errors) {
     if (!valid) atomicAdd(errors,1u);
 }
 
-void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double dz,bool inner,bool weighted=false,
-            unsigned level=5,double half=0,bool predict=false,bool sized=false) {
-    Domain domain{{-2,-1.5,-1},{2,1.5,1}};
-    const unsigned ranks=devices.size();
-    mesh::Vec3d spacing{1.,1.5,mesh::rootSpacing(2.,std::max(2u,(ranks+7)/8))};
-    auto geom=box(dz);
-    if (weighted) for (auto& p:geom.positions) p.x-=1.;
-    std::vector<mesh::Vec3d> seeds{{-1.9,-1.4,-.97}};
-    if (inner) seeds.push_back({0,0,dz});
-    if (half) {
-        domain={{-half,-half,-half},{half,half,half}};
-        spacing={half/2,half/2,half/2};
-        for (auto& p:geom.positions)
-            p={std::copysign(.35,p.x),std::copysign(.35,p.y),std::copysign(.35,p.z)};
-        seeds[0]={-1.4,-1.4,-.9};
-    }
-    GridGeometry grid;
-    MultiGpuIbmOptions policy{staged,weighted,predict};
-    if (sized) {
-        policy.sizing.emplace();
-        policy.sizing->gradation=1.4;
-        policy.sizing->stableContacts=true;
-    }
-    OcTreeHostData reference;
-    std::vector<mesh3d::FacePatch3D> patches;
-    gpu::check(cudaSetDevice(0),"select reference device");
-    {
-        surface::SurfaceData wall(geom);
-        OcTreeData t(domain,spacing,axes);
-        if (sized) {
-            const double bulk=t.grid().maxRootSize();
-            feature::SizeField field(wall,std::ldexp(bulk,1-int(level)),bulk,*policy.sizing);
-            t.refineToSizeField(wall,field,level);
-        } else {
-            t.refineToSurface(wall,level);
-            t.balance();
-        }
-        t.classifyZonesFromSeeds(seeds);
-        mesh::checkBackground(t.deviceView());
-        grid=t.grid();
-        reference=t.download();
-        mesh3d::FacePatches3D table;
-        const auto v=table.build(t.deviceView());
-        patches=read(v.patches,v.count);
-    }
-    MultiGpuIbm3D result(devices,domain,spacing,geom,level,seeds,axes,policy);
-    int active=-1;
-    gpu::check(cudaGetDevice(&active),"check restored CUDA device");
-    require(active==0 && result.rankCount()==ranks,"device mismatch");
-    const auto& stats=result.stats();
-    require(stats.waveBytes && stats.hostInterfaceBytes && (!staged || !stats.peerCopy),"no exchange");
-    require(stats.waveBytes==stats.peerBytes+stats.stagedBytes,"missing communication counts");
-    require(stats.maxAfter<=stats.maxBefore && stats.migrationPeerBytes+stats.migrationStagedBytes==
-            stats.migratedLeaves*10 && (!staged || !stats.migrationPeerBytes),"invalid migration totals");
-    if (weighted && ranks==2 && !predict) require(stats.migratedLeaves>0,"unexercised migration");
-    if (predict) require(stats.predictedBefore && stats.predictedAfter<=stats.predictedBefore,"pilot");
+std::size_t compare(const MultiGpuIbm3D& result,const OcTreeHostData& reference,
+                    const std::vector<mesh3d::FacePatch3D>& patches,const GridGeometry& grid,
+                    const std::vector<int>& devices) {
+    const auto ranks=result.rankCount();
     std::vector<PartitionView3D> views(ranks);
     std::vector<std::vector<InterfaceFace3D>> faces(ranks);
     std::vector<std::vector<HaloLeaf3D>> ghosts(ranks);
     std::vector<std::uint64_t> offsets{0};
     for (unsigned r=0;r<ranks;++r) offsets.push_back(offsets.back()+result.view(r).count);
-    require(offsets.back()==reference.codes.size(),"total leaves");
+    if (offsets.back()!=reference.codes.size()) {
+        std::cerr<<"distributed="<<offsets.back()<<" ref="<<reference.codes.size()<<'\n';
+        unsigned reported=0;
+        for (unsigned rank=0;rank<ranks && reported<8;++rank) {
+            const auto data=result.download(rank);
+            for (unsigned k=0;k<data.codes.size() && reported<8;++k) {
+                const auto pos=std::lower_bound(reference.codes.begin(),reference.codes.end(),data.codes[k]);
+                if (pos==reference.codes.end() || *pos!=data.codes[k]) continue;
+                const auto j=pos-reference.codes.begin();
+                if (data.levels[k]==reference.levels[j]) continue;
+                const auto box=cellBox(grid,data.codes[k],data.levels[k]);
+                std::cerr<<"rank "<<rank<<" xyz "<<box.lo[0]<<' '<<box.lo[1]<<' '<<box.lo[2]
+                         <<" levels "<<unsigned(data.levels[k])<<' '<<unsigned(reference.levels[j])
+                         <<" flags "<<unsigned(data.flags[k])<<' '<<unsigned(reference.flags[j])<<'\n';
+                ++reported;
+            }
+        }
+        throw std::runtime_error("total leaves");
+    }
     for (unsigned r=0;r<ranks;++r) {
         const auto owned=result.download(r);
         gpu::check(cudaSetDevice(result.device(r)),"select test device");
@@ -172,6 +140,178 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
         require(ghostIds.size()==v.ghostCount,"duplicate ghosts");
     }
     require(expected.empty(),"missing partition face");
+    return pairCount;
+}
+
+void profile(const std::vector<int>& devices,unsigned level) {
+    const Domain domain{{-4,-2,-2},{4,2,2}};
+    const mesh::Vec3d spacing{1,1,1};
+    const std::vector<mesh::Vec3d> seeds{{-3.9,-1.8,-1.9}};
+    using Clock=std::chrono::steady_clock;
+    std::vector<std::uint64_t> reference(16);
+    for (bool track:{false,true}) {
+        MultiGpuIbmOptions options;
+        options.predict=options.rebalance=true;
+        options.trackMotion=track;
+        std::unique_ptr<MultiGpuIbm3D> current;
+        for (int cycle=-1;cycle<3;++cycle) for (unsigned step=0;step<16;++step) {
+            mesh::Geometry scene;
+            for (unsigned k=0;k<4;++k) {
+                auto shape=box(0);
+                for (auto p:shape.positions) {
+                    p.x+=-3.+2*k;
+                    if (k==3) p.z+=.5*std::sin(step*.39269908169872415)+p.y*(step%5)*.04;
+                    scene.positions.push_back(p);
+                }
+                for (auto f:shape.triangles)
+                    scene.triangles.push_back({8*k+f.v0,8*k+f.v1,8*k+f.v2});
+            }
+            const auto start=Clock::now();
+            if (current && track) current->updateGeometry(scene);
+            else {
+                current.reset();
+                current=std::make_unique<MultiGpuIbm3D>(devices,domain,spacing,scene,level,seeds,
+                                                        PeriodicAxes::X|PeriodicAxes::Z,options);
+            }
+            const auto elapsed=std::chrono::duration<double,std::milli>(Clock::now()-start).count();
+            const auto& s=current->stats();
+            std::uint64_t total=0;
+            for (unsigned r=0;r<devices.size();++r) total+=current->view(r).count;
+            if (!track) reference[step]=total;
+            else require(total==reference[step],"motion benchmark leaf count mismatch");
+            if (cycle>=0) std::cout<<"track="<<track<<" cycle="<<cycle<<" frame="<<step<<" ms="<<elapsed
+                <<" leaves="<<total<<" reused="<<s.reusedLeaves<<" relocated="<<s.relocatedLeaves
+                <<" migrated="<<s.migratedLeaves<<" refine_ms="<<1000*s.refine
+                <<" balance_ms="<<1000*s.balance<<" classify_ms="<<1000*s.classification<<'\n';
+        }
+    }
+}
+
+void moving(const std::vector<int>& devices,bool sized) {
+    const Domain domain{{-4,-2,-2},{4,2,2}};
+    const mesh::Vec3d spacing{1,1,1};
+    const auto axes=PeriodicAxes::X|PeriodicAxes::Z;
+    std::vector<mesh::Vec3d> seeds{{-3.9,-1.8,-1.9}};
+    auto wall=box(0.);
+    for (auto& p:wall.positions) p.x-=2.5;
+    const auto other=box(.1);
+    for (auto p:other.positions) {p.x+=1.8;wall.positions.push_back(p);}
+    for (auto t:other.triangles) wall.triangles.push_back({t.v0+8,t.v1+8,t.v2+8});
+    MultiGpuIbmOptions policy;
+    policy.trackMotion=policy.predict=policy.rebalance=true;
+    policy.forceStaging=!sized;
+    if (sized) {
+        policy.sizing.emplace();
+        policy.sizing->gradation=2.5;
+        policy.sizing->stableContacts=true;
+    }
+    constexpr unsigned level=5;
+    MultiGpuIbm3D mesh(devices,domain,spacing,wall,level,seeds,axes,policy);
+    std::uint64_t relocated=0;
+    for (unsigned step=0;step<6;++step) {
+        auto current=wall;
+        for (unsigned i=8;i<16;++i) {
+            auto& p=current.positions[i];
+            if (step==1 || step==2) p.x-=1.9;
+            if (step==3) p.x+=.18*p.y;
+            if (step==4) {p.y-=.6; p.z+=.25*p.x; p.x+=.8;}
+        }
+        if (step) mesh.updateGeometry(current);
+        const auto& stats=mesh.stats();
+        require(stats.frame==step+1 && stats.held==(step==2),"frame sequence");
+        if (step) {
+            require(stats.changedRoots<stats.rootCount && stats.reusedLeaves,"no root reuse");
+            if (!sized) require(stats.reusedLeaves>stats.rootCount,"stationary object rebuilt");
+        }
+        relocated+=stats.relocatedLeaves;
+        gpu::check(cudaSetDevice(0),"reference device");
+        surface::SurfaceData surface(current);
+        OcTreeData t(domain,spacing,axes);
+        if (sized) {
+            feature::SizeField field(surface,.0625,1.,*policy.sizing);
+            t.refineToSizeField(surface,field,level);
+        } else {
+            t.refineToSurface(surface,level);
+            t.balance();
+        }
+        t.classifyZonesFromSeeds(seeds);
+        mesh3d::FacePatches3D table;
+        const auto v=table.build(t.deviceView());
+        compare(mesh,t.download(),read(v.patches,v.count),t.grid(),devices);
+        std::cout<<"moving="<<step<<" sized="<<sized<<" total="<<t.leafCount()
+                 <<" dirty="<<stats.changedRoots<<" reused="<<stats.reusedLeaves
+                 <<" relocated="<<stats.relocatedLeaves<<" migrated="<<stats.migratedLeaves<<'\n';
+        if (step==3) {
+            auto invalid=current;
+            invalid.positions[0]=seeds.front();
+            const auto* prior=mesh.view(0).codes;
+            bool rejected=false;
+            try {mesh.updateGeometry(invalid);}
+            catch (const std::invalid_argument&) {rejected=true;}
+            require(rejected && mesh.stats().frame==4 && mesh.view(0).codes==prior,
+                    "invalid update damaged prior layout");
+        }
+    }
+    std::cout<<"relocated leaves "<<relocated<<'\n';
+}
+
+void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double dz,bool inner,bool weighted=false,
+            unsigned level=5,double half=0,bool predict=false,bool sized=false) {
+    Domain domain{{-2,-1.5,-1},{2,1.5,1}};
+    const unsigned ranks=devices.size();
+    mesh::Vec3d spacing{1.,1.5,mesh::rootSpacing(2.,std::max(2u,(ranks+7)/8))};
+    auto geom=box(dz);
+    if (weighted) for (auto& p:geom.positions) p.x-=1.;
+    std::vector<mesh::Vec3d> seeds{{-1.9,-1.4,-.97}};
+    if (inner) seeds.push_back({0,0,dz});
+    if (half) {
+        domain={{-half,-half,-half},{half,half,half}};
+        spacing={half/2,half/2,half/2};
+        for (auto& p:geom.positions)
+            p={std::copysign(.35,p.x),std::copysign(.35,p.y),std::copysign(.35,p.z)};
+        seeds[0]={-1.4,-1.4,-.9};
+    }
+    GridGeometry grid;
+    MultiGpuIbmOptions policy{staged,weighted,predict};
+    if (sized) {
+        policy.sizing.emplace();
+        policy.sizing->gradation=1.4;
+        policy.sizing->stableContacts=true;
+    }
+    OcTreeHostData reference;
+    std::vector<mesh3d::FacePatch3D> patches;
+    gpu::check(cudaSetDevice(0),"select reference device");
+    {
+        surface::SurfaceData wall(geom);
+        OcTreeData t(domain,spacing,axes);
+        if (sized) {
+            const double bulk=t.grid().maxRootSize();
+            feature::SizeField field(wall,std::ldexp(bulk,1-int(level)),bulk,*policy.sizing);
+            t.refineToSizeField(wall,field,level);
+        } else {
+            t.refineToSurface(wall,level);
+            t.balance();
+        }
+        t.classifyZonesFromSeeds(seeds);
+        mesh::checkBackground(t.deviceView());
+        grid=t.grid();
+        reference=t.download();
+        mesh3d::FacePatches3D table;
+        const auto v=table.build(t.deviceView());
+        patches=read(v.patches,v.count);
+    }
+    MultiGpuIbm3D result(devices,domain,spacing,geom,level,seeds,axes,policy);
+    int active=-1;
+    gpu::check(cudaGetDevice(&active),"check restored CUDA device");
+    require(active==0 && result.rankCount()==ranks,"device mismatch");
+    const auto& stats=result.stats();
+    require(stats.waveBytes && stats.hostInterfaceBytes && (!staged || !stats.peerCopy),"no exchange");
+    require(stats.waveBytes==stats.peerBytes+stats.stagedBytes,"missing communication counts");
+    require(stats.maxAfter<=stats.maxBefore && stats.migrationPeerBytes+stats.migrationStagedBytes==
+            stats.migratedLeaves*10 && (!staged || !stats.migrationPeerBytes),"invalid migration totals");
+    if (weighted && ranks==2 && !predict) require(stats.migratedLeaves>0,"unexercised migration");
+    if (predict) require(stats.predictedBefore && stats.predictedAfter<=stats.predictedBefore,"pilot");
+    const auto pairCount=compare(result,reference,patches,grid,devices);
     std::cout<<"axes="<<unsigned(axes)<<" host="<<staged<<" dz="<<dz<<" inner="<<inner
              <<" leaves="<<reference.codes.size()<<" ranks="<<ranks<<" patches="<<pairCount
              <<" waves="<<stats.waves<<" halo_bytes="<<stats.waveBytes
@@ -186,6 +326,12 @@ int main(int argc,char** argv) {
         require(n>=2,"set CUDA_VISIBLE_DEVICES to at least two free GPUs");
         std::vector<int> devices(n);
         std::iota(devices.begin(),devices.end(),0);
+        if (argc==3 && std::string_view(argv[1])=="--motion-benchmark") {
+            const auto level=std::stoi(argv[2]);
+            require(level>=5 && level<=10,"expected level from 5 to 10");
+            profile(devices,level);
+            return 0;
+        }
         if (argc!=1) {
             require(argc==4 && std::string_view(argv[1])=="--scale","usage: --scale level half-extent");
             const auto level=std::stoi(argv[2]);
@@ -206,6 +352,8 @@ int main(int argc,char** argv) {
         verify(devices,PeriodicAxes::X|PeriodicAxes::Z,false,-.41,false,true,5,0,true,false);
         verify(devices,PeriodicAxes::None,true,0.,false,false,5,0,true,true);
         verify(devices,PeriodicAxes::All,false,-.41,false,true,5,0,true,true);
-        std::cout<<"22 same-mesh comparisons passed\n";
+        moving(devices,false);
+        moving(devices,true);
+        std::cout<<"34 same-mesh comparisons passed\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

@@ -407,7 +407,7 @@ python3 -B examples/flexible_wings.py periodic-wings --modes
 
 新增接口的耗时、显存、逐帧核对与复现命令见[三维网格接入验证](docs/mesh-access-validation-3d.md)，包括共享采样、有限线段可见性、外部加密与材料点映射。
 
-## 单机多 GPU 静态 IBM（实验）
+## 单机多 GPU 三维 IBM（实验）
 
 已在 2、3、4、6、8 张实体 GPU 上核对静态 IBM 网格。显式构建独立程序。先确认可用设备，使用 `--devices` 列出参与同一网格的两张或更多可见卡。下面示例需要四张空闲卡，设备编号按实际分配修改。
 
@@ -418,12 +418,26 @@ cmake --build build -j 2 --target arbormesh_multi3d
   --seed -1.9 -1.4 -.97 --periodic xz --out results/parallel
 ```
 
-在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。若遇到 XML 读取问题，在生成分片时加 `--inline-vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。若单卡的 `owned` 远大于其他卡，可用 `--rebalance` 重试并比较每卡叶数、通信量及总时间。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
+在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。若遇到 XML 读取问题，在生成分片时加 `--inline-vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。若单卡的 `owned` 远大于其他卡，可用 `--rebalance` 重试并比较每卡叶数、通信量及总时间。使用 `--device 0` 替换整段设备列表，可做单卡对照。Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
 
 多卡可额外使用下列选项。
 
 - `--predict-load` 在初次细分前预估各区域工作量，适合物体集中在局部的算例。可与 `--rebalance` 一起使用。留意 `max_refined_before`、`max_refined_after` 和 `total_s`，小网格可能增加耗时。
 - `--feature-size` 使用几何尺寸场。可同时设置 `--gradation`、`--circle-points`、`--gap-layers`、`--sharp-angle` 和 `--stable-contacts`。这些尺寸选项也可用于同一程序的单卡对照。
+
+### 多卡刚体与变形序列
+
+可复用现有 `--motion`、`--body-motion` 和 `--deform` 输入。每个独立物体提供一份 `--surface`，顺序与运动表一致。以下命令需要三张可见卡。
+
+```bash
+./build/arbormesh_multi3d --devices 0 1 2 \
+  --surface examples/wall.vtu --surface examples/wall.vtu \
+  --body-motion examples/two-bodies.txt --domain -3 -2 -2 3 2 2 \
+  --root-count 6 4 4 --level 5 --seed -2.8 1.8 1.8 \
+  --predict-load --rebalance --inline-vtu --out results/parallel-motion
+```
+
+在 ParaView 中打开 `results/parallel-motion/motion.pvd`。每个 `frame_N` 目录中保留 `mesh.pvtu` 和所有分片。需要减少写盘时追加 `--export-every 8`。运动时各物面必须留在域内，变形文件应保留顶点对应关系。日志中 `held=1` 表示物面未变，`changed_roots` 是需要复查的根数，`relocated` 和 `migrated` 分别对应跨帧换卡的保留叶和本帧重分区搬移的叶。
 
 ## 三维近壁体网格预检
 

@@ -17,6 +17,10 @@ struct Roots {
 };
 Roots divide(const GridGeometry& grid,unsigned ranks);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
+// Closed old/new bounds of changed triangles. For nonlocal sizing, pass
+// the field's full support radius to expand both complete surface bounds.
+std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& grid,
+    const mesh::Geometry& old,const mesh::Geometry& next,double support);
 
 struct Slice {unsigned source,first,count;};
 struct Migration {

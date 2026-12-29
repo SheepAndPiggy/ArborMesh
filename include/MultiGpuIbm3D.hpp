@@ -11,6 +11,7 @@ namespace octree {
 struct MultiGpuIbmOptions {
     bool forceStaging=false, rebalance=false, predict=false;
     std::optional<feature::SizeFieldOptions> sizing{};
+    bool trackMotion=false; // retain the unbalanced primary subtrees on their owning devices
 };
 
 struct MultiGpuIbmStats {
@@ -25,10 +26,13 @@ struct MultiGpuIbmStats {
     unsigned maxBefore=0,maxAfter=0; // refined loads, before 2:1 closure
     unsigned waves=0;
     bool peerCopy=false; // CUDA peer-copy API requested, not proof of physical route
+    std::uint64_t frame=0,reusedLeaves=0,relocatedLeaves=0;
+    unsigned changedRoots=0,rootCount=0;
+    bool held=false;
 };
 
-// Static IBM on two or more distinct CUDA devices. Each device owns
-// contiguous complete root subtrees. All borrowed views expire at destruction.
+// IBM on two or more distinct CUDA devices. Each device owns contiguous
+// complete root subtrees. Finish using views before update or destruction.
 class MultiGpuIbm3D {
 public:
     MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
@@ -44,12 +48,18 @@ public:
     int device(unsigned rank) const;
     PartitionView3D view(unsigned rank) const;
     const MultiGpuIbmStats& stats() const;
+    // Absolute coordinates, unchanged triangle order. Failed updates leave
+    // the last successfully published layout available.
+    void updateGeometry(const mesh::Geometry& surface);
     OcTreeHostData download(unsigned rank) const;
     // Creates one VTU per device and a PVTU descriptor in a new directory.
     void write(const std::filesystem::path& directory,bool inlineVtu=false) const;
 private:
     struct State;
     std::unique_ptr<State> state_;
+    MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
+        const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
+        PeriodicAxes axes,const MultiGpuIbmOptions& options,const State* previous);
 };
 
 } // namespace octree

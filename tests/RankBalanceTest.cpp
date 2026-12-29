@@ -67,6 +67,23 @@ Migration test(std::span<const unsigned> w,unsigned ranks) {
 
 int main() {
     try {
+        auto grid=lattice(8);
+        grid.upper[0]=8; grid.upper[1]=grid.upper[2]=1;
+        const auto plan=divide(grid,4);
+        mesh::Geometry wall;
+        wall.positions={{1,.1,.1},{1,.7,.1},{1,.3,.9},{4,.1,.1},{4,.7,.1},{4,.3,.9}};
+        wall.triangles={{0,1,2},{3,4,5}};
+        auto moved=wall;
+        for (unsigned i=0;i<3;++i) moved.positions[i].x+=6;
+        check(changedRoots(plan,grid,wall,moved,0)==
+              std::vector<std::uint8_t>({1,1,0,0,0,0,1,1}),"old or new closed boundary");
+        check(changedRoots(plan,grid,wall,moved,.5)==std::vector<std::uint8_t>(8,1),
+              "nonlocal field invalidation");
+        moved.triangles[0].v1=2;
+        bool rejected=false;
+        try {changedRoots(plan,grid,wall,moved,0);}
+        catch (const std::invalid_argument&) {rejected=true;}
+        check(rejected,"connectivity change accepted");
         unsigned cases=0,changed=0;
         for (unsigned roots=2;roots<=12;++roots) {
             std::vector<unsigned> weights(roots);

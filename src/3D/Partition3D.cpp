@@ -7,6 +7,53 @@
 
 namespace octree::partition {
 
+std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
+    const mesh::Geometry& old,const mesh::Geometry& next,double support) {
+    if (old.positions.size()!=next.positions.size() || old.triangles.size()!=next.triangles.size())
+        throw std::invalid_argument("moving surface must retain its connectivity");
+    auto differs=[&](unsigned i) {
+        const auto& a=old.positions.at(i);
+        const auto& b=next.positions.at(i);
+        return a.x!=b.x || a.y!=b.y || a.z!=b.z;
+    };
+    const auto inf=std::numeric_limits<double>::infinity();
+    surface::BoxD before{{inf,inf,inf},{-inf,-inf,-inf}},after=before;
+    auto include=[](surface::BoxD& box,mesh::Vec3d p) {
+        const double v[]={p.x,p.y,p.z};
+        for (unsigned k=0;k<3;++k) {
+            if (!std::isfinite(v[k])) throw std::invalid_argument("nonfinite moving vertex");
+            box.lo[k]=std::min(box.lo[k],v[k]);
+            box.hi[k]=std::max(box.hi[k],v[k]);
+        }
+    };
+    for (std::size_t i=0;i<old.triangles.size();++i) {
+        const auto& a=old.triangles[i];
+        const auto& b=next.triangles[i];
+        if (a.v0!=b.v0 || a.v1!=b.v1 || a.v2!=b.v2)
+            throw std::invalid_argument("changed moving triangle indices");
+        if (!support && !differs(a.v0) && !differs(a.v1) && !differs(a.v2)) continue;
+        for (auto j:{a.v0,a.v1,a.v2}) {
+            include(before,old.positions[j]);
+            include(after,next.positions[j]);
+        }
+    }
+    std::vector<std::uint8_t> changed(plan.codes.size());
+    for (std::size_t i=0;i<plan.codes.size();++i) {
+        const auto root=cellBox(g,plan.codes[i],kBaseLevel);
+        auto overlaps=[&](const surface::BoxD& box) {
+            double gap[3];
+            for (int k=0;k<3;++k) {
+                gap[k]=std::max({0.,root.lo[k]-std::nextafter(box.hi[k],inf),
+                                     std::nextafter(box.lo[k],-inf)-root.hi[k]});
+                if (gap[k]>support*(1+1.e-12)) return false;
+            }
+            return std::hypot(gap[0],gap[1],gap[2])<=support*(1+1.e-12);
+        };
+        changed[i]=overlaps(before) || overlaps(after);
+    }
+    return changed;
+}
+
 unsigned owner(std::span<const Range> ranges,MortonCode key) {
     const auto it=std::lower_bound(ranges.begin(),ranges.end(),key,
             [](Range r,MortonCode k) {return r.last<k;});

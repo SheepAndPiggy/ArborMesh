@@ -3,6 +3,9 @@
 #include "OcTreeVtuWriter.hpp"
 #include "RootSpacing.hpp"
 #include "SurfaceMesh.hpp"
+#include "MotionCollection.hpp"
+#include "PoseSequence3D.hpp"
+#include "VertexSequence.hpp"
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -62,7 +65,11 @@ double elapsed(Clock::time_point start) {
 }
 struct Options {
     std::vector<int> devices;
-    std::string surface,out;
+    std::string surface,out,motion,deform;
+    std::vector<std::string> others;
+    bool independent=false;
+    mesh::Vec3d pivot{},axis{0,0,1};
+    unsigned every=1;
     octree::Domain domain{};
     unsigned roots[3]{};
     unsigned level=0;
@@ -76,6 +83,7 @@ struct Options {
 Options parse(int argc,char** argv) {
     Options o;
     bool fieldParameter=false,featureSize=false;
+    bool hasAxes=false,hasStride=false;
     feature::SizeFieldOptions field;
     int i=0;
     auto next=[&]() -> std::string_view {
@@ -103,7 +111,18 @@ Options parse(int argc,char** argv) {
             } while (key=="--devices" && i+1<argc && !std::string_view(argv[i+1]).starts_with("--"));
             if (key=="--devices" && o.devices.size()<2)
                 throw std::invalid_argument("specify two or more devices");
-        } else if (key=="--surface") o.surface=next();
+        } else if (key=="--surface") {
+            if (o.surface.empty()) o.surface=next();
+            else o.others.emplace_back(next());
+        } else if (key=="--motion" || key=="--body-motion") {
+            if (!o.motion.empty()) throw std::invalid_argument("select one motion table");
+            o.motion=next();
+            o.independent=key=="--body-motion";
+        }
+        else if (key=="--deform") o.deform=next();
+        else if (key=="--pivot") {point(o.pivot);hasAxes=true;}
+        else if (key=="--axis") {point(o.axis);hasAxes=true;}
+        else if (key=="--export-every") {number(o.every);hasStride=true;}
         else if (key=="--domain") {point(o.domain.min);point(o.domain.max);}
         else if (key=="--root-count") {for (auto& count:o.roots) number(count);}
         else if (key=="--level") number(o.level);
@@ -135,11 +154,95 @@ Options parse(int argc,char** argv) {
         throw std::invalid_argument("invalid static IBM options, see --help");
     if (fieldParameter && !featureSize) throw std::invalid_argument("size parameters require --feature-size");
     if (featureSize) o.policy.sizing=field;
+    o.policy.trackMotion=!o.motion.empty() || !o.deform.empty();
+    if (hasAxes && (o.motion.empty() || o.independent))
+        throw std::invalid_argument("axis and pivot require --motion");
+    if (!o.others.empty() && !o.policy.trackMotion)
+        throw std::invalid_argument("multiple surfaces require a trajectory");
+    if (o.policy.trackMotion && (o.devices.size()<2 || o.repeat))
+        throw std::invalid_argument("moving IBM needs --devices without --repeat");
+    if (hasStride && (!o.every || !o.policy.trackMotion || o.out.empty()))
+        throw std::invalid_argument("--export-every requires motion, output, and a positive stride");
     if (!o.out.empty() && std::filesystem::exists(o.out))
         throw std::invalid_argument("use a new output directory");
     if (o.repeat && !o.out.empty()) throw std::invalid_argument("--repeat is for timing without file output");
     if (o.inlineVtu && o.out.empty()) throw std::invalid_argument("--inline-vtu requires --out");
     return o;
+}
+
+void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,octree::PeriodicAxes axes) {
+    std::vector<mesh::SurfaceMesh> extra;
+    for (const auto& name:o.others) extra.emplace_back(name);
+    std::vector<const mesh::Geometry*> bodies{&reference};
+    for (const auto& body:extra) bodies.push_back(&body.geometry());
+    motion_io::PoseSequence3D poses(o.motion,o.independent,bodies.size(),o.pivot,o.axis);
+    std::optional<motion_io::VertexSequence> shapes;
+    if (!o.deform.empty()) {
+        shapes.emplace(o.deform,bodies);
+        if (o.motion.empty()) poses.times=shapes->times();
+        else if (poses.times!=shapes->times())
+            throw std::invalid_argument("deformation and rigid times must match");
+    }
+    if (poses.times.empty()) throw std::invalid_argument("empty multi-GPU trajectory");
+    std::optional<motion_io::Collection> series;
+    const std::filesystem::path dir(o.out);
+    if (!dir.empty()) {
+        if (!std::filesystem::create_directory(dir)) throw std::invalid_argument("use a new motion directory");
+        series.emplace(dir/"motion.pvd");
+    }
+    std::unique_ptr<octree::MultiGpuIbm3D> mesh;
+    mesh::Geometry wall;
+    for (auto body:bodies) {
+        if (body->positions.size()>UINT32_MAX-wall.positions.size())
+            throw std::length_error("too many moving vertices");
+        const auto base=unsigned(wall.positions.size());
+        for (auto t:body->triangles)
+            wall.triangles.push_back({base+t.v0,base+t.v1,base+t.v2});
+        wall.positions.resize(wall.positions.size()+body->positions.size());
+    }
+    for (std::size_t i=0;i<poses.times.size();++i) {
+        const auto begin=Clock::now();
+        auto dest=wall.positions.begin();
+        for (std::size_t b=0;b<bodies.size();++b) {
+            mesh::Geometry posed;
+            posed.positions=shapes ? shapes->read(i,b,*bodies[b]) : bodies[b]->positions;
+            if (!o.motion.empty()) octree::transform(posed,poses.poses[o.independent ? i*bodies.size()+b : i]);
+            dest=std::copy(posed.positions.begin(),posed.positions.end(),dest);
+        }
+        for (auto p:wall.positions)
+            if (!(p.x>o.domain.min.x && p.x<o.domain.max.x && p.y>o.domain.min.y &&
+                  p.y<o.domain.max.y && p.z>o.domain.min.z && p.z<o.domain.max.z))
+                throw std::invalid_argument("moving wall outside domain at frame "+std::to_string(i));
+        if (!mesh) mesh=std::make_unique<octree::MultiGpuIbm3D>(
+            o.devices,o.domain,size,wall,o.level,o.seeds,axes,o.policy);
+        else mesh->updateGeometry(wall);
+        const double update=elapsed(begin);
+        std::uint64_t total=0;
+        unsigned peak=0;
+        for (unsigned r=0;r<mesh->rankCount();++r) {
+            const auto n=mesh->view(r).count;
+            total+=n;
+            peak=std::max(peak,n);
+        }
+        double write=0;
+        if (series && (i%o.every==0 || i+1==poses.times.size())) {
+            const auto start=Clock::now();
+            const auto name="frame_"+std::to_string(i);
+            mesh->write(dir/name,o.inlineVtu);
+            series->add(poses.times[i],name+"/mesh.pvtu");
+            write=elapsed(start);
+        }
+        const auto& s=mesh->stats();
+        std::cout<<"frame="<<i<<" time="<<poses.times[i]<<" held="<<s.held
+                 <<" leaves="<<total<<" peak_owned="<<peak<<" changed_roots="<<s.changedRoots
+                 <<" roots="<<s.rootCount<<" reused_leaves="<<s.reusedLeaves
+                 <<" relocated="<<s.relocatedLeaves<<" migrated="<<s.migratedLeaves
+                 <<" predict_s="<<s.prediction<<" refine_s="<<s.refine
+                 <<" balance_s="<<s.balance<<" exchange_s="<<s.exchange
+                 <<" migration_s="<<s.repartition<<" classify_s="<<s.classification
+                 <<" update_s="<<update<<" write_s="<<write<<'\n';
+    }
+    if (series) series->close();
 }
 
 void run(const Options& o) {
@@ -149,6 +252,10 @@ void run(const Options& o) {
     const auto axes=octree::PeriodicAxes(o.axes);
     const auto start=Clock::now();
     const mesh::SurfaceMesh surface(o.surface);
+    if (o.policy.trackMotion) {
+        moving(o,surface.geometry(),size,axes);
+        return;
+    }
     const auto read=elapsed(start);
     const auto build=Clock::now();
     octree::MultiGpuIbmStats s;
@@ -234,6 +341,8 @@ int main(int argc,char** argv) {
                        "  [--feature-size [--gradation g] [--circle-points n] [--gap-layers n] [--sharp-angle d] [--stable-contacts]]\n"
                        "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
+                       "  [--motion poses.txt [--pivot x y z] [--axis x y z] | --body-motion poses.txt]\n"
+                       "  [--surface another.vtu ...] [--deform frames.txt] [--export-every N]\n"
                        "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";
             return 0;

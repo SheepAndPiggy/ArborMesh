@@ -48,6 +48,7 @@
 #include "FixedMotion3D.hpp"
 #include "OversetMotion3D.hpp"
 #include "VertexSequence.hpp"
+#include "PoseSequence3D.hpp"
 #include "SurfaceNormals3D.hpp"
 #include "SurfaceSampling3D.hpp"
 #include "MotionCollection.hpp"
@@ -751,41 +752,12 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
               std::vector<mesh::Geometry> walls, std::vector<overset::Block> blocks = {},
               const mesh::Attributes& tags = {}) {
     namespace fs = std::filesystem;
-    std::ifstream input;
-    if (!o.motion.empty()) {
-        input.open(o.motion);
-        if (!input) throw std::invalid_argument("cannot open motion file " + o.motion);
-    }
-    std::vector<double> times;
     const auto bodies = blocks.empty() ? walls.size() : blocks.size();
     const auto stride = o.independent ? bodies : 1;
-    std::vector<octree::Pose3D> poses;
-    std::vector<std::vector<octree::Pose3D>> tracks(stride);
-    std::string line;
-    unsigned lineNo = 0;
-    while (input.is_open() && std::getline(input, line)) {
-        ++lineNo;
-        std::istringstream fields(line.substr(0,line.find('#')));
-        if ((fields >> std::ws).eof()) continue;
-        double t;
-        std::string extra;
-        const auto error = "invalid time or pose columns at motion line "+std::to_string(lineNo);
-        if (!(fields >> t) || !std::isfinite(t) || (!times.empty() && t <= times.back()))
-            throw std::invalid_argument(error);
-        for (std::size_t i=0; i<stride; ++i) {
-            auto p = o.pivot, a = o.axis;
-            mesh::Vec3d v;
-            double deg;
-            if (o.independent && !(fields >> p.x >> p.y >> p.z >> a.x >> a.y >> a.z))
-                throw std::invalid_argument(error);
-            if (!(fields >> deg >> v.x >> v.y >> v.z)) throw std::invalid_argument(error);
-            poses.push_back({p,a,deg*(std::numbers::pi/180),v});
-            tracks[i].push_back(poses.back());
-        }
-        if (fields >> extra) throw std::invalid_argument(error);
-        times.push_back(t);
-    }
-    if (input.bad()) throw std::runtime_error("error reading motion file");
+    motion_io::PoseSequence3D trajectory(o.motion,o.independent,bodies,o.pivot,o.axis);
+    auto& times=trajectory.times;
+    auto& poses=trajectory.poses;
+    auto& tracks=trajectory.tracks;
     auto mark = Clock::now();
     std::optional<motion_io::VertexSequence> sequence;
     std::vector<const mesh::Geometry*> reference;
