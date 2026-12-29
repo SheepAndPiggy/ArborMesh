@@ -1,7 +1,6 @@
 #include "PartitionOps.hpp"
 #include <algorithm>
 #include <stdexcept>
-#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -245,24 +244,39 @@ Migration rebalance(Roots& plan,const GridGeometry& g,std::span<const unsigned> 
 
 namespace {
 struct Components {
-    std::unordered_map<std::uint64_t,std::uint64_t> parent;
-    std::uint64_t root(std::uint64_t x) {
-        parent.try_emplace(x,x);
-        while (parent.at(x)!=x) {
-            parent.at(x)=parent.at(parent.at(x));
-            x=parent.at(x);
+    // Only components meeting an interface or a seed need an entry.
+    std::unordered_map<std::uint64_t,std::size_t> index;
+    std::vector<std::size_t> parent;
+    std::vector<std::uint8_t> seeded;
+    std::size_t add(unsigned r,unsigned label,bool seed=false) {
+        const auto [it,inserted]=index.try_emplace((std::uint64_t(r)<<32)|label,parent.size());
+        if (inserted) {
+            parent.push_back(parent.size());
+            seeded.push_back(seed);
+        } else if (seed) seeded[it->second]=1;
+        return it->second;
+    }
+    std::size_t root(std::size_t x) {
+        while (parent[x]!=x) {
+            parent[x]=parent[parent[x]];
+            x=parent[x];
         }
         return x;
     }
-    void join(std::uint64_t x,std::uint64_t y) {
+    void join(std::size_t x,std::size_t y) {
         x=root(x);
         y=root(y);
-        if (x!=y) parent.at(std::max(x,y))=std::min(x,y);
+        if (x==y) return;
+        if (x>y) std::swap(x,y);
+        parent[y]=x;
+        seeded[x]|=seeded[y];
     }
 };
-std::uint64_t id(unsigned rank,unsigned component) {
-    return (std::uint64_t(rank)<<32)|component;
-}
+
+struct BorderIndex {
+    std::size_t component=0;
+    unsigned first=0,receiver=UINT32_MAX,slot=0;
+};
 }
 
 std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> ranges,
@@ -271,35 +285,36 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
         throw std::invalid_argument("invalid interface partition count");
     const unsigned ranks=ranges.size();
     std::vector<Stitch> result(ranks);
-    if (ranks==1) {
-        auto& labels=result.front().fluidLabels;
-        labels=border.front().seeds;
-        std::sort(labels.begin(),labels.end());
-        labels.erase(std::unique(labels.begin(),labels.end()),labels.end());
-        return result;
-    }
     Components sets;
+    std::vector<std::vector<BorderIndex>> index(ranks);
     for (unsigned r=0;r<ranks;++r) {
         const auto& b=border[r];
-        if (b.leaves.empty() || b.labels.size()!=b.leaves.size() || b.leaves.size()>UINT32_MAX)
+        if ((ranks>1 && b.leaves.empty()) || b.labels.size()!=b.leaves.size() || b.leaves.size()>UINT32_MAX)
             throw std::invalid_argument("invalid partition label count");
+        index[r].resize(b.leaves.size());
+        for (auto label:b.seeds) sets.add(r,label,true);
         for (std::size_t i=0;i<b.leaves.size();++i) {
             const auto& leaf=b.leaves[i];
             if (leaf.level<kBaseLevel || leaf.level>grid.unitLevel || !ranges[r].owns(leaf.code) ||
                 (i && (b.leaves[i-1].local>=leaf.local ||
                        lastDescendant(grid,b.leaves[i-1].code,b.leaves[i-1].level)>=leaf.code)))
                 throw std::invalid_argument("invalid partition border order");
+            if (!(leaf.flags&LeafSurface)) index[r][i].component=sets.add(r,b.labels[i]);
         }
     }
-    std::uint64_t directed=0;
+    const auto mask=unitsPerRoot(grid)-1;
     for (unsigned r=0;r<ranks;++r) {
         const auto& a=border[r];
+        auto& rows=result[r].faces;
+        rows.reserve(a.leaves.size());
         for (unsigned i=0;i<a.leaves.size();++i) {
+            index[r][i].first=unsigned(rows.size());
             const auto& x=a.leaves[i];
             unsigned u[3];
             morton::decode(x.code,u[0],u[1],u[2]);
             const auto h=cellUnits(grid,x.level);
             for (unsigned d=0;d<6;++d) {
+                if ((u[d/2]+(d&1 ? h:0))&mask) continue;
                 const auto p=probe(grid,u,h,d);
                 if (!matches(ranges[r],p,true)) continue;
                 const auto peer=owner(ranges,p);
@@ -317,78 +332,66 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
                 const int delta=int(b.leaves[j].level)-x.level;
                 if (delta>1 || delta< -1) throw std::invalid_argument("unbalanced partition face");
                 const unsigned parts=delta>0 ? 4 : 1;
-                directed+=parts;
-                if (delta<0 || (!delta && !(d&1))) continue;
+                if (rows.size()>UINT32_MAX-parts)
+                    throw std::length_error("partition face count exceeds 32 bits");
+                const bool home=delta>0 || (!delta && (d&1));
                 const bool wrap=d&1 ? u[d/2]+h==grid.unitCount[d/2] : !u[d/2];
                 for (unsigned q=0;q<parts;++q) {
                     const auto k=q ? lookup(probe(grid,u,h,d,q)) : j;
                     const auto& y=b.leaves[k];
                     if (y.level!=b.leaves[j].level)
                         throw std::invalid_argument("inconsistent partition fan");
-                    if (result[r].faces.size()>=UINT32_MAX || result[peer].faces.size()>=UINT32_MAX)
-                        throw std::length_error("partition face count exceeds 32 bits");
                     const auto part=std::uint8_t(parts==4 ? q : 4);
-                    result[r].faces.push_back({x.local,k,UINT32_MAX,std::uint8_t(d),part,true,wrap,peer});
-                    result[peer].faces.push_back({y.local,i,UINT32_MAX,std::uint8_t(d^1),part,false,wrap,r});
-                    if (!((x.flags|y.flags)&LeafSurface))
-                        sets.join(id(r,a.labels[i]),id(peer,b.labels[k]));
+                    rows.push_back({x.local,k,UINT32_MAX,std::uint8_t(d),part,home,wrap,peer});
+                    if (home && !((x.flags|y.flags)&LeafSurface))
+                        sets.join(index[r][i].component,index[peer][k].component);
                 }
             }
         }
     }
-    std::unordered_set<std::uint64_t> fluid;
-    for (unsigned r=0;r<ranks;++r)
-        for (auto label:border[r].seeds) fluid.insert(sets.root(id(r,label)));
+    for (const auto& [id,c]:sets.index)
+        if (sets.seeded[sets.root(c)]) result[id>>32].fluidLabels.push_back(unsigned(id));
     for (unsigned r=0;r<ranks;++r) {
         auto& b=border[r];
         auto& labels=result[r].fluidLabels;
-        labels=b.seeds;
         for (std::size_t i=0;i<b.leaves.size();++i) {
-            const bool active=fluid.contains(sets.root(id(r,b.labels[i])));
             auto& leaf=b.leaves[i];
             leaf.zone=leaf.flags&LeafSurface ? mesh::CUT_ZONE :
-                      active ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
-            if (leaf.zone==mesh::FLUID_ZONE) labels.push_back(b.labels[i]);
+                      sets.seeded[sets.root(index[r][i].component)] ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
         }
         std::sort(labels.begin(),labels.end());
-        labels.erase(std::unique(labels.begin(),labels.end()),labels.end());
     }
-    auto less=[](const auto& a,const auto& b) {
-        return std::tie(a.local,a.direction,a.quadrant)<std::tie(b.local,b.direction,b.quadrant);
-    };
-    std::uint64_t faces=0;
-    for (auto& side:result) {
-        faces+=side.faces.size();
-        std::sort(side.faces.begin(),side.faces.end(),less);
-    }
-    if (directed!=faces) throw std::invalid_argument("partition face coverage mismatch");
-    // Reverse indices refer to complete, locally sorted tables, never to
-    // per-peer slices. Before compaction ghost indexes the peer's border.
+    // Both sides are already in (local,direction,quadrant) order. The
+    // non-owner has only one row in this direction, even on a hanging face.
     for (unsigned r=0;r<ranks;++r) {
         auto& rows=result[r].faces;
         for (unsigned i=0;i<rows.size();++i) {
             auto& f=rows[i];
             if (!f.owner) continue;
             auto& peer=result[f.peer].faces;
-            InterfaceFace3D key{};
-            key.local=border[f.peer].leaves[f.ghost].local;
-            key.direction=f.direction^1;
-            key.quadrant=f.quadrant;
-            auto other=std::lower_bound(peer.begin(),peer.end(),key,less);
-            if (other==peer.end() || less(key,*other) || other->peer!=r ||
-                other->owner || other->reverse!=UINT32_MAX)
+            const auto local=border[f.peer].leaves[f.ghost].local;
+            const unsigned d=f.direction^1;
+            auto j=index[f.peer][f.ghost].first;
+            while (j<peer.size() && peer[j].local==local && peer[j].direction<d) ++j;
+            if (j==peer.size() || peer[j].local!=local || peer[j].direction!=d || peer[j].peer!=r ||
+                peer[j].owner || peer[j].reverse!=UINT32_MAX || border[r].leaves[peer[j].ghost].local!=f.local)
                 throw std::logic_error("inconsistent cross-partition reverse index");
-            f.reverse=unsigned(other-peer.begin());
-            other->reverse=i;
+            f.reverse=j;
+            peer[j].quadrant=f.quadrant;
+            peer[j].reverse=i;
         }
     }
-    for (auto& side:result) {
-        std::unordered_map<std::uint64_t,unsigned> slots;
+    for (unsigned r=0;r<ranks;++r) {
+        auto& side=result[r];
         for (auto& f:side.faces) {
             if (f.reverse==UINT32_MAX) throw std::logic_error("missing reverse face");
-            const auto [it,inserted]=slots.try_emplace(id(f.peer,f.ghost),unsigned(side.ghosts.size()));
-            if (inserted) side.ghosts.push_back(border[f.peer].leaves[f.ghost]);
-            f.ghost=it->second;
+            auto& entry=index[f.peer][f.ghost];
+            if (entry.receiver!=r) {
+                entry.receiver=r;
+                entry.slot=unsigned(side.ghosts.size());
+                side.ghosts.push_back(border[f.peer].leaves[f.ghost]);
+            }
+            f.ghost=entry.slot;
         }
     }
     return result;
