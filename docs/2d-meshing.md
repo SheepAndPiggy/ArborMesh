@@ -10,6 +10,14 @@ ArborMesh 以闭合折线为输入，通过 Morton 四叉树生成四边形背�
 - `Mesh2D` 输出去重顶点与 VTK_QUAD 单元，保留 level、zone、外边界标志和可选有符号壁面距离。VTU 文件容器中 z 恒为 0，Tecplot 保存 x/y，几何算法只用 x/y。
 - 三维计算源码移到 `src/3D`，输入输出及通用 CUDA 容器继续共享。既有三维头文件名称和调用接口保持兼容。二维头文件用 `2D` 后缀或 `QuadTree` 区分。
 
+## 轮廓接触表
+
+静态、固定背景及自适应运动的二维 IBM 均支持 `--cut-faces`。CSV 的 `cell` 为同帧 VTU 单元号，`input_edge_id` 为拼接各环后的原始边号，`ring_id` 为输入环号，均从 0 起。不同边可使用同一 `region_ids`。区间 `t0,t1` 沿原边起点到终点，从 0 增至 1。两侧重合记录均保留，只有高坐标侧计入长度，域最大端也计入。点接触和未分配长度的重合记录保留 0 长度及空形心列。
+
+包含 [CutFaces2D.hpp](../include/CutFaces2D.hpp)，持有 `mesh2d::CutFaces2D table`，调用 `auto v = table.build(tree, surface.view(), pose)`。静态可省略位姿。运动时用本帧 `updateDevice` 返回的 `leaves`、初始轮廓及本帧的绝对姿态。设备上读取从 `v.offsets[i]` 到 `v.offsets[i+1]` 之前的 `v.faces`。读取结束前不得更新网格或重建表，换流需同步。程序按需构建，固定运动可复用初始几何的层次树。
+
+最近点查询的 `GeometrySample::segment` 仍按 BVH 排序，`inputSegment` 对应 `hostSegments()` 的原始顺序。通过这个下标或接触记录的 `inputId` 可读取使用方的逐边标签。二维 OverSet 的 Top 插值仍由独立的连接表提供。
+
 ## 平移周期边
 
 二维树的第三个构造参数是 `quadtree::PeriodicAxes`，默认 `None`，可用 `X`、`Y`、`X|Y` 或 `All`。运动使用 `mesh2d::MotionGrid::periodic`。更新后请用同一版本的头文件和库重新编译调用方。

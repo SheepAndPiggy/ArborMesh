@@ -24,6 +24,8 @@ struct Options {
     std::string motion;
     bool adaptiveMotion = false;
     bool checkBackground = false;
+    bool cutFaces = false;
+    std::string edgeRegions;
     unsigned exportEvery = 0;
     std::optional<mesh2d::Vec2> pivot;
     quadtree::Domain domain;
@@ -42,6 +44,7 @@ void usage() {
                  "  Repeat --seed for separate static IBM fluid components.\n"
                  "  [--periodic x|y|xy]  pair translational edges in prefix_periodic.csv\n"
                  "  [--check-background]  audit complete background coverage, edges and balance\n"
+                 "  [--cut-faces [--edge-regions ids.txt]]  IBM edge fragments in prefix_cut_faces.csv\n"
                  "  [--export-every N]  with --motion, export every N steps plus the first and last frames\n"
                  "  [--adaptive-motion]  locally refine/coarsen with --motion; reuse validated OverSet donors\n"
                  "  [--motion poses.txt --pivot x y]  rigid frames: time degrees dx dy; --out is a directory\n"
@@ -94,6 +97,12 @@ Options parse(int argc, char** argv) {
         const auto option = token();
         if (option == "--geometry") o.geometry = token();
         else if (option == "--check-background") o.checkBackground=true;
+        else if (option == "--cut-faces") o.cutFaces=true;
+        else if (option == "--edge-regions") {
+            if (!o.edgeRegions.empty()) throw std::invalid_argument("select one --edge-regions file");
+            o.edgeRegions=token();
+            if (o.edgeRegions.empty()) throw std::invalid_argument("empty --edge-regions file name");
+        }
         else if (option == "--periodic") {
             const auto axes=token();
             if (axes.empty()) throw std::invalid_argument("Empty --periodic axes");
@@ -176,6 +185,9 @@ Options parse(int argc, char** argv) {
                           mesh::rootSpacing(o.domain.max.y-o.domain.min.y,roots[1])};
     if (o.seeds.size()>1 && (!o.motion.empty() || !o.blocks.empty()))
         throw std::invalid_argument("2D motion and OverSet require exactly one --seed");
+    if (o.cutFaces && !o.blocks.empty()) throw std::invalid_argument("--cut-faces requires 2D IBM");
+    if (!o.edgeRegions.empty() && !o.cutFaces)
+        throw std::invalid_argument("--edge-regions requires --cut-faces");
     if (o.exportEvery && o.motion.empty()) throw std::invalid_argument("--export-every requires --motion");
     if (o.adaptiveMotion && o.motion.empty()) throw std::invalid_argument("--adaptive-motion requires --motion");
     if (o.pivot && o.motion.empty()) throw std::invalid_argument("--pivot requires --motion");
@@ -188,9 +200,15 @@ Options parse(int argc, char** argv) {
     if (o.motion.empty()) {
         std::vector<std::filesystem::path> inputs(o.blocks.begin(),o.blocks.end());
         inputs.push_back(o.geometry);
+        inputs.push_back(o.edgeRegions);
         std::vector<std::filesystem::path> outputs{o.output+".vtu",o.medialOutput,o.sizeOutput,o.medialPoints};
         if (!o.blocks.empty()) outputs.emplace_back(o.output+"_links.csv");
         if (o.tecplot) outputs.emplace_back(o.output+".dat");
+        if (o.cutFaces) {
+            outputs.emplace_back(o.output+"_cut_faces.csv");
+            if (std::filesystem::exists(std::filesystem::symlink_status(outputs.back())))
+                throw std::invalid_argument("CUT edge CSV already exists");
+        }
         if (o.periodic!=quadtree::PeriodicAxes::None) {
             outputs.emplace_back(o.output+"_periodic.csv");
             if (std::filesystem::exists(std::filesystem::symlink_status(outputs.back())))
@@ -237,11 +255,13 @@ int main(int argc, char** argv) {
             run({options.domain,options.root,options.seeds.front(),options.level,{},options.cutLayers,options.periodic},
                       readMotion(options.motion,options.pivot.value_or(mesh2d::Vec2{})),
                       geometry,blocks.get(),options.output,options.distance,options.tecplot,options.exportEvery,
-                      options.checkBackground);
+                      options.checkBackground,options.cutFaces,options.edgeRegions);
             return 0;
         }
         const auto readEnd = std::chrono::steady_clock::now();
         mesh2d::SurfaceData surface(geometry);
+        mesh_io::CutOutput2D contacts;
+        if (options.cutFaces) contacts.readRegions(options.edgeRegions,surface.hostSegments().size());
         quadtree::QuadTreeData tree(options.domain, options.root,options.periodic);
         const auto buildEnd = std::chrono::steady_clock::now();
         std::unique_ptr<mesh2d::SizeField> field;
@@ -279,6 +299,7 @@ int main(int argc, char** argv) {
         const auto stats = tree.classifyZonesFromSeeds(options.seeds);
         const auto refineEnd = std::chrono::steady_clock::now();
         auto mesh = mesh2d::makeMesh(tree);
+        if (options.cutFaces) contacts.save(options.output,tree.deviceView(),surface.view());
         if (options.periodic!=quadtree::PeriodicAxes::None)
             mesh.writePeriodic(options.output+"_periodic.csv",options.periodic);
         const auto meshEnd = std::chrono::steady_clock::now();

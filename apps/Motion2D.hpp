@@ -1,6 +1,7 @@
 #pragma once
 #include "AdaptiveMotion2D.hpp"
 #include "CheckBackground.hpp"
+#include "CutOutput2D.hpp"
 #include <type_traits>
 
 #include <chrono>
@@ -42,7 +43,7 @@ template<class Grid>
 void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
                const mesh2d::Geometry& wall, const mesh2d::OversetInput* blocks,
                const std::filesystem::path& directory, bool distance, bool tecplot, unsigned exportEvery,
-               bool checkBackground) {
+               bool checkBackground,bool cutFaces,const std::string& edgeRegions) {
     using namespace mesh2d;
     if (std::filesystem::exists(directory) && !std::filesystem::is_empty(directory))
         throw std::invalid_argument("Motion output must be a new or empty directory");
@@ -60,7 +61,10 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
     constexpr bool adaptive = std::is_same_v<Grid,AdaptiveMotion2D>;
     auto grid = blocks ? Grid(config,*blocks) : Grid(config,wall);
     std::optional<SurfaceData> reference;
-    if (distance) reference.emplace(wall);
+    if (distance || cutFaces) reference.emplace(wall);
+    mesh_io::CutOutput2D contacts;
+    if (cutFaces) contacts.readRegions(edgeRegions,reference->hostSegments().size());
+    const bool device=exportEvery || checkBackground || cutFaces;
     std::filesystem::create_directories(directory);
     std::ofstream pvd(directory/"motion.pvd"), log(directory/"steps.csv");
     pvd.exceptions(std::ios::failbit | std::ios::badbit);
@@ -75,7 +79,7 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
         const auto& step = poses[i];
         const auto start = std::chrono::steady_clock::now();
         double diagnostics=0;
-        if (exportEvery || checkBackground) {
+        if (device) {
             const auto frame=grid.updateDevice(step.pose);
             if (checkBackground) {
                 const auto before=std::chrono::steady_clock::now();
@@ -84,7 +88,7 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
             }
             if (exportEvery && i%exportEvery && i+1<poses.size()) continue;
         }
-        const auto& frame = (exportEvery || checkBackground) ? grid.download() : grid.update(step.pose);
+        const auto& frame = device ? grid.download() : grid.update(step.pose);
         const double ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()-diagnostics;
         const auto name = "frame_"+std::to_string(i);
         const auto prefix = (directory/name).string();
@@ -92,7 +96,8 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
             mesh.writeVtu(prefix+".vtu");
             if (tecplot) mesh.writeTecplot(prefix+".dat");
         };
-        if (reference) {
+        if (cutFaces) contacts.save(prefix,grid.deviceView().leaves,reference->view(),step.pose);
+        if (distance) {
             // Query the reference wall in body coordinates; its LBVH stays fixed.
             auto output = frame.mesh;
             Geometry local{{output.points}};

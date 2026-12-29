@@ -15,6 +15,7 @@ struct GeometrySample {
     double distance = 0;
     Vec2 closest, normal; // nearest point and segment normal toward positive distance
     int segment = -1; // index in view().segments (Morton order)
+    int inputSegment = -1; // index in hostSegments() (input order)
     double curvature = 0; // unsigned, interpolated endpoint curvatures
     double cornerDistance = 0; // infinity if no convex turn of at least 45 degrees
     Vec2 corner, cornerNormal1, cornerNormal2;

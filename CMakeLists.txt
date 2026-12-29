@@ -109,6 +109,8 @@ if(BUILD_TESTING)
     arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME cut_faces2d_cli_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/cut_faces2d.py $<TARGET_FILE:arbormesh2d>)
         add_test(NAME seed_regions_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/seed_regions.py $<TARGET_FILE:arbormesh2d>
             $<TARGET_FILE:arbormesh3d> ${CMAKE_CURRENT_SOURCE_DIR}/examples)

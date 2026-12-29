@@ -1,4 +1,6 @@
 #include "QuadTreeData.hpp"
+#include "CutFaces2D.hpp"
+#include "AdaptiveMotion2D.hpp"
 #include "Mesh2D.hpp"
 #include "SurfaceQueries2D.cuh"
 #include "VolumeMesh.hpp"
@@ -58,6 +60,48 @@ void rejects(Action action, const char* message) {
     bool rejected = false;
     try { action(); } catch (const std::exception&) { rejected = true; }
     require(rejected, message);
+}
+
+void cutContacts() {
+    using namespace mesh2d;
+    SurfaceData ref(square());
+    const auto samples=ref.queryGeometry({{.5,.2},{.82,.5},{.5,.9},{.2,.5}});
+    for (unsigned i=0;i<4;++i) require(samples[i].inputSegment==int(i),"query lost original edge ID");
+    CutFaces2D table;
+    const MotionGrid grid{{{-2,-2},{2,2}},{.5,.5},{-1.8,1.8},5,{{-1,-1},{1.5,1.5}},1};
+    AdaptiveMotion2D motion(grid,square());
+    for (double angle:{0.,1.2,2.4,3.8,5.1}) {
+        const Pose2D pose{{.5,.5},angle,{.15,-.2}};
+        const auto t=motion.updateDevice(pose).leaves;
+        const auto result=table.build(t,ref.view(),pose);
+        auto g=square();
+        transform(g,pose);
+        const auto segments=validateGeometry(g);
+        motion.download();
+        const auto& leaves=motion.layout();
+        std::vector<std::uint64_t> offsets(t.count+1);
+        std::vector<CutFace2D> rows(result.count);
+        gpu::check(cudaMemcpy(offsets.data(),result.offsets,offsets.size()*sizeof(offsets[0]),
+                              cudaMemcpyDeviceToHost),"read edge offsets");
+        gpu::check(cudaMemcpy(rows.data(),result.faces,rows.size()*sizeof(rows[0]),
+                              cudaMemcpyDeviceToHost),"read edge contacts");
+        require(offsets[0]==0 && offsets.back()==result.count,"invalid 2D row bounds");
+        for (unsigned i=0;i<t.count;++i) {
+            const auto b=quadtree::cellBox(t.grid,leaves.codes[i],leaves.levels[i]);
+            unsigned expected=0,actual=0;
+            for (const auto& s:segments)
+                if (segmentIntersectsBox(s,b)) expected|=1u<<s.inputId;
+            for (auto k=offsets[i];k<offsets[i+1];++k) {
+                const auto& r=rows.at(k);
+                require(r.leaf==i && r.ring==0 && r.inputId<4 && !(actual&(1u<<r.inputId)),
+                        "invalid or duplicate edge");
+                actual|=1u<<r.inputId;
+            }
+            require(expected==actual,"2D contact set differs from direct search");
+        }
+    }
+    rejects([&]{table.build({},ref.view());},"empty tree accepted for contacts");
+    require(!table.view().leaves,"stale 2D contacts");
 }
 
 void holesAndValidation() {
@@ -478,6 +522,7 @@ void fieldAndBvhOracle() {
 
 int main() {
     try {
+        cutContacts();
         holesAndValidation();
         geometryQueries();
         parallelGap();

@@ -275,6 +275,7 @@ __global__ void geometryQueries(SurfaceView view, const Vec2* points, unsigned c
         }
     }
     const auto& s = view.segments[sample.segment];
+    sample.inputSegment=s.inputId;
     // Interpolate from a canonical endpoint using the unrounded projection
     // parameter. A large translation can round the stored foot to a vertex.
     const bool flip = s.a.x > s.b.x || (s.a.x == s.b.x && s.a.y > s.b.y);

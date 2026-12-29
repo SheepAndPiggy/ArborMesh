@@ -16,6 +16,7 @@ struct Segment {
     double h0 = 0, h1 = 0;
     Vec2 before, after;
     int previous = -1, next = -1, ring = -1;
+    int inputId = -1; // segment before BVH sorting, concatenated across rings
 };
 struct Geometry { std::vector<std::vector<Vec2>> loops; };
 MESH2D_HD Vec2 operator+(Vec2 a, Vec2 b) { return {a.x + b.x, a.y + b.y}; }

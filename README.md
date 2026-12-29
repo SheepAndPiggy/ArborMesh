@@ -105,6 +105,18 @@ IBM 每轴根单元数为 `max(1, floor(域长 / 请求边长))`，均分整个�
 
 二维 VTU 的所有点都位于 `z=0`。单元字段 `boundary_mask` 的位 0、1、2、3 分别对应 xmin、xmax、ymin、ymax。二维和三维 IBM 分区的 `zone` 均为 0 流体、1 CUT、2 物体或其他未连通区域。
 
+### 二维 IBM 的边界分组和 CUT 边段
+
+```bash
+./build/arbormesh2d --geometry examples/annulus.xy --domain 0 0 1 1 \
+  --root-count 4 4 --level 5 --seed .05 .05 --seed .5 .5 \
+  --cut-faces --edge-regions examples/annulus.regions --out results/rings
+```
+
+`--cut-faces` 保存每个 CUT 单元碰到的全部轮廓边。可选的 [区域文件](examples/annulus.regions) 每行一个无符号 32 位整数，沿轮廓输入顺序给出从当前点到下一点的边号分组。末点连回首点，重复的闭合点不另计一条边。空行和 `#` 注释不计。不提供文件时区域为 0。
+
+查看 `results/rings_cut_faces.csv`，按 `ring_id` 与 `region_ids` 分组累加 `length`。外环周长为 2.8，内环为 0.96。运动时读取同帧的 `frame_N_cut_faces.csv`，原始边号不随网格重排改变。[设备端查询与编号](docs/2d-meshing.md#轮廓接触表)
+
 ## 二维 OverSet
 
 每个物体提供一个分层闭合折线文件，见 [overset2d.xy](examples/overset2d.xy)。每行写 `x y`，用空行分隔各圈。第一圈是物面，末圈必须显式给出 Top，中间各圈为近壁层。各圈点数相同，起点对应且绕向一致，相邻圈按下标连接成凸四边形。可以重复首点闭合。

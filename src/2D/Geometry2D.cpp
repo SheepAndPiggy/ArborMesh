@@ -71,6 +71,7 @@ std::vector<Segment> validateGeometry(const Geometry& geometry) {
             segments.back().previous = static_cast<int>(previous.back());
             segments.back().next = static_cast<int>(next.back());
             segments.back().ring = static_cast<int>(&input - geometry.loops.data());
+            segments.back().inputId = static_cast<int>(start+i);
             area += orient(input[0], a, b);
         }
         if (area == 0) throw std::invalid_argument("Ring has zero area");
