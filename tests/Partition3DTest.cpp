@@ -1,4 +1,5 @@
 #include "../src/3D/PartitionOps.hpp"
+#include "../src/3D/SplitClosure.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -55,7 +56,104 @@ struct DSU {
     }
 };
 
+std::vector<Forest> bottomUp(const GridGeometry& g,const Roots& roots,const std::vector<Forest>& trees,
+                             Level limit) {
+    check(closure::supported(g,limit),"split key too narrow");
+    std::vector<std::set<MortonCode>> remote(trees.size());
+    for (const auto& tree:trees) {
+        // Derive each source's complete demands before the single exchange.
+        std::set<MortonCode> known;
+        std::vector<MortonCode> todo;
+        auto put=[&](MortonCode key) {if (known.insert(key).second) todo.push_back(key);};
+        const auto t=tree.view(g);
+        for (unsigned i=0;i<t.count;++i) closure::seed(t,roots.region,i,put);
+        for (unsigned i=0;i<todo.size();++i) closure::ascend(g,roots.region,limit,todo[i],put);
+        for (auto key:known) remote[owner(roots.ranges,key)].insert(key);
+    }
+    std::vector<Forest> result(trees.size());
+    for (unsigned r=0;r<trees.size();++r) {
+        const std::vector<MortonCode> keys(remote[r].begin(),remote[r].end());
+        closure::Layout layout{trees[r].view(g),roots.ranges[r],limit,roots.codes.data()+roots.first[r],
+            roots.first[r+1]-roots.first[r],keys.data(),unsigned(keys.size())};
+        auto& v=result[r].data;
+        const auto n=layout.rootCount+7*keys.size();
+        v.codes.assign(n,UINT64_MAX);
+        v.levels.assign(n,0);
+        v.flags.assign(n,255);
+        const closure::Output out{v.codes.data(),v.levels.data(),v.flags.data()};
+        for (unsigned i=0;i<layout.rootCount;++i) layout.emitRoot(i,out);
+        for (unsigned i=0;i<layout.count;++i) layout.emitRun(i,out);
+    }
+    return result;
+}
+
 using Pair=std::tuple<unsigned,unsigned,unsigned>;
+
+void deep(unsigned axes,Level limit) {
+    GridGeometry g;
+    g.periodic=PeriodicAxes(axes);
+    g.unitLevel=20;
+    const unsigned h=unitsPerRoot(g);
+    for (int d=0;d<3;++d) {
+        g.rootCount[d]=4;
+        g.unitCount[d]=4*h;
+    }
+    check(!closure::supported(g,20),"level would overlap Morton digits");
+    const auto plan=divide(g,8);
+    Forest full;
+    std::vector<Forest> parts(8);
+    for (const auto root:plan.codes) {
+        // Follow selected paths through many scales. Include corners
+        // shared by eight ranks, periodic seams and uncut terminal groups.
+        const auto rank=owner(plan.ranges,root);
+        const auto last=lastDescendant(g,root,1);
+        unsigned u[3];
+        morton::decode(root,u[0],u[1],u[2]);
+        const bool middle=u[0]==h && u[1]==h && u[2]==h;
+        const auto target=root==0 ? root : middle || rank==7 ? last :
+            root+((root/17+axes*9749ull)&(last-root));
+        const auto depth=middle || root==0 || rank==7 ? limit : rank==3 ? 3 : 1;
+        auto path=[&](auto&& self,MortonCode code,Level l)->void {
+            const bool directed=code<=target && target<=lastDescendant(g,code,l);
+            if (directed && l<depth) {
+                for (unsigned i=0;i<8;++i) self(self,childCode(g,code,l,i),l+1);
+            } else {
+                const bool cut=directed && l==limit;
+                full.emit(code,l,cut);
+                parts[rank].emit(code,l,cut);
+            }
+        };
+        path(path,root,kBaseLevel);
+    }
+    const auto direct=bottomUp(g,plan,parts,limit);
+    for (unsigned round=0;round<=2u*limit;++round) {
+        const auto t=full.view(g);
+        std::vector<unsigned> bits((t.count+31)/32);
+        for (unsigned i=0;i<t.count;++i)
+            mark(t,{0,lastDescendant(g,plan.codes.back(),1)},t.codes[i],t.levels[i],t.flags[i],bits.data());
+        if (std::all_of(bits.begin(),bits.end(),[](auto v){return !v;})) {
+            unsigned pos=0;
+            for (auto& p:direct) {
+                const auto v=p.view(g);
+                for (unsigned i=0;i<v.count;++i,++pos)
+                    check(pos<t.count && t.codes[pos]==v.codes[i] && t.levels[pos]==v.levels[i] &&
+                          t.flags[pos]==v.flags[i],"deep closure differs from wave balance");
+            }
+            check(pos==t.count,"deep closure lost leaves");
+            return;
+        }
+        Forest next;
+        for (unsigned i=0;i<t.count;++i) {
+            if ((bits[i/32]>>(i%32))&1) {
+                check(!t.flags[i],"split deep CUT");
+                for (unsigned c=0;c<8;++c) next.emit(childCode(g,t.codes[i],t.levels[i],c),t.levels[i]+1,false);
+            } else next.emit(t.codes[i],t.levels[i],t.flags[i]);
+        }
+        full=std::move(next);
+    }
+    throw std::runtime_error("deep wave comparison did not converge");
+}
+
 void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
             bool uniform=false,bool weighted=false,const RootWindow3D* window=nullptr,bool exterior=false) {
     GridGeometry g;
@@ -97,6 +195,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
             }
         }
     }
+    const auto direct=bottomUp(g,roots,trees,g.unitLevel);
     for (unsigned pass=0;pass<8;++pass) {
         std::vector<std::uint64_t> offsets{0};
         std::vector<unsigned> rank;
@@ -208,6 +307,9 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
         }
         if (changed) {trees.swap(nextTrees); continue;}
         for (unsigned r=0;r<ranks;++r)
+            check(direct[r].data.codes==trees[r].data.codes && direct[r].data.levels==trees[r].data.levels &&
+                  direct[r].data.flags==trees[r].data.flags,"split closure differs from raster balance");
+        for (unsigned r=0;r<ranks;++r)
             for (const auto& leaf:border[r].leaves)
                 border[r].labels.push_back(local.get(offsets[r]+leaf.local)-offsets[r]);
         border[0].seeds.push_back(local.get(0));
@@ -280,6 +382,8 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
 int main() {
     try {
         unsigned cases=0;
+        for (unsigned axes=0;axes<8;++axes) for (Level limit:{8,9,19}) deep(axes,limit);
+        std::cout<<"24 deep closure comparisons passed\n";
         const RootWindow3D window{{1,1,1},{3,3,3}};
         for (unsigned ranks:{2,3,4}) for (unsigned axes=0;axes<8;++axes)
             for (bool exterior:{false,true}) {
