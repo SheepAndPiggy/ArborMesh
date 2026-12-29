@@ -27,6 +27,34 @@ void firstFrame(const mesh::Geometry& reference, const mesh::Vec3d* devicePoints
 - `surface` 借用当前运动后的三角坐标、包围盒和固定层次树。`surface.bvh` 按排序下标 t 索引，`surface.inputIds[t]` 是按物体顺序拼接的原始面编号 i。`surface.bodyIds[i]` 是从零开始的物体编号，单个物体时指针为空。`surface.parents` 包含节点父索引。默认视图不计算法向，`nearestSurfacePoint` 在缺失相应法向时只返回无符号距离和足点，sign 为 0。
 - 传入的顶点按原始编号排列，是应用本帧可选刚体变换前的绝对坐标。设备输入须已就绪。更新沿默认流执行。跨流请在输入与消费两侧建立事件依赖。所有视图均为只读借用，下一次更新尝试前须结束使用，不能依赖指针地址判断几何或拓扑是否仍有效。更新失败后重新提交有效帧再取视图。`surface.revision` 是每个运动对象成功发布的几何帧序号，相同坐标重复提交也会增加。
 
+## 唯一面片和逐面反查
+
+需要按面遍历时，调用 [FacePatches3D](../include/FacePatches3D.hpp)。它覆盖完整的 2:1 平衡背景树，包括物理外边界、平移周期和非共形交界。IBM 保留所有区域；OverSet 编号为挖洞前的叶号。若只处理活动单元，分别检查两侧的 `deviceMesh().cellId(leaf)`，不要将缺失的单元当成物理域边界。近壁体与 Top 仍使用原有连接接口。
+
+```cpp
+#include <ArborMesh3D.hpp>
+
+__global__ void areas(octree::OcTreeDeviceView tree, mesh3d::FacePatchView3D faces, double* out) {
+    const auto i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < faces.count) out[i] = faces.patches[i].area(tree);
+}
+
+void assemble(octree::OcTreeDeviceView tree, mesh3d::FacePatches3D& storage,
+              gpu::DeviceArray<double>& out, cudaStream_t stream) {
+    auto faces = storage.build(tree, stream);
+    out.resizeDiscard(faces.count);
+    areas<<<(faces.count-1)/256+1,256,0,stream>>>(tree, faces, out.data());
+    gpu::check(cudaGetLastError(), "face areas");
+}
+```
+
+- 每个正面积矩形只出现一次。粗细相接由粗侧持有，按象限 0–3 连续存放，其余双侧面由正向侧持有。外边界由唯一存在的叶持有，`boundary == Boundary::Domain`、`neighbor == missing`、`neighborSide() == -1`。周期自配对允许两个叶号相同。
+- `direction` 是 owner 的外法向，顺序为 −x、+x、−y、+y、−z、+z。对面用 `direction ^ 1`。本地六面体编号调用 `ownerSide()` 和 `neighborSide()`。两侧子面用 `ownerPart`、`neighborPart`，4 表示整面，低位对应编号小的切轴。物理域边界编号等于 direction + 1。
+- `box(tree)` 是 owner 侧实际坐标矩形。将邻侧坐标沿 `axis()` 加上 `shift(tree.grid)` 即对齐。周期两端直接使用各自端点，避免用根宽累加。求积、积分权重、通量和场量由调用方处理。
+- 在设备上调用 `auto r = faces.face(leaf, direction)`，再访问 `faces.patches[r.first + q]`，其中 `q < r.count`。反查返回 1 或 4 个面片，越界返回空。用叶号和方向共同判断正反侧。只需周期面时可以继续用更小的 `PeriodicPairs3D`。
+- 输入须是 Morton 顺序的完整背景，包含有效的 codes 和 levels。构建时检查面平衡，拒绝超过 32 位编号容量的表。每叶反查占 24 字节，每面片 12 字节；额外工作区含每叶 2 字节及分块扫描。构建只回读总数和错误标志，最后的写入在指定流上排队。换流前同步，旧视图在下次构建尝试前停止使用。拓扑不变可以复用，几何查询需传入匹配的树。
+- [独立物理矩形核对、GPU 整层选择与计时](../tests/FacePatches3DTest.cu)包含 X/Z 周期且 Y 端各一层加密的通道。运行 `face_patches3d_test --bench` 可计时。
+
 ## 独立构造邻接和持有快照
 
 从同一个 `OcTreeDeviceView` 调用 `octree::indexFaces(tree, buffer)` 可填充 `gpu::DeviceArray<unsigned>`。每个面只保存一个锚点，按 −x、+x、−y、+y、−z、+z 排列，地址是 `direction * count + leaf`。物理域边界锚点指向自身，周期面指向对侧，也可能自配对。需要四个子面时可直接调用 `mesh3d::ibmMesh(tree, buffer)`，再在设备上调用 `adjacent`。输入应为完整、已满足面 2:1 平衡的 IBM 树。缓冲区与原树需同时存活。已有物体网格优先用 `motion.deviceMesh()` 复用其邻接。
