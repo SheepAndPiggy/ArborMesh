@@ -12,6 +12,7 @@
 #include <fstream>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -19,6 +20,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef ARBORMESH_HAVE_ZLIB
+#include <zlib.h>
+#endif
 
 namespace mesh {
 namespace {
@@ -513,6 +518,7 @@ struct ParseContext {
     bool hasAppendedArrays = false;
     bool hasInlineArrays = false;
     bool appendedBase64 = false;
+    bool compressed = false;
     bool legacyBlockSize = false;
     std::vector<std::uint64_t> offsets{};
 };
@@ -581,8 +587,16 @@ std::string decodeBase64(
             if (std::isspace(c)) continue;
             invalid();
         }
-        // Writers may encode the size word separately from the payload.
-        if (padded && bytes.size() != context.headerSize) invalid();
+        // Only a separately encoded VTK header can precede another packet.
+        if (padded) {
+            const auto width = context.headerSize;
+            if (context.compressed) {
+                if (bytes.size() < 3*width || bytes.size() % width ||
+                    readUnsignedInteger(bytes, 0, width, context.littleEndian) != bytes.size()/width - 3)
+                    invalid();
+            } else if (bytes.size() != width) invalid();
+            padded = false;
+        }
         q[n++] = table[c];
         if (n < 4) continue;
         if (q[0] == 64 || q[1] == 64 || (q[2] == 64 && q[3] != 64)) invalid();
@@ -866,6 +880,66 @@ void parseRawValues(
     }
 }
 
+#ifdef ARBORMESH_HAVE_ZLIB
+void parseCompressedValues(
+    std::string_view bytes, const ParseContext& context, std::string_view name,
+    bool encoded, NumericArray& result
+) {
+    auto invalid = [&] { fail(context.path, "invalid zlib block in " + std::string(name)); };
+    // VTK stores the block count, full and last uncompressed sizes, then
+    // one compressed byte count per independent zlib stream.
+    const auto width = context.headerSize;
+    auto word = [&](std::size_t i) {
+        return readUnsignedInteger(bytes, i*width, width, context.littleEndian);
+    };
+    if (bytes.size() < 3*width) invalid();
+    const auto count = word(0), full = word(1), last = word(2);
+    if (count > bytes.size()/width - 3 || last > full || (count && !full) || (!count && last))
+        invalid();
+    auto payload = bytes.substr((count+3)*width);
+
+    // Bound scratch space independently of the declared block size. A
+    // partial scalar may span two blocks, so flush only complete chunks.
+    std::array<char, 65536> buffer;
+    std::size_t used = 0;
+    auto flush = [&] {
+        parseRawValues(context.path, {buffer.data(), used}, result.type, context.littleEndian, result);
+        used = 0;
+    };
+    z_stream stream{};
+    if (inflateInit(&stream) != Z_OK) fail(context.path, "cannot initialize zlib");
+    std::unique_ptr<z_stream, decltype(&inflateEnd)> cleanup(&stream, inflateEnd);
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto packed = word(i+3);
+        if (!packed || packed > payload.size()) invalid();
+        auto input = payload.substr(0, packed);
+        payload.remove_prefix(packed);
+        auto remaining = i+1 == count && last ? last : full;
+        if (i && inflateReset(&stream) != Z_OK) invalid();
+        for (;;) {
+            if (!stream.avail_in && !input.empty()) {
+                stream.avail_in = std::min<std::size_t>(input.size(), std::numeric_limits<uInt>::max());
+                stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+                input.remove_prefix(stream.avail_in);
+            }
+            stream.next_out = reinterpret_cast<Bytef*>(buffer.data() + used);
+            stream.avail_out = buffer.size() - used;
+            const int status = inflate(&stream, Z_NO_FLUSH);
+            if (status != Z_OK && status != Z_STREAM_END) invalid();
+            const auto produced = buffer.size() - used - stream.avail_out;
+            if (produced > remaining) invalid();
+            remaining -= produced;
+            used += produced;
+            if (used == buffer.size()) flush();
+            if (status == Z_STREAM_END) break;
+        }
+        if (remaining || stream.avail_in || !input.empty()) invalid();
+    }
+    if (!payload.empty() && (encoded || !trim(payload).empty())) invalid();
+    if (used) flush();
+}
+#endif
+
 NumericArray parseNumericArray(
     const XmlNode& node,
     ParseContext& context
@@ -916,8 +990,16 @@ NumericArray parseNumericArray(
             decoded = decodeBase64(bytes, context, name);
             bytes = decoded;
         }
-        const auto data = uncompressedBlock(bytes, context, name, encoded);
-        parseRawValues(context.path, data, result.type, context.littleEndian, result);
+        if (context.compressed) {
+#ifdef ARBORMESH_HAVE_ZLIB
+            parseCompressedValues(bytes, context, name, encoded, result);
+#else
+            fail(context.path, "compressed VTU input requires a build with zlib");
+#endif
+        } else {
+            const auto data = uncompressedBlock(bytes, context, name, encoded);
+            parseRawValues(context.path, data, result.type, context.littleEndian, result);
+        }
     } else {
         context.hasAsciiArrays = true;
         parseAsciiValues(
@@ -1739,11 +1821,6 @@ ParseContext readHeader(const std::string& path, const XmlParser& parser, const 
     if (localName(root.name) != "VTKFile") {
         fail(path, "root XML element must be <VTKFile>");
     }
-    if (const std::string* compressor = findAttribute(root, "compressor");
-        compressor != nullptr && !trim(*compressor).empty()) {
-        fail(path, "compressed VTU files are not supported");
-    }
-
     ParseContext context{
         path,
         true,
@@ -1751,6 +1828,12 @@ ParseContext readHeader(const std::string& path, const XmlParser& parser, const 
         parser.appendedData(),
         parser.hasAppendedData(),
     };
+    if (const auto* compressor = findAttribute(root, "compressor"); compressor && !trim(*compressor).empty()) {
+        if (trim(*compressor) != "vtkZLibDataCompressor") {
+            fail(path, "unsupported VTU compressor '" + *compressor + "'");
+        }
+        context.compressed = true;
+    }
 
     const std::string byteOrder =
         toLower(trim(attributeOr(root, "byte_order", "LittleEndian")));
@@ -1784,7 +1867,7 @@ ParseContext readHeader(const std::string& path, const XmlParser& parser, const 
             fail(path, "appended-data offset outside the payload");
         }
         // Older raw surface writers counted the size word in each block.
-        if (!context.appendedBase64 && context.appendedData.size() >= context.headerSize) {
+        if (!context.compressed && !context.appendedBase64 && context.appendedData.size() >= context.headerSize) {
             const auto next = std::upper_bound(offsets.begin(), offsets.end(), 0);
             const auto firstSize = readUnsignedInteger(
                 context.appendedData, 0, context.headerSize, context.littleEndian

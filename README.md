@@ -36,6 +36,7 @@ mkdir -p results
 |---|---|
 | `-DCMAKE_CUDA_ARCHITECTURES=native` | 默认针对本机 GPU。跨机器编译时显式指定目标架构，如 `-DCMAKE_CUDA_ARCHITECTURES=89`，多个架构可写成 `-DCMAKE_CUDA_ARCHITECTURES="80;89"`。 |
 | `-DBUILD_TESTING=ON` | 编译测试程序，默认关闭。 |
+| `-DCMAKE_DISABLE_FIND_PACKAGE_ZLIB=ON` | 关闭 zlib 压缩输入。默认在找到系统 zlib 开发包时自动启用。 |
 | `-DDMX_MESH_API_DIR=/path/to/sdk` | 启用可选的 Foundation 导出，详见下文。 |
 
 ## 通用网格参数
@@ -192,6 +193,8 @@ python3 examples/pitch2d.py pitch --steps 64
 ## 三维 IBM
 
 建网前可在 CPU 上单独检查 STL 或表面 VTU，不生成网格，也不修改文件。未压缩 VTU 可直接读取 ASCII、内嵌 Base64、附加 Base64 和附加原始二进制，支持大小端和 UInt32、UInt64 数据头。
+
+ParaView 保存 VTU 时可将 `Compressor Type` 设为 `ZLib`。如果提示需要 zlib，请安装 zlib 开发包后重新配置并编译，或另存为不压缩的 VTU。当前不支持 LZ4 和 LZMA。输入压缩选项不影响输出格式。
 
 ```bash
 ./build/arbormesh3d --check-surface examples/wall.vtu --require-closed

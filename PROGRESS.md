@@ -119,3 +119,9 @@
 
 - 源码快照已在独立目录还原，273 项逐文件校验通过。正式程序与演示等 1,541 项通过副本校验。整目录 2,807 项的源端清单已生成，连接中断时尚未完成全目录副本核对。
 - aa83716 为未压缩 VTU 和单 GPU 的回归基线。三维静态 IBM 多卡纳入正式开发，实机检查前不公布性能或规模结果。
+
+## 可选 zlib 输入
+
+- aa83716 对 VTK 的 13 组未压缩组合均可读，另有 12 组压缩组合被拒绝。现在识别 vtkZLibDataCompressor，按 64 KiB 缓冲分段读取。内嵌和附加 Base64 支持独立编码的头部。检查每块压缩长度、展开长度和流结束。仅在构建找到 zlib 时启用。参考 [VTK 数据格式](https://docs.vtk.org/en/latest/vtk_file_formats/vtkxml_file_format.html) 和 [zlib 流接口](https://zlib.net/manual.html)。
+- VTK 9.2.20220823 的 XML 写入器生成 25 组共 75 个输入，三种二进制布局 × 两种字节序 × 两种头宽 × 开关压缩，另加 ASCII。物面与 Top 的顶点、三角形、角点法向、带高位的来源面号与区域号，近壁体的坐标、类型和连接数组均与参考一致。ParaView 5.11.2 的 XMLUnstructuredGridReader 和 SaveData 另存 UInt64 头的 ZLib 版本，三份文件也通过相同核对。独立 CPU 地址与未定义行为检查通过。
+- 两个 Release 构建分别启用和禁用 SDK、zlib。使用 CUDA_VISIBLE_DEVICES=-1 执行 CTest，筛选 check_surface_cli_test、vtu_encodings_host_test、overset_io_test、vtu_reader_test，两组各 4/4。含超过两个 64 KiB 缓冲区的数组、非标量对齐块和损坏流。含 GPU 建网的 vtu_encodings_test 待远端运行。

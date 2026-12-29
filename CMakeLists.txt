@@ -39,6 +39,12 @@ set_source_files_properties(src/2D/AdaptiveDonors.cu PROPERTIES COMPILE_OPTIONS 
 add_library(arbormesh STATIC ${ARBORMESH_SOURCES})
 target_include_directories(arbormesh PUBLIC include)
 target_link_libraries(arbormesh PUBLIC CUDA::cudart)
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+    target_link_libraries(arbormesh PRIVATE ZLIB::ZLIB)
+    set_property(SOURCE src/io/reader/VtuReader.cpp APPEND PROPERTY
+        COMPILE_DEFINITIONS ARBORMESH_HAVE_ZLIB)
+endif()
 target_compile_options(
     arbormesh
     PRIVATE
@@ -114,7 +120,10 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/examples/wall.vtu)
         add_test(NAME vtu_encodings_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/vtu_encodings.py $<TARGET_FILE:arbormesh3d>
-            ${CMAKE_CURRENT_SOURCE_DIR}/examples)
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples $<BOOL:${ZLIB_FOUND}> 1)
+        add_test(NAME vtu_encodings_host_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/vtu_encodings.py $<TARGET_FILE:arbormesh3d>
+            ${CMAKE_CURRENT_SOURCE_DIR}/examples $<BOOL:${ZLIB_FOUND}> 0)
         add_test(NAME cut_faces2d_cli_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/cut_faces2d.py $<TARGET_FILE:arbormesh2d>)
         add_test(NAME seed_regions_test COMMAND ${Python3_EXECUTABLE} -B
