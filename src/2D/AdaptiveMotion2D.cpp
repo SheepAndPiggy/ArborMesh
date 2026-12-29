@@ -1,5 +1,6 @@
 #include "AdaptiveMotion2D.hpp"
 #include "MotionSizing.hpp"
+#include <numeric>
 
 namespace mesh2d {
 using namespace quadtree;
@@ -55,11 +56,18 @@ DeviceMesh2D AdaptiveMotion2D::deviceView() const {
 DeviceMesh2D AdaptiveMotion2D::updateDevice(const Pose2D& pose) {
     advance(pose);
     // OverSet already synchronizes to check its final validation status.
-    if (!blocks_) gpu::check(cudaStreamSynchronize(nullptr),"complete device frame");
+    if (!blocks_ && !view_.unchanged) gpu::check(cudaStreamSynchronize(nullptr),"complete device frame");
     return view_;
 }
 
 void AdaptiveMotion2D::advance(const Pose2D& pose) {
+    if (sizing_ && ready_ && motion::same(pose,pose_)) {
+        sizing_->hold(view_);
+        lastCount_=view_.leaves.count;
+        priorOnHost_=downloaded_;
+        downloaded_=false;
+        return;
+    }
     // Validate just the moving interface. The volume block stays in its
     // original coordinates on the host until an export is requested.
     ready_=false;
@@ -92,7 +100,10 @@ void AdaptiveMotion2D::advance(const Pose2D& pose) {
     next.neighbors=neighbors_.data();
     next.previous=devicePrevious_.data();
     next.backgroundCount=next.leaves.count;
-    if (sizing_) next.sizing=sizing_->view;
+    if (sizing_) {
+        next.sizing=sizing_->view;
+        sizing_->reserveIdentity(next.leaves.count);
+    }
     if (blocks_) reconnect(pose,next);
     lastCount_=view_.leaves.count;
     priorOnHost_=downloaded_;
@@ -107,6 +118,15 @@ void AdaptiveMotion2D::advance(const Pose2D& pose) {
 const OversetMesh& AdaptiveMotion2D::download() {
     if (!ready_) throw std::logic_error("No valid device frame");
     if (downloaded_) return frame_;
+    if (view_.unchanged && priorOnHost_) {
+        stats_={};
+        stats_.retained=view_.leaves.count;
+        stats_.reusedLinks=view_.linkCount;
+        stats_.cachedEdges=view_.cachedEdges;
+        std::iota(previous_.begin(),previous_.end(),0u);
+        downloaded_=true;
+        return frame_;
+    }
     if (roots_.empty()) {
         const auto grid=tree_.grid();
         const auto h=cellUnits(grid,1);
@@ -118,8 +138,8 @@ const OversetMesh& AdaptiveMotion2D::download() {
     // Sparse exports still report changes from the immediately preceding
     // successful device update, not from the last exported frame.
     HostData prior;
-    if (lastCount_ && !priorOnHost_) prior=readLayout(packed_.data(),lastCount_);
-    const auto& old=priorOnHost_ ? layout_ : prior;
+    if (!view_.unchanged && lastCount_ && !priorOnHost_) prior=readLayout(packed_.data(),lastCount_);
+    const auto& old=view_.unchanged ? current : priorOnHost_ ? layout_ : prior;
     stats_={};
     stats_.reusedLinks=view_.reusedLinks;
     stats_.cachedEdges=view_.cachedEdges;

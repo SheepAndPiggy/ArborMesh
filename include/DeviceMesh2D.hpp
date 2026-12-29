@@ -43,6 +43,7 @@ struct DeviceMesh2D {
     unsigned backgroundCount = 0, nearCount = 0, linkCount = 0;
     unsigned reusedLinks = 0, cachedEdges = 0, searchedEdges = 0;
     SizeFieldView sizing{}; // current physical wall, even for OverSet
+    bool unchanged=false; // same successful pose, identity previous mapping
     MESH2D_HD bool hasSizing() const { return sizing.sizedSegments!=nullptr; }
 
     MESH2D_HD unsigned cellCount() const { return backgroundCount+nearCount; }

@@ -2,6 +2,8 @@
 #include "AdaptiveMotion2D.hpp"
 #include "MotionPose.cuh"
 #include "SurfaceQueries2D.cuh"
+#include <thrust/execution_policy.h>
+#include <thrust/sequence.h>
 
 namespace mesh2d {
 namespace {
@@ -74,6 +76,12 @@ void motion::Sizing::sample(DeviceMesh2D mesh,Mesh& host) {
     sampleSizes<<<(samples_.size()+threads-1)/threads,threads>>>(mesh,samples_.data());
     gpu::check(cudaGetLastError(),"sample 2D motion sizes");
     host.targetSize=samples_.download();
+}
+
+void motion::Sizing::reserveIdentity(unsigned count) {
+    if (identity_.size()>=count) return;
+    identity_.resizeDiscard(std::min<std::size_t>(UINT32_MAX,count+std::size_t(count)/4));
+    thrust::sequence(thrust::device,identity_.data(),identity_.data()+identity_.size());
 }
 
 void AdaptiveMotion2D::fitSizing(const Pose2D& pose) {

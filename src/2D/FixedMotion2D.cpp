@@ -147,6 +147,14 @@ void FixedMotion2D::commitZones() {
 }
 
 DeviceMesh2D FixedMotion2D::updateDevice(const Pose2D& pose) {
+    if (sizing_ && ready_ && motion::same(pose,pose_)) {
+        sizing_->hold(view_);
+        if (downloaded_) {
+            changed_.clear();
+            exposed_.clear();
+        }
+        return view_;
+    }
     ready_=false;
     prepare(pose,true);
     classify(&pose);
@@ -157,7 +165,10 @@ DeviceMesh2D FixedMotion2D::updateDevice(const Pose2D& pose) {
     next.neighbors=neighbors_.data();
     next.previous=devicePrevious_.data();
     next.backgroundCount=next.leaves.count;
-    if (sizing_) next.sizing=sizing_->update(pose);
+    if (sizing_) {
+        next.sizing=sizing_->update(pose);
+        sizing_->reserveIdentity(next.leaves.count);
+    }
     if (blocks_) connectDevice(pose,next);
     skipped_=view_.leaves.count && !downloaded_;
     zones_.swap(nextDeviceZones_);
@@ -176,7 +187,7 @@ DeviceMesh2D FixedMotion2D::deviceView() const {
 const OversetMesh& FixedMotion2D::download() {
     if (!ready_) throw std::logic_error("No valid device frame");
     if (downloaded_) return frame_;
-    if (skipped_) {
+    if (skipped_ && !view_.unchanged) {
         nextZones_=nextDeviceZones_.download();
         // commitZones patches the last host flags. After skipped frames
         // start from the immediately preceding device classification.
@@ -185,6 +196,12 @@ const OversetMesh& FixedMotion2D::download() {
         initialized_=true;
     } else nextZones_=layout_.zones;
     layout_.zones=zones_.download();
+    if (view_.unchanged) {
+        nextZones_=layout_.zones;
+        for (std::size_t i=0;i<nextZones_.size();++i)
+            layout_.flags[i]=nextZones_[i]==mesh::CUT_ZONE;
+        initialized_=true;
+    }
     if (blocks_) {
         posed_=*blocks_;
         transform(*posed_,pose_);

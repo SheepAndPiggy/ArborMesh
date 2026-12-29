@@ -85,6 +85,7 @@ void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& p
         const auto& ref=eager.update(poses[i]);
         const auto v=grid.updateDevice(poses[i]);
         check(v.hasSizing()==bool(cfg.sizing),"unexpected motion size field");
+        if (cfg.sizing && i<=2) check(v.unchanged==(i!=0),"held frame not reused");
         check(v.cellCount()==ref.mesh.quads.size() && v.linkCount==ref.links.size(),"device counts");
         check(grid.deviceView().leaves.codes==v.leaves.codes,"view changed");
         geometry.resizeDiscard(v.cellCount());
@@ -170,7 +171,7 @@ int main(int argc,char** argv) {
         check(rejected,"adaptive Top seed accepted");
         cfg.seed={-1,1};
         cfg.sizing=SizeFieldOptions{};
-        poses.insert(poses.begin()+1,poses.front());
+        poses.insert(poses.begin()+1,2,poses.front());
         verify<AdaptiveMotion2D>(cfg,wall,poses);
         verify<AdaptiveMotion2D>(cfg,body,poses);
         verify<FixedMotion2D>(cfg,wall,poses);

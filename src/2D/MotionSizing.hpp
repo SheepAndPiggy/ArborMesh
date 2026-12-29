@@ -3,6 +3,11 @@
 
 namespace mesh2d::motion {
 
+inline bool same(const Pose2D& a,const Pose2D& b) {
+    return a.radians==b.radians && a.pivot.x==b.pivot.x && a.pivot.y==b.pivot.y &&
+           a.translation.x==b.translation.x && a.translation.y==b.translation.y;
+}
+
 // The reference curve and its size constraints belong to the same rigid
 // frame. Transform the geometry without redoing curvature or gap searches.
 class Sizing {
@@ -16,6 +21,7 @@ class Sizing {
     std::optional<SurfaceData> top_;
     Posed wall_,boundary_;
     gpu::DeviceArray<double> samples_;
+    gpu::DeviceArray<unsigned> identity_;
 public:
     Sizing(const MotionGrid& config,quadtree::DeviceView roots,const Geometry& wall,
            const Geometry* top=nullptr);
@@ -24,5 +30,13 @@ public:
     SizeFieldView view{};
     gpu::DeviceArray<quadtree::MortonCode> roots;
     void sample(DeviceMesh2D mesh,Mesh& host);
+    void reserveIdentity(unsigned count);
+    void hold(DeviceMesh2D& m) const {
+        m.unchanged=true;
+        m.previous=identity_.data();
+        m.reusedLinks=m.linkCount;
+        m.cachedEdges+=m.searchedEdges;
+        m.searchedEdges=0;
+    }
 };
 } // namespace mesh2d::motion
