@@ -1,4 +1,5 @@
 #include "Motion2D.hpp"
+#include "OutputPaths.hpp"
 #include "SurfaceQueries2D.cuh"
 #include "MedialPointsWriter.hpp"
 #include <algorithm>
@@ -145,11 +146,14 @@ Options parse(int argc, char** argv) {
     if (!o.blocks.empty()) {
         if (!o.sizeOutput.empty() || !o.medialOutput.empty() || !o.medialPoints.empty())
             throw std::invalid_argument("2D OverSet does not export IBM diagnostic files");
-        for (const auto& input : o.blocks) for (const auto& suffix : {".vtu", ".dat", "_links.csv"}) {
-            if (std::filesystem::weakly_canonical(std::filesystem::absolute(input)) ==
-                std::filesystem::weakly_canonical(std::filesystem::absolute(o.output+suffix)))
-                throw std::invalid_argument("OverSet output must differ from input");
-        }
+    }
+    if (o.motion.empty()) {
+        std::vector<std::filesystem::path> inputs(o.blocks.begin(),o.blocks.end());
+        inputs.push_back(o.geometry);
+        std::vector<std::filesystem::path> outputs{o.output+".vtu",o.medialOutput,o.sizeOutput,o.medialPoints};
+        if (!o.blocks.empty()) outputs.emplace_back(o.output+"_links.csv");
+        if (o.tecplot) outputs.emplace_back(o.output+".dat");
+        mesh_io::checkOutputs(inputs,outputs);
     }
     if (!o.sizeOutput.empty() && !o.feature) {
         throw std::invalid_argument("--size-field-csv requires --feature-size");
@@ -160,12 +164,6 @@ Options parse(int argc, char** argv) {
         if (path.extension() != ".vtp") throw std::invalid_argument("--medial-points requires a .vtp path");
         if (!path.parent_path().empty() && !std::filesystem::is_directory(path.parent_path())) {
             throw std::invalid_argument("Medial points output parent does not exist");
-        }
-        const auto destination = std::filesystem::absolute(path).lexically_normal();
-        for (const auto& other : {o.geometry, o.medialOutput, o.sizeOutput}) {
-            if (!other.empty() && destination == std::filesystem::absolute(other).lexically_normal()) {
-                throw std::invalid_argument("Medial points path must differ from input and CSV paths");
-            }
         }
     }
     if (!(o.domain.max.x > o.domain.min.x && o.domain.max.y > o.domain.min.y && o.root.x > 0 && o.root.y > 0)) {

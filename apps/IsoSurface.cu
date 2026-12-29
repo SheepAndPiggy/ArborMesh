@@ -6,6 +6,7 @@
 //                  [--variable <name>]   (default wall_distance)
 
 #include "IsoSurface.hpp"
+#include "OutputPaths.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -36,6 +37,7 @@ int main(int argc, char** argv) {
                 throw std::invalid_argument("unknown option " + key);
             }
         }
+        mesh_io::checkOutputs({input},{output});
         const auto start = std::chrono::steady_clock::now();
         const iso::IsoSurfaceStats stats = iso::extractIsoSurfaceFromDat(input, output, isoValue, variable);
         const double total = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

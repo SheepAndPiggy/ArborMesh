@@ -51,6 +51,7 @@
 #include "SurfaceNormals3D.hpp"
 #include "SurfaceSampling3D.hpp"
 #include "TopologyOutput3D.hpp"
+#include "OutputPaths.hpp"
 
 #include <cuda_runtime.h>
 
@@ -239,6 +240,7 @@ struct Options {
 
 Options parse(int argc, char** argv) {
     Options o;
+    std::vector<std::filesystem::path> inputs;
     std::optional<std::string> nearWall, top;
     bool oversetOptions = false;
     bool motionOptions = false;
@@ -341,7 +343,8 @@ Options parse(int argc, char** argv) {
             i += 3;
         } else if (key == "--overset-config") {
             need(1);
-            const auto files = overset::readBlockList(argv[++i]);
+            inputs.emplace_back(argv[++i]);
+            const auto files = overset::readBlockList(inputs.back().string());
             o.blocks.insert(o.blocks.end(), files.begin(), files.end());
         } else if (key == "--co-resident-extra-level" || key == "--seam-extra-level") {
             need(1);
@@ -478,6 +481,7 @@ Options parse(int argc, char** argv) {
             need(3);
             const std::string path = argv[++i];
             const octree::Level level = levelArg();
+            inputs.push_back(path);
             o.regions.push_back(refine::RefineRegion::meshFile(path, level, modeArg()));
         } else {
             throw std::invalid_argument("unknown option " + key);
@@ -530,20 +534,7 @@ Options parse(int argc, char** argv) {
                     throw std::invalid_argument("VTP diagnostic already exists: "+path);
             };
             if (o.surfaceFrames) check(o.out+"_surface.vtp");
-            if (!o.samplePoints.empty()) {
-                check(o.out+"_samples.vtp");
-                const auto protect=[&](const std::string& file) {
-                    if (fs::exists(file) && fs::equivalent(o.samplePoints,file))
-                        throw std::invalid_argument("output would overwrite --sample-points");
-                };
-                if (o.full) protect(o.out+".vtu");
-                if (o.dat) protect(o.out+".dat");
-                if (o.iso) protect(o.out+"_iso.stl");
-                if (o.slice) protect(o.out+"_slice.vtu");
-                if (o.parts) for (const auto* name:{"cut","fluid","geom","xmin","xmax","ymin","ymax","zmin","zmax"})
-                    protect(o.out+"_"+name+".vtu");
-                if (!o.medialPoints.empty()) protect(o.medialPoints);
-            }
+            if (!o.samplePoints.empty()) check(o.out+"_samples.vtp");
         }
     }
     if (o.donors && (o.blocks.empty() || o.dmh || o.foundationVtu || !o.full)) {
@@ -561,12 +552,7 @@ Options parse(int argc, char** argv) {
         for (const auto& block : o.blocks) {
             for (const auto& path : {block.wall, block.volume, block.top}) {
                 if (!fs::is_regular_file(path)) throw std::invalid_argument("missing OverSet input: " + path);
-                for (const auto& output : {o.out + ".vtu", o.out + ".dat", o.medialPoints,
-                                           o.out + "_background.vtu", o.out + "_near_wall.vtu"}) {
-                    if (fs::exists(output) && fs::equivalent(output, path)) {
-                        throw std::invalid_argument("OverSet output would overwrite input: " + path);
-                    }
-                }
+                inputs.push_back(path);
             }
         }
     }
@@ -655,6 +641,29 @@ Options parse(int argc, char** argv) {
         if (!o.dmhOut.empty() && fs::weakly_canonical(fs::absolute(o.dmhOut))==
                                 fs::weakly_canonical(fs::absolute(o.pairPath())))
             throw std::invalid_argument("--dmh-out conflicts with periodic pair CSV");
+    }
+    if (!o.moving()) {
+        inputs.push_back(o.surfacePath);
+        inputs.push_back(o.samplePoints);
+        std::vector<std::filesystem::path> outputs{o.medialPoints,o.dmhOut};
+        if (o.full) outputs.emplace_back(o.out+".vtu");
+        if (o.dat) outputs.emplace_back(o.out+".dat");
+        if (o.iso) outputs.emplace_back(o.out+"_iso.stl");
+        if (o.slice) outputs.emplace_back(o.out+"_slice.vtu");
+        if (o.parts && o.blocks.empty()) {
+            for (int z=0;z<mesh::kZoneCount;++z)
+                outputs.emplace_back(o.out+"_"+std::string(mesh::zoneName(mesh::Zone(z)))+".vtu");
+            for (int b=0;b<mesh::kDomainBoundaryCount;++b)
+                outputs.emplace_back(o.out+"_"+std::string(mesh::domainBoundaryName(mesh::DomainBoundary(b)))+".vtu");
+        } else if (o.parts) {
+            outputs.emplace_back(o.out+"_background.vtu");
+            outputs.emplace_back(o.out+"_near_wall.vtu");
+        }
+        if (o.donors) outputs.emplace_back(o.out+"_donors.csv");
+        if (o.surfaceFrames) outputs.emplace_back(o.out+"_surface.vtp");
+        if (!o.samplePoints.empty()) outputs.emplace_back(o.out+"_samples.vtp");
+        if (o.periodic!=octree::PeriodicAxes::None) outputs.push_back(o.pairPath());
+        mesh_io::checkOutputs(inputs,outputs);
     }
     return o;
 }

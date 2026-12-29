@@ -107,6 +107,9 @@ if(BUILD_TESTING)
     arbormesh_executable(adaptive_motion_profile tests/AdaptiveMotionProfile.cpp)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME output_paths_test COMMAND ${Python3_EXECUTABLE} -B
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/output_paths.py $<TARGET_FILE:arbormesh2d>
+            $<TARGET_FILE:arbormesh3d> $<TARGET_FILE:arbormesh_iso> ${CMAKE_CURRENT_SOURCE_DIR}/examples)
         arbormesh_executable(surface_output3d_test tests/SurfaceOutput3DTest.cpp)
         add_test(NAME surface_output3d_test COMMAND ${Python3_EXECUTABLE} -B
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/surface_output3d.py $<TARGET_FILE:surface_output3d_test>)
