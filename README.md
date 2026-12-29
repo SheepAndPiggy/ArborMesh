@@ -418,7 +418,12 @@ cmake --build build -j 2 --target arbormesh_multi3d
   --seed -1.9 -1.4 -.97 --periodic xz --out results/parallel
 ```
 
-在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。若遇到 XML 读取问题，在生成分片时加 `--inline-vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。若单卡的 `owned` 远大于其他卡，可用 `--rebalance` 重试并比较每卡叶数、通信量及总时间。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格、尺寸场和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
+在 ParaView 打开 `results/parallel/mesh.pvtu`，保留同目录所有 `partN.vtu`。若遇到 XML 读取问题，在生成分片时加 `--inline-vtu`。每张卡至少需要一个根单元。输出目录必须是新目录。省略 `--out` 仅打印计时。追加 `--host-staging` 可强制经主机中转。若单卡的 `owned` 远大于其他卡，可用 `--rebalance` 重试并比较每卡叶数、通信量及总时间。使用 `--device 0` 替换整段设备列表，可做单卡对照。动网格和 Full OverSet 继续使用 `arbormesh3d`。详见[多卡运行检查](docs/parallel-roadmap.md#多卡静态-ibm-验收)。
+
+多卡可额外使用下列选项。
+
+- `--predict-load` 在初次细分前预估各区域工作量，适合物体集中在局部的算例。可与 `--rebalance` 一起使用。留意 `max_refined_before`、`max_refined_after` 和 `total_s`，小网格可能增加耗时。
+- `--feature-size` 使用几何尺寸场。可同时设置 `--gradation`、`--circle-points`、`--gap-layers`、`--sharp-angle` 和 `--stable-contacts`。这些尺寸选项也可用于同一程序的单卡对照。
 
 ## 三维近壁体网格预检
 

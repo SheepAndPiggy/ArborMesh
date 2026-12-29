@@ -3,6 +3,7 @@
 #include "OctreeNeighbors.cuh"
 #include "OcTreeVtuWriter.hpp"
 #include "PartitionOps.hpp"
+#include "FieldRefinement.cuh"
 #include <thrust/copy.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
@@ -23,6 +24,49 @@ using gpu::check;
 using Clock=std::chrono::steady_clock;
 constexpr unsigned threads=256;
 unsigned blocks(unsigned n) {return (n-1)/threads+1;}
+
+// One block per root. A bounded pilot samples at most 4x4x4 boxes.
+// Probe costs influence ownership only, never the split or CUT decisions.
+__global__ void predictWork(GridGeometry grid,const MortonCode* roots,unsigned n,
+                            surface::LbvhView wall,feature::SizeFieldView field,
+                            unsigned level,unsigned* weights) {
+    const unsigned pilot=min(3u,level);
+    const auto samples=1u<<(3*(pilot-1));
+    const unsigned i=threadIdx.x;
+    for (unsigned r=blockIdx.x;r<n;r+=gridDim.x) {
+        unsigned cost=0;
+        if (i<samples) {
+            const auto code=roots[r]|(MortonCode(i)<<(3*(grid.unitLevel-pilot)));
+            const auto box=cellBox(grid,code,pilot);
+            bool cut=false;
+            double length=longestEdge(grid,code,pilot);
+            double target=0;
+            if (field.nodeMin) {
+                const double center[]={(box.lo[0]+box.hi[0])*.5,(box.lo[1]+box.hi[1])*.5,
+                                       (box.lo[2]+box.hi[2])*.5};
+                target=fmin(field.onSurfaceInBox(box,cut),field.at(center));
+            } else cut=surface::boxIntersectsSurface(wall,box);
+            cost=cut;
+            if (cut || field.nodeMin) {
+                unsigned descendants=1;
+                for (unsigned k=pilot;k<min(pilot+3,level) && length>target;++k) {
+                    cost+=descendants;
+                    descendants*=cut ? 4 : 8;
+                    length*=.5;
+                }
+            }
+        }
+        __shared__ unsigned sums[64];
+        sums[i]=cost;
+        __syncthreads();
+        for (int stride=32;stride;stride/=2) {
+            if (i<unsigned(stride)) sums[i]+=sums[i+stride];
+            __syncthreads();
+        }
+        if (!i) weights[r]=1+sums[0];
+        __syncthreads();
+    }
+}
 
 struct RestoreDevice {
     int previous;
@@ -125,6 +169,7 @@ struct Channel {
 struct Part {
     OcTreeData tree;
     surface::SurfaceData geometry;
+    std::optional<feature::SizeField> sizing;
     std::map<unsigned,Channel> to;
     gpu::DeviceArray<HaloLeaf3D> border,ghosts;
     gpu::DeviceArray<unsigned> bits;
@@ -221,7 +266,14 @@ MultiGpuIbm3D::~MultiGpuIbm3D()=default;
 
 MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
                      const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
-                     PeriodicAxes axes,bool forceStaging,bool redistribute) {
+                     PeriodicAxes axes,bool forceStaging,bool redistribute)
+    :MultiGpuIbm3D(devices,domain,spacing,surface,level,seeds,axes,
+                   MultiGpuIbmOptions{forceStaging,redistribute}) {}
+
+MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
+                     const mesh::Geometry& surface,Level level,std::span<const mesh::Vec3d> seeds,
+                     PeriodicAxes axes,const MultiGpuIbmOptions& options) {
+    const bool forceStaging=options.forceStaging;
     const std::set<int> unique(devices.begin(),devices.end());
     if (devices.size()<2 || devices.size()>UINT32_MAX || unique.size()!=devices.size() || *unique.begin()<0)
         throw std::invalid_argument("at least two distinct device ordinals required");
@@ -249,6 +301,31 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     s.workers=std::make_unique<Workers>(ranks);
     for (auto& part:s.parts) part=std::make_unique<Part>();
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
+    s.run(stats.geometry,[&](unsigned,Part& p) {
+        p.geometry.build(surface,{},bool(options.sizing));
+        if (options.sizing) {
+            const double h=g.maxRootSize();
+            p.sizing.emplace(p.geometry,std::ldexp(h,1-int(level)),h,*options.sizing);
+        }
+    });
+    if (options.predict && level>1) {
+        const auto begin=Clock::now();
+        std::vector<unsigned> weights(plan.codes.size());
+        s.run(stats.prediction,[&](unsigned r,Part& p) {
+            const auto start=plan.first[r],n=plan.first[r+1]-start;
+            p.tree.codes_.upload(plan.codes.data()+start,n);
+            p.bits.resizeDiscard(n);
+            predictWork<<<std::min(n,65535u),64>>>(g,p.tree.codes_.data(),n,p.geometry.view(),
+                p.sizing ? p.sizing->view() : feature::SizeFieldView{},level,p.bits.data());
+            check(cudaGetLastError(),"predict root workload");
+            check(cudaMemcpy(weights.data()+start,p.bits.data(),n*sizeof(unsigned),cudaMemcpyDeviceToHost),
+                  "read pilot workload");
+        });
+        const auto forecast=partition::rebalance(plan,g,weights);
+        stats.predictedBefore=forecast.before;
+        stats.predictedAfter=forecast.after;
+        stats.prediction=std::chrono::duration<double>(Clock::now()-begin).count();
+    }
     s.run(stats.roots,[&](unsigned r,Part& p) {
         auto& t=p.tree;
         t.grid_=g;
@@ -261,15 +338,31 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         t.flags_.fillBytes(0);
         t.state_.resizeDiscard(n);
     });
-    s.run(stats.geometry,[&](unsigned,Part& p) {p.geometry.build(surface,{},false);});
+    auto fitField=[&](Part& p,bool firstRound) {
+        auto& t=p.tree;
+        t.state_.fillBytes(1);
+        while (const unsigned count=t.collectFront()) {
+            t.split_.resizeDiscard(t.leafCount());
+            t.split_.fillBytes(0);
+            applySizeFieldFront<<<blocks(count),threads>>>(p.sizing->view(),t.deviceView(),
+                    t.front_.data(),count,level,firstRound,t.flags_.data(),t.split_.data());
+            check(cudaGetLastError(),"refine local size front");
+            if (!t.splitMarked(t.split_.data(),nullptr)) break;
+            firstRound=false;
+        }
+        t.clearFlags(LeafFresh|LeafPending);
+    };
     s.run(stats.refine,[&](unsigned,Part& p) {
-        p.tree.refineToSurface(p.geometry,level);
-        p.geometry={};
+        if (p.sizing) fitField(p,true);
+        else {
+            p.tree.refineToSurface(p.geometry,level);
+            p.geometry={};
+        }
     });
 
     for (const auto& p:s.parts) stats.maxBefore=std::max(stats.maxBefore,unsigned(p->tree.leafCount()));
     stats.maxAfter=stats.maxBefore;
-    if (redistribute) {
+    if (options.rebalance) {
         const auto before=Clock::now();
         std::vector<unsigned> weights(plan.codes.size());
         s.run(stats.repartition,[&](unsigned r,Part& p) {
@@ -423,6 +516,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             unpack<<<blocks(t.count),threads>>>(t.count,p.bits.data(),split.data());
             check(cudaGetLastError(),"expand partition split mask");
             p.splits=p.tree.splitLeaves(split.data());
+            if (p.splits && p.sizing) fitField(p,false);
         });
         if (std::none_of(s.parts.begin(),s.parts.end(),[](const auto& p){return p->splits!=0;})) break;
     }
@@ -431,6 +525,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     std::vector<partition::Border> borders(ranks);
     s.run(stats.adjacency,[&](unsigned r,Part& p) {
         p.to.clear();
+        p.sizing.reset();
+        p.geometry={};
         p.ghosts.reset();
         p.tree.clearFlags(LeafFresh|LeafPending);
         LocalPartition::finishSetup(p.tree);

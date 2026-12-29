@@ -51,7 +51,7 @@ __global__ void consume(PartitionView3D v,unsigned* errors) {
 }
 
 void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double dz,bool inner,bool weighted=false,
-            unsigned level=5,double half=0) {
+            unsigned level=5,double half=0,bool predict=false,bool sized=false) {
     Domain domain{{-2,-1.5,-1},{2,1.5,1}};
     const unsigned ranks=devices.size();
     mesh::Vec3d spacing{1.,1.5,mesh::rootSpacing(2.,std::max(2u,(ranks+7)/8))};
@@ -67,14 +67,26 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
         seeds[0]={-1.4,-1.4,-.9};
     }
     GridGeometry grid;
+    MultiGpuIbmOptions policy{staged,weighted,predict};
+    if (sized) {
+        policy.sizing.emplace();
+        policy.sizing->gradation=1.4;
+        policy.sizing->stableContacts=true;
+    }
     OcTreeHostData reference;
     std::vector<mesh3d::FacePatch3D> patches;
     gpu::check(cudaSetDevice(0),"select reference device");
     {
         surface::SurfaceData wall(geom);
         OcTreeData t(domain,spacing,axes);
-        t.refineToSurface(wall,level);
-        t.balance();
+        if (sized) {
+            const double bulk=t.grid().maxRootSize();
+            feature::SizeField field(wall,std::ldexp(bulk,1-int(level)),bulk,*policy.sizing);
+            t.refineToSizeField(wall,field,level);
+        } else {
+            t.refineToSurface(wall,level);
+            t.balance();
+        }
         t.classifyZonesFromSeeds(seeds);
         mesh::checkBackground(t.deviceView());
         grid=t.grid();
@@ -83,7 +95,7 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
         const auto v=table.build(t.deviceView());
         patches=read(v.patches,v.count);
     }
-    MultiGpuIbm3D result(devices,domain,spacing,geom,level,seeds,axes,staged,weighted);
+    MultiGpuIbm3D result(devices,domain,spacing,geom,level,seeds,axes,policy);
     int active=-1;
     gpu::check(cudaGetDevice(&active),"check restored CUDA device");
     require(active==0 && result.rankCount()==ranks,"device mismatch");
@@ -92,7 +104,8 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
     require(stats.waveBytes==stats.peerBytes+stats.stagedBytes,"missing communication counts");
     require(stats.maxAfter<=stats.maxBefore && stats.migrationPeerBytes+stats.migrationStagedBytes==
             stats.migratedLeaves*10 && (!staged || !stats.migrationPeerBytes),"invalid migration totals");
-    if (weighted && ranks==2) require(stats.migratedLeaves>0,"unexercised migration");
+    if (weighted && ranks==2 && !predict) require(stats.migratedLeaves>0,"unexercised migration");
+    if (predict) require(stats.predictedBefore && stats.predictedAfter<=stats.predictedBefore,"pilot");
     std::vector<PartitionView3D> views(ranks);
     std::vector<std::vector<InterfaceFace3D>> faces(ranks);
     std::vector<std::vector<HaloLeaf3D>> ghosts(ranks);
@@ -162,7 +175,7 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
     std::cout<<"axes="<<unsigned(axes)<<" host="<<staged<<" dz="<<dz<<" inner="<<inner
              <<" leaves="<<reference.codes.size()<<" ranks="<<ranks<<" patches="<<pairCount
              <<" waves="<<stats.waves<<" halo_bytes="<<stats.waveBytes
-             <<" migrated="<<stats.migratedLeaves<<'\n';
+             <<" migrated="<<stats.migratedLeaves<<" predict="<<predict<<" sized="<<sized<<'\n';
 }
 }
 
@@ -190,6 +203,9 @@ int main(int argc,char** argv) {
         verify(devices,PeriodicAxes::All,true,0.,true);
         verify(devices,PeriodicAxes::None,false,0.,false,true);
         verify(devices,PeriodicAxes::All,true,-.41,false,true);
-        std::cout<<"19 same-mesh comparisons passed\n";
+        verify(devices,PeriodicAxes::X|PeriodicAxes::Z,false,-.41,false,true,5,0,true,false);
+        verify(devices,PeriodicAxes::None,true,0.,false,false,5,0,true,true);
+        verify(devices,PeriodicAxes::All,false,-.41,false,true,5,0,true,true);
+        std::cout<<"22 same-mesh comparisons passed\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

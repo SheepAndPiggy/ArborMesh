@@ -69,11 +69,14 @@ struct Options {
     unsigned repeat=0;
     std::vector<mesh::Vec3d> seeds;
     unsigned axes=0;
-    bool stage=false,rebalance=false,inlineVtu=false;
+    bool inlineVtu=false;
+    octree::MultiGpuIbmOptions policy;
 };
 
 Options parse(int argc,char** argv) {
     Options o;
+    bool fieldParameter=false,featureSize=false;
+    feature::SizeFieldOptions field;
     int i=0;
     auto next=[&]() -> std::string_view {
         if (++i==argc) throw std::invalid_argument("missing option value");
@@ -110,8 +113,15 @@ Options parse(int argc,char** argv) {
         }
         else if (key=="--seed") point(o.seeds.emplace_back());
         else if (key=="--out") o.out=next();
-        else if (key=="--host-staging") o.stage=true;
-        else if (key=="--rebalance") o.rebalance=true;
+        else if (key=="--host-staging") o.policy.forceStaging=true;
+        else if (key=="--rebalance") o.policy.rebalance=true;
+        else if (key=="--predict-load") o.policy.predict=true;
+        else if (key=="--feature-size") featureSize=true;
+        else if (key=="--gradation") {fieldParameter=true; number(field.gradation);}
+        else if (key=="--sharp-angle") {fieldParameter=true; number(field.sharpAngleDegrees);}
+        else if (key=="--circle-points") {fieldParameter=true; number(field.pointsPerCircle);}
+        else if (key=="--gap-layers") {fieldParameter=true; number(field.layersPerGap);}
+        else if (key=="--stable-contacts") {fieldParameter=true;field.stableContacts=true;}
         else if (key=="--inline-vtu") o.inlineVtu=true;
         else if (key=="--periodic") {
             for (auto c:next()) {
@@ -121,7 +131,10 @@ Options parse(int argc,char** argv) {
         } else throw std::invalid_argument("unknown option "+std::string(key));
     }
     if (o.devices.empty() || o.surface.empty() || !o.level || o.level>22 || o.seeds.empty() ||
-        ((o.stage || o.rebalance) && o.devices.size()==1)) throw std::invalid_argument("invalid static IBM options, see --help");
+        ((o.policy.forceStaging || o.policy.rebalance || o.policy.predict) && o.devices.size()==1))
+        throw std::invalid_argument("invalid static IBM options, see --help");
+    if (fieldParameter && !featureSize) throw std::invalid_argument("size parameters require --feature-size");
+    if (featureSize) o.policy.sizing=field;
     if (!o.out.empty() && std::filesystem::exists(o.out))
         throw std::invalid_argument("use a new output directory");
     if (o.repeat && !o.out.empty()) throw std::invalid_argument("--repeat is for timing without file output");
@@ -142,7 +155,7 @@ void run(const Options& o) {
     double write=0;
     std::uint64_t count=0;
     if (o.devices.size()>1) {
-        octree::MultiGpuIbm3D result(o.devices,o.domain,size,surface.geometry(),o.level,o.seeds,axes,o.stage,o.rebalance);
+        octree::MultiGpuIbm3D result(o.devices,o.domain,size,surface.geometry(),o.level,o.seeds,axes,o.policy);
         s=result.stats();
         for (unsigned r=0;r<result.rankCount();++r) {
             auto v=result.view(r);
@@ -162,15 +175,21 @@ void run(const Options& o) {
         auto before=Clock::now();
         {
             surface::SurfaceData geometry;
-            geometry.build(surface.geometry(),{},false);
+            geometry.build(surface.geometry(),{},bool(o.policy.sizing));
+            std::optional<feature::SizeField> field;
+            if (o.policy.sizing) {
+                const double h=tree.grid().maxRootSize();
+                field.emplace(geometry,std::ldexp(h,1-int(o.level)),h,*o.policy.sizing);
+            }
             gpu::check(cudaDeviceSynchronize(),"finish reference LBVH");
             s.geometry=elapsed(before);
             before=Clock::now();
-            tree.refineToSurface(geometry,o.level);
+            if (field) tree.refineToSizeField(geometry,*field,o.level);
+            else tree.refineToSurface(geometry,o.level);
         }
         s.refine=elapsed(before);
         before=Clock::now();
-        tree.balance();
+        if (!o.policy.sizing) tree.balance();
         s.balance=elapsed(before);
         before=Clock::now();
         tree.classifyZonesFromSeeds(o.seeds);
@@ -192,6 +211,8 @@ void run(const Options& o) {
              <<" refine_s="<<s.refine<<" balance_s="<<s.balance<<" adjacency_s="<<s.adjacency
              <<" classification_s="<<s.classification<<" exchange_s="<<s.exchange
              <<" host_merge_s="<<s.merge
+             <<" prediction_s="<<s.prediction<<" predicted_before="<<s.predictedBefore
+             <<" predicted_after="<<s.predictedAfter
              <<" waves="<<s.waves<<" halo_bytes="<<s.waveBytes<<" interface_host_bytes="<<s.hostInterfaceBytes
              <<" repartition_s="<<s.repartition<<" max_refined_before="<<s.maxBefore
              <<" max_refined_after="<<s.maxAfter<<" migrated_leaves="<<s.migratedLeaves
@@ -209,7 +230,8 @@ void run(const Options& o) {
 int main(int argc,char** argv) {
     try {
         if (argc==2 && std::string_view(argv[1])=="--help") {
-            std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] [--rebalance] | --device i) --surface file\n"
+            std::cout<<"arbormesh_multi3d (--devices i j [k ...] [--host-staging] [--predict-load] [--rebalance] | --device i) --surface file\n"
+                       "  [--feature-size [--gradation g] [--circle-points n] [--gap-layers n] [--sharp-angle d] [--stable-contacts]]\n"
                        "  --domain xmin ymin zmin xmax ymax zmax --root-count nx ny nz --level L\n"
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
                        "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
