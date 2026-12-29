@@ -399,6 +399,14 @@ python3 -B examples/flexible_wings.py periodic-wings --modes
 
 发现负体积、方向翻转、局部折叠、退化、未能确认有效的 HEX8，或低于指定阈值时，命令返回非零。用 `first_bad` 定位首个问题单元，`worst_scaled` 定位归一化 Jacobian 最小的单元，编号从 0 开始。查看 `max_stretch` 判断薄层拉伸程度。`sampled_high_order` 是仅做采样检查的高阶单元数。这项检查不能排除不同单元相互穿透。详见[质量指标和检查范围](docs/volume-quality.md)。
 
+还可以检查共形面及 HEX8 一对四连接。
+
+```bash
+./build/arbormesh3d --check-volume examples/near-wall.vtu --check-interfaces
+```
+
+示例应显示 `conformal_pairs=48`、`unpaired_faces=60` 和 `invalid_interfaces=0`。未配对面包含正常外露面，仍需结合物面和 Top 确认范围。若报告无效连接，请检查 `first_interface_cell` 及其面号 `first_interface_side`。
+
 ## 三维静态 OverSet
 
 每个物体都需要三份输入。示例的 [wall.vtu](examples/wall.vtu) 是真实物面，[near-wall.vtu](examples/near-wall.vtu) 包含 26 个近壁六面体，[top.vtu](examples/top.vtu) 是近壁层的外壳。Top 必须显式提供。物面和 Top 可用 STL 或表面 VTU，近壁体网格支持 VTU 的 HEX8、HEX27、TET4 和 TET10。三份文件均支持[三维 IBM](#三维-ibm)列出的 VTU 输入格式。

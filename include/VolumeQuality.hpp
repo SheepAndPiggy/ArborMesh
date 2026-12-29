@@ -14,4 +14,14 @@ struct VolumeQuality {
 };
 
 VolumeQuality inspectVolume(const Volume& mesh,double minScaledJacobian=0.);
+
+// Unpaired faces include exterior boundaries. Detect conformal pairs and
+// four-way bilinear HEX8 subdivisions from geometry alone.
+struct VolumeFaceQuality {
+    std::size_t conformal=0,fans=0,unpaired=0,invalid=0;
+    unsigned firstCell=UINT32_MAX;
+    int firstSide=-1;
+};
+
+VolumeFaceQuality inspectVolumeFaces(const Volume& mesh);
 } // namespace overset

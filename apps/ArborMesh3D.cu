@@ -208,7 +208,7 @@ struct Options {
     std::fprintf(
         status == 0 ? stdout : stderr,
         "usage: %s --check-surface file.stl|file.vtu [--require-closed] [--resolve-quad-diagonals]\n"
-        "   or: %s --check-volume volume.vtu [--min-scaled-jacobian value]\n"
+        "   or: %s --check-volume volume.vtu [--min-scaled-jacobian value] [--check-interfaces]\n"
         "   or: %s ( --stl <surface.stl> | --surface <surface.vtu> ) --level <L>\n"
         "          [--near-wall volume.vtu --near-wall-top top.vtu] (Full OverSet only)\n"
         "          or replace surface inputs with repeated --overset-block wall volume top\n"
@@ -1136,16 +1136,21 @@ int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::string(argv[1]) == "--help") usage(argv[0], 0);
         if (argc>=2 && std::string(argv[1])=="--check-volume") {
-            if (argc!=3 && (argc!=5 || std::string(argv[3])!="--min-scaled-jacobian")) usage(argv[0]);
+            if (argc<3) usage(argv[0]);
+            bool interfaces=false;
             double threshold=0;
-            if (argc==5) {
+            for (int i=3;i<argc;++i) {
+                const std::string flag=argv[i];
+                if (flag=="--check-interfaces") {interfaces=true; continue;}
+                if (flag!="--min-scaled-jacobian" || i+1==argc) usage(argv[0]);
                 std::size_t used=0;
-                const std::string token=argv[4];
+                const std::string token=argv[++i];
                 threshold=std::stod(token,&used);
                 if (used!=token.size() || !(threshold>=0 && threshold<=1))
                     throw std::invalid_argument("min scaled Jacobian must be in [0,1]");
             }
-            const auto q=overset::inspectVolume(overset::readVolume(argv[2]),threshold);
+            const auto volume=overset::readVolume(argv[2]);
+            const auto q=overset::inspectVolume(volume,threshold);
             std::cout<<std::setprecision(17)<<"cells="<<q.cells<<" negative_volume="<<q.negativeVolume
                      <<" flipped="<<q.flipped<<" folded="<<q.folded<<" degenerate="<<q.degenerate
                      <<" unresolved="<<q.unresolved<<" sampled_high_order="<<q.sampledHighOrder
@@ -1154,6 +1159,15 @@ int main(int argc, char** argv) {
                      <<" min_scaled_jacobian="<<q.minScaledJacobian<<" worst_scaled="<<q.worstScaled
                      <<" max_stretch="<<q.maxStretch<<'\n';
             if (!q.valid()) std::cout<<"first_bad="<<q.firstBad<<'\n';
+            if (interfaces) {
+                const auto f=overset::inspectVolumeFaces(volume);
+                std::cout<<"conformal_pairs="<<f.conformal<<" hex8_fans="<<f.fans
+                         <<" unpaired_faces="<<f.unpaired<<" invalid_interfaces="<<f.invalid<<'\n';
+                if (f.invalid) {
+                    std::cout<<"first_interface_cell="<<f.firstCell<<" first_interface_side="<<f.firstSide<<'\n';
+                    return 1;
+                }
+            }
             return q.valid() ? 0 : 1;
         }
         if (argc>=2 && std::string(argv[1])=="--check-surface") {
