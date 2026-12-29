@@ -57,7 +57,7 @@ struct DSU {
 
 using Pair=std::tuple<unsigned,unsigned,unsigned>;
 void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
-            bool uniform=false,bool weighted=false) {
+            bool uniform=false,bool weighted=false,const RootWindow3D* window=nullptr,bool exterior=false) {
     GridGeometry g;
     g.periodic=PeriodicAxes(axes);
     g.unitLevel=4;
@@ -71,7 +71,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
         g.unitCount[a]=shape[a]*8;
         size*=g.unitCount[a];
     }
-    auto roots=divide(g,ranks);
+    auto roots=divide(g,ranks,window,exterior);
     std::vector<Forest> trees(ranks);
     std::vector<unsigned> weights;
     for (auto code:roots.codes) {
@@ -140,6 +140,16 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
         for (int y=0;y<int(g.unitCount[1]);++y)
         for (int x=0;x<int(g.unitCount[0]);++x) {
             const unsigned i=raster[slot(x,y,z)];
+            if (window) {
+                const unsigned root[]={unsigned(x)/8,unsigned(y)/8,unsigned(z)/8};
+                bool inside=true;
+                for (unsigned d=0;d<3;++d)
+                    inside &= root[d]>=window->begin[d] && root[d]<window->end[d];
+                if (inside==exterior) {
+                    check(i==UINT32_MAX,"gap in the Morton sequence was filled");
+                    continue;
+                }
+            }
             check(i!=UINT32_MAX,"gap");
             for (int dz=-1;dz<=1;++dz)
             for (int dy=-1;dy<=1;++dy)
@@ -156,6 +166,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
                 }
                 if (outside) continue;
                 auto j=raster[slot(p[0],p[1],p[2])];
+                if (j==UINT32_MAX) continue;
                 if ((dist==1 && levels[j]+1<levels[i]) ||
                     (cut[i] && !cut[j] && levels[j]<levels[i])) expected[j]=1;
                 if (dist!=1) continue;
@@ -269,6 +280,12 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
 int main() {
     try {
         unsigned cases=0;
+        const RootWindow3D window{{1,1,1},{3,3,3}};
+        for (unsigned ranks:{2,3,4}) for (unsigned axes=0;axes<8;++axes)
+            for (bool exterior:{false,true}) {
+                verify(ranks,axes,4,4,4,false,true,&window,exterior);
+                ++cases;
+            }
         for (unsigned ranks:{2,3,4,5,8,12}) {
             for (unsigned axes=0;axes<8;++axes) {
                 verify(ranks,axes,3,2,2); ++cases;

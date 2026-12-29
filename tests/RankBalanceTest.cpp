@@ -70,6 +70,22 @@ int main() {
         auto grid=lattice(8);
         grid.upper[0]=8; grid.upper[1]=grid.upper[2]=1;
         const auto plan=divide(grid,4);
+        for (const auto window:{RootWindow3D{{0,0,0},{9,1,1}},RootWindow3D{{1,0,0},{1,1,1}},
+                               RootWindow3D{{5,0,0},{4,1,1}}}) {
+            bool invalid=false;
+            try {divide(grid,2,&window);}
+            catch (const std::invalid_argument&) {invalid=true;}
+            check(invalid,"invalid root window accepted");
+        }
+        const RootWindow3D band{{2,0,0},{5,1,1}};
+        const auto clipped=divide(grid,1,&band);
+        check(clipped.codes.size()==3 && clipped.peers[0].empty(),"local window ownership");
+        const auto outer=divide(grid,2,&band,true);
+        check(outer.codes.size()==5 && !outer.ranges[1].owns(plan.codes[4]),"window gap is owned");
+        bool gap=false;
+        try {owner(outer.ranges,plan.codes[3]);}
+        catch (const std::out_of_range&) {gap=true;}
+        check(gap,"found a peer in the other region");
         mesh::Geometry wall;
         wall.positions={{1,.1,.1},{1,.7,.1},{1,.3,.9},{4,.1,.1},{4,.7,.1},{4,.3,.9}};
         wall.triangles={{0,1,2},{3,4,5}};

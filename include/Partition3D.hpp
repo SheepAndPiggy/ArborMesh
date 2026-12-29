@@ -1,7 +1,13 @@
 #pragma once
 #include "OcTreeData.hpp"
+#include <array>
 
 namespace octree {
+
+// Half-open root indices in the original lattice, independent of ownership.
+struct RootWindow3D {
+    std::array<unsigned,3> begin,end;
+};
 
 // Spatial keys are stable only within a fixed GridGeometry. A global array
 // index is dense for this layout and can change after any split or merge.

@@ -69,7 +69,8 @@ void discover(Roots& plan,const GridGeometry& g) {
     plan.ranges.clear();
     plan.peers.resize(ranks);
     for (unsigned r=0;r<ranks;++r) {
-        plan.ranges.push_back({codes[plan.first[r]],lastDescendant(g,codes[plan.first[r+1]-1],kBaseLevel)});
+        plan.ranges.push_back({codes[plan.first[r]],lastDescendant(g,codes[plan.first[r+1]-1],kBaseLevel),
+                               plan.region});
     }
     // Rectangular domains can have holes in the Morton sequence. Discover
     // the actual face and edge partners, including wrapped nonconsecutive ranks.
@@ -87,7 +88,7 @@ void discover(Roots& plan,const GridGeometry& g) {
                     p[b]=edge<0 ? u[b]-1 : edge>0 ? u[b]+h : u[b];
                     if (!g.wrapIndex(p[b],g.unitCount[b],b)) continue;
                     const auto key=morton::encode(p[0],p[1],p[2]);
-                    if (!plan.ranges[r].owns(key)) partners.insert(owner(plan.ranges,key));
+                    if (matches(plan.ranges[r],key,true)) partners.insert(owner(plan.ranges,key));
                 }
             }
         }
@@ -98,7 +99,7 @@ void discover(Roots& plan,const GridGeometry& g) {
 }
 } // namespace
 
-Roots divide(const GridGeometry& g,unsigned ranks) {
+Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,bool exterior) {
     if (g.overset || !g.unitLevel || g.unitLevel>morton::kBitsPerAxis+1)
         throw std::invalid_argument("multi-device partition requires an IBM lattice");
     const auto h=unitsPerRoot(g);
@@ -109,14 +110,35 @@ Roots divide(const GridGeometry& g,unsigned ranks) {
             throw std::invalid_argument("inconsistent partition lattice");
         total*=g.rootCount[a];
     }
-    if (ranks<2 || total<ranks || total>UINT32_MAX)
-        throw std::invalid_argument("multi-device partition requires at least one root per device and 32-bit root indices");
     Roots plan;
+    unsigned lo[3]={},hi[3]={g.unitCount[0],g.unitCount[1],g.unitCount[2]};
+    if (window) {
+        std::uint64_t volume=1;
+        unsigned start[3],last[3];
+        for (unsigned a=0;a<3;++a) {
+            if (window->end[a]>g.rootCount[a] || window->begin[a]>=window->end[a])
+                throw std::invalid_argument("invalid root window");
+            volume*=window->end[a]-window->begin[a];
+            start[a]=window->begin[a]*h;
+            last[a]=window->end[a]*h-1;
+            if (!exterior) {
+                lo[a]=start[a];
+                hi[a]=last[a]+1;
+            }
+        }
+        plan.region={morton::encode(start[0],start[1],start[2]),
+                     morton::encode(last[0],last[1],last[2]),exterior};
+        total=exterior ? total-volume : volume;
+    }
+    if (!ranks || (!window && ranks<2) || total<ranks || total>UINT32_MAX)
+        throw std::invalid_argument("partition requires at least one root per device and 32-bit root indices");
     plan.codes.reserve(total);
-    for (unsigned z=0;z<g.unitCount[2];z+=h)
-        for (unsigned y=0;y<g.unitCount[1];y+=h)
-            for (unsigned x=0;x<g.unitCount[0];x+=h)
-                plan.codes.push_back(morton::encode(x,y,z));
+    for (unsigned z=lo[2];z<hi[2];z+=h)
+        for (unsigned y=lo[1];y<hi[1];y+=h)
+            for (unsigned x=lo[0];x<hi[0];x+=h) {
+                const auto code=morton::encode(x,y,z);
+                if (!exterior || plan.region.contains(code)) plan.codes.push_back(code);
+            }
     auto& codes=plan.codes;
     std::sort(codes.begin(),codes.end());
     for (std::uint64_t i=0;i<=ranks;++i) plan.first.push_back(unsigned(total*i/ranks));
@@ -238,7 +260,7 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
             const auto h=cellUnits(grid,x.level);
             for (unsigned d=0;d<6;++d) {
                 const auto p=probe(grid,u,h,d);
-                if (p==UINT64_MAX || ranges[r].owns(p)) continue;
+                if (!matches(ranges[r],p,true)) continue;
                 const auto peer=owner(ranges,p);
                 const auto& b=border[peer];
                 auto lookup=[&](MortonCode key) {

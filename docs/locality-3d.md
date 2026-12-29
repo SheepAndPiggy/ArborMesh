@@ -30,3 +30,11 @@ python3 tests/locality_3d.py before4 --summary > before4.csv
 | 101,802,464 | 45,200,590 | 792,092,128 | 142.95 | 6.46 | 13.73 | 124.07 | 86.15 | 304.06 |
 
 assembled 只计平衡前拼接新旧子树的总长度，这一步计入 refine。balance_visits 是每轮参加平衡的本地叶数量之和，同一叶可以多次计入，不含远端副本。classified 是执行连通域分类的叶数，此处等于总叶数。CSV 的时间列以秒为单位。peak、live、calls 按逻辑卡号以竖线隔开，分别为从构造起显式 CUDA 分配峰值字节、帧末存活字节和累计分配次数。它们不含驱动与 CUDA 上下文。rss_kib 是进程历史峰值。
+
+## 在原晶格中选择区域
+
+[p4est 的并行平衡与幽灵层](https://p4est.github.io/papers/BursteddeWilcoxGhattas11.pdf)和[局部平衡影响范围分析](https://p4est.github.io/papers/IsaacBursteddeGhattas12.pdf)区分了内部工作与边界约束。[AMReX 的 BoxArray 与分布式存储](https://amrex-codes.github.io/amrex/docs_html/Basics.html)给出了分块管理的实例。这里保留 ArborMesh 的全局整数坐标、闭盒几何判定、面 2:1 和 CUT 棱约束。一般八叉树的面平衡结论不能直接用来省略 CUT 棱检查。
+
+RootWindow3D 的两端为三轴根下标，含下界，不含上界。窗口和补集分别按原 Morton 顺序划分。在单个分区首尾之间可能夹有属于另一部分的完整子树。定位、请求、真实跨卡邻居发现、界面压缩和反查必须同时验证区间与三轴坐标。活动区只枚举窗口内的根。两部分不能在缺少分界约束与连通性验证时直接拼成整张网格。
+
+独立单位栅格穷举了 2、3、4 个分区、8 种周期轴组合、窗口与补集共 48 组算例，检查拆分掩码、标签、邻居、逆向索引、周期平移和粗细面。加上原有用例共 216 组。全域四卡 34 项对照通过。相同命令下约千万和亿级更新中位数为 78.45 和 308.51 ms，原基线为 77.59 和 304.06 ms。当前只建立区域正确性，尚不能由这组试验推断加速。

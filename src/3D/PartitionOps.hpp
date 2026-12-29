@@ -4,9 +4,28 @@
 
 namespace octree::partition {
 
+// Morton order interleaves the window and its complement. Test each
+// coordinate without decoding or moving the origin of the lattice.
+struct Region {
+    MortonCode lo=0,hi=UINT64_MAX;
+    bool exterior=false;
+    OCTREE_HD bool contains(MortonCode key) const {
+        if (hi==UINT64_MAX) return true;
+        bool inside=true;
+        for (int d=0;d<3;++d) {
+            const auto mask=0x1249249249249249ull<<d;
+            inside &= (lo&mask)<=(key&mask) && (key&mask)<=(hi&mask);
+        }
+        return inside!=exterior;
+    }
+};
+
 struct Range {
     MortonCode first,last;
-    OCTREE_HD bool owns(MortonCode key) const {return first<=key && key<=last;}
+    Region region{};
+    OCTREE_HD bool owns(MortonCode key) const {
+        return first<=key && key<=last && region.contains(key);
+    }
 };
 
 struct Roots {
@@ -14,8 +33,9 @@ struct Roots {
     std::vector<unsigned> first;
     std::vector<Range> ranges;
     std::vector<std::vector<unsigned>> peers;
+    Region region{};
 };
-Roots divide(const GridGeometry& grid,unsigned ranks);
+Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=nullptr,bool exterior=false);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
 // Closed old/new bounds of changed triangles. For nonlocal sizing, pass
 // the field's full support radius to expand both complete surface bounds.
@@ -55,7 +75,7 @@ OCTREE_HD MortonCode edgeProbe(const GridGeometry& g,const unsigned u[3],unsigne
 }
 
 OCTREE_HD bool matches(Range range,MortonCode p,bool outside) {
-    return p!=UINT64_MAX && range.owns(p)!=outside;
+    return p!=UINT64_MAX && ((range.first<=p && p<=range.last)!=outside) && range.region.contains(p);
 }
 OCTREE_HD bool exportLeaf(OcTreeDeviceView t,Range range,unsigned i,bool outside=false) {
     unsigned u[3];
