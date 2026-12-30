@@ -410,6 +410,24 @@ python3 -B examples/flexible_wings.py periodic-wings --modes
 
 新增接口的耗时、显存、逐帧核对与复现命令见[三维网格接入验证](docs/mesh-access-validation-3d.md)，包括共享采样、有限线段可见性、外部加密与材料点映射。
 
+## 多节点静态三维 IBM（实验）
+
+需要 CUDA、MPI 和各节点都能访问的程序与结果目录。启用可选程序后，每个进程使用一张不同的 GPU。先通过集群调度器或节点环境分配空闲卡。每个进程单独可见一张卡时，直接使用该卡。同一台机器的进程共享一个可见列表时，按本机进程顺序选卡。
+
+以下示例使用两台机器，每台两张已分配的卡。`nodeA` 和 `nodeB` 换成实际主机名。启动参数采用 Open MPI 的写法。
+
+```bash
+cmake -S . -B build-mpi -DCMAKE_BUILD_TYPE=Release -DARBORMESH_ENABLE_MPI=ON
+cmake --build build-mpi -j 2 --target arbormesh_mpi3d
+mkdir -p results
+mpirun --host nodeA:2,nodeB:2 -np 4 ./build-mpi/arbormesh_mpi3d \
+  --surface examples/wall.vtu --domain -1.5 -1.5 -1.5 1.5 1.5 1.5 \
+  --root-count 4 4 4 --level 6 --seed -1.4 -1.4 -.9 --periodic xz \
+  --out results/distributed --inline-vtu
+```
+
+在 ParaView 打开 `results/distributed/mesh.pvtu`，保留目录中的全部 `partN.vtu`。输出目录必须尚不存在。可省略 `--out` 和 `--inline-vtu` 只生成网格并查看计时。至少提供一个流体种子，可重复使用 `--seed`。每个进程至少需要一个根单元。若各进程的 `owned` 差别大，可加 `--predict-load` 比较。该程序当前接收一个静止物面文件。运动、尺寸场和 Full OverSet 请使用对应的单机程序。
+
 ## 单机多 GPU 三维 IBM（实验）
 
 已在 2、3、4、6、8 张实体 GPU 上核对静态 IBM 网格。显式构建独立程序。先确认可用设备，使用 `--devices` 列出参与同一网格的两张或更多可见卡。下面示例需要四张空闲卡，设备编号按实际分配修改。

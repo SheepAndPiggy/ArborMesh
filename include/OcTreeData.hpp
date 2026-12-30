@@ -23,6 +23,7 @@ struct SizeFieldView;
 }
 
 namespace octree {
+namespace partition { class IbmRank; }
 
 using MortonCode = std::uint64_t;
 using Level = std::uint8_t;
@@ -368,6 +369,7 @@ private:
     friend class AdaptiveLayout3D;
     friend class Refinement3D;
     friend class MultiGpuIbm3D;
+    friend class partition::IbmRank;
     struct LeafLimit {};
     BalanceStats refineLayerView(surface::LbvhView bvh, unsigned layers, Level fieldLimit = 0,
                                  unsigned limit = 0);

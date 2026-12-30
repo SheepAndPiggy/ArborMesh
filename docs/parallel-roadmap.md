@@ -19,7 +19,7 @@ OverSet 使用物面与近壁外壳 Top 分别确定流体和背景网格的保�
 1. 参考 [p4est 森林分区](https://doi.org/10.1137/100791634)、[分布式幽灵层](https://doi.org/10.1137/140970963)、[p8est 交换接口](https://raw.githubusercontent.com/cburstedde/p4est/master/src/p8est_ghost.h) 与 [AMReX 的 DistributionMapping 和 FillBoundary](https://amrex-codes.github.io/amrex/docs_html/Basics.html)。首版将排好序的完整根子树分配给各设备，复制输入几何和局部构建 LBVH。只交换相邻边界，迭代修复跨区粗细差。每卡先标记局部连通分量，全局只合并跨区分量与种子。根数不足或单根极热时，后续再细分分区粒度。
 2. 依据 [CUDA 多设备传输](https://docs.nvidia.com/cuda/archive/13.0.0/cuda-c-programming-guide/index.html#multi-device-system) 和 [访问能力查询](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__PEER.html) 做双向连通性实测。保留主机中转。记录实际 API 和流同步，禁止仅凭设备型号宣称走了直连。按根统计负载，先对比等根和带权分区。大规模交换再评估 [NCCL 点对点](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/p2p.html) 及 [CUDA-aware MPI](https://docs.open-mpi.org/en/main/tuning-apps/accelerators/cuda.html)。
 3. 拓扑版本随重新分区或叶集合改变。空间键为固定根晶格内的 Morton 码和层级，本帧全局序号为分区叶数前缀加本地序号。等层面用正向侧标识，粗细面用粗叶、对外方向和象限标识，保留周期方向与平移。先实现固定区间跨界运动和旧新映射，再验证迁移及变形。多体及 Full OverSet 单独比对供体，求解器维护场和物理通信。
-4. 单机验证稳定后再扩展到分布式几何、MPI 和分片文件。此时才评估节点间弱扩展，不将多作业吞吐作为单网格加速比。
+4. [MPI 静态三维 IBM](mpi-ibm-3d.md) 已完成跨节点平衡、分类和分片输出的初步对照。继续测量单网格强弱扩展、分区边界合并与几何副本开销。
 
 ## 测量协议
 

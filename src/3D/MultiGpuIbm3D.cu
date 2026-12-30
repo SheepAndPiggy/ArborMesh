@@ -12,6 +12,7 @@
 #include "MovingContacts.cuh"
 #include "WorkerScratch.cuh"
 #include "FamilyLinks.hpp"
+#include "IbmRank.hpp"
 #include <thrust/scan.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
@@ -308,6 +309,29 @@ struct Channel {
     std::vector<HaloLeaf3D> staging;
 };
 
+void indexPartition(OcTreeDeviceView t,Range rank,gpu::DeviceArray<unsigned>& bits,
+                    gpu::DeviceArray<unsigned>& labels) {
+    bits.resizeDiscard(3ull*t.count);
+    labels.resizeDiscard(std::size_t(t.count)+1);
+    check(cudaMemsetAsync(bits.data(),0,t.count*sizeof(unsigned)),"reset sibling masks");
+    markSiblings<<<blocks(t.count),threads>>>(t,bits.data(),labels.data());
+    check(cudaGetLastError(),"mark open siblings");
+    contractSiblings<<<blocks(t.count),threads>>>(t,bits.data(),labels.data());
+    check(cudaGetLastError(),"contract open siblings");
+    indexLocal<<<blocks(t.count),threads>>>(t,rank,bits.data(),labels.data());
+    check(cudaGetLastError(),"index partition faces");
+}
+
+void collectLabels(gpu::DeviceArray<HaloLeaf3D>& border,const unsigned* labels,Border& b) {
+    if (border.empty()) return;
+    gpu::DeviceArray<unsigned> gathered(border.size());
+    gatherLabels<<<blocks(border.size()),threads>>>(labels,border.data(),border.size(),gathered.data());
+    check(cudaGetLastError(),"gather interface labels");
+    b.labels=gathered.download();
+    b.leaves=border.download();
+    border.reset();
+}
+
 struct FrameHistory {
     MultiGpuIbmOptions options;
     Domain domain;
@@ -467,6 +491,85 @@ public:
     }
 };
 } // namespace
+
+std::vector<unsigned> partition::IbmRank::forecast(GridGeometry grid,std::span<const MortonCode> roots,
+                                                    Level level) {
+    const unsigned n=roots.size();
+    tree.codes_.upload(roots.data(),n);
+    gpu::DeviceArray<unsigned> weights(n);
+    predictWork<<<std::min(n,65535u),64>>>(grid,tree.codes_.data(),n,geometry.view(),{},level,weights.data());
+    check(cudaGetLastError(),"predict distributed root workload");
+    return weights.download();
+}
+
+void partition::IbmRank::refine(GridGeometry grid,std::span<const MortonCode> roots,Level level) {
+    tree.grid_=grid;
+    tree.codes_.upload(roots.data(),roots.size());
+    tree.levels_.resizeDiscard(roots.size());
+    tree.levels_.fillBytes(kBaseLevel);
+    tree.flags_.resizeDiscard(roots.size());
+    tree.refinePrimary(geometry,level);
+    geometry={};
+}
+
+void partition::IbmRank::complete(Range range,std::span<const MortonCode> roots,Level level,
+                                   unsigned rank,std::span<const MortonCode> incoming) {
+    gpu::DeviceArray<MortonCode> received;
+    received.upload(incoming.data(),incoming.size());
+    const auto split=requests.merge(rank,{received.data(),received.size()});
+    const auto total=roots.size()+7ull*split.size();
+    if (total<tree.leafCount() || total>UINT32_MAX)
+        throw std::length_error("invalid distributed balance size");
+    if (total>tree.leafCount()) {
+        gpu::DeviceArray<MortonCode> local;
+        local.upload(roots.data(),roots.size());
+        tree.nextCodes_.resizeDiscard(total);
+        tree.nextLevels_.resizeDiscard(total);
+        tree.nextFlags_.resizeDiscard(total);
+        closure::emit({tree.deviceView(),range,level,local.data(),unsigned(roots.size()),
+                       split.data(),unsigned(split.size())},
+                      {tree.nextCodes_.data(),tree.nextLevels_.data(),tree.nextFlags_.data()});
+        tree.codes_.swap(tree.nextCodes_);
+        tree.levels_.swap(tree.nextLevels_);
+        tree.flags_.swap(tree.nextFlags_);
+    }
+    requests={};
+}
+
+partition::Border partition::IbmRank::classify(Range range,std::span<const mesh::Vec3d> seeds,bool multiple) {
+    LocalPartition::finishSetup(tree);
+    const auto t=tree.deviceView();
+    gpu::DeviceArray<unsigned> bits;
+    gpu::DeviceArray<HaloLeaf3D> border;
+    if (multiple) compactBoundary(t,range,nullptr,t.count,bits,border);
+    indexPartition(t,range,bits,tree.labels_);
+    family::connect(t,bits.data(),tree.labels_.data());
+    Border result;
+    collectLabels(border,tree.labels_.data(),result);
+    for (auto seed:seeds) {
+        const auto i=tree.locateSeed(seed);
+        std::uint8_t flag;
+        check(cudaMemcpy(&flag,t.flags+i,sizeof(flag),cudaMemcpyDeviceToHost),"read distributed seed flag");
+        if (flag&LeafSurface) throw std::invalid_argument("IBM seed intersects surface");
+        unsigned label;
+        check(cudaMemcpy(&label,tree.labels_.data()+i,sizeof(label),cudaMemcpyDeviceToHost),"read distributed seed label");
+        result.seeds.push_back(label);
+    }
+    return result;
+}
+
+void partition::IbmRank::publish(const Stitch& result) {
+    ghosts.upload(result.ghosts);
+    faces.upload(result.faces);
+    gpu::DeviceArray<unsigned> chosen;
+    chosen.upload(result.fluidLabels);
+    tree.zones_.resizeDiscard(tree.leafCount());
+    assignZones<<<blocks(tree.leafCount()),threads>>>(tree.deviceView(),tree.labels_.data(),chosen.data(),
+                                                     chosen.size(),tree.zones_.data());
+    check(cudaGetLastError(),"classify distributed partition");
+    tree.labels_.reset();
+    tree.zonesValid_=true;
+}
 
 struct MultiGpuIbm3D::State {
     std::vector<int> devices;
@@ -1250,17 +1353,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         p.ghosts.reset();
         p.tree.clearFlags(LeafFresh|LeafPending);
         LocalPartition::finishSetup(p.tree);
-        const auto t=p.tree.deviceView();
-        p.bits.resizeDiscard(3ull*t.count);
-        p.tree.labels_.resizeDiscard(std::size_t(t.count)+1);
-        auto* labels=p.tree.labels_.data();
-        check(cudaMemsetAsync(p.bits.data(),0,t.count*sizeof(unsigned)),"reset sibling masks");
-        markSiblings<<<blocks(t.count),threads>>>(t,p.bits.data(),labels);
-        check(cudaGetLastError(),"mark open siblings");
-        contractSiblings<<<blocks(t.count),threads>>>(t,p.bits.data(),labels);
-        check(cudaGetLastError(),"contract open siblings");
-        indexLocal<<<blocks(t.count),threads>>>(t,p.onDevice(plan.ranges[r]),p.bits.data(),labels);
-        check(cudaGetLastError(),"index partition faces");
+        indexPartition(p.tree.deviceView(),p.onDevice(plan.ranges[r]),p.bits,p.tree.labels_);
     });
     s.run(stats.classification,[&](unsigned r,Part& p) {
         auto& b=borders[r];
@@ -1269,14 +1362,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         auto* labels=p.tree.labels_.data();
         partition::family::connect(t,p.bits.data(),labels);
         p.bits.reset();
-        if (!p.border.empty()) {
-            gpu::DeviceArray<unsigned> gathered(p.border.size());
-            gatherLabels<<<blocks(p.border.size()),threads>>>(labels,p.border.data(),p.border.size(),gathered.data());
-            check(cudaGetLastError(),"gather interface labels");
-            b.labels=gathered.download();
-            b.leaves=p.border.download();
-            p.border.reset();
-        }
+        collectLabels(p.border,labels,b);
         if (!edge.empty()) capture(r,p,edge[r],labels);
         if (seam && region->exterior) capture(r,p,seam->frozen[r],labels);
         for (auto seed:points[r]) {
@@ -1469,6 +1555,10 @@ void MultiGpuIbm3D::writePieces(std::span<const MultiGpuIbm3D* const> pieces,
         if (inlineVtu) writeVtuInline(file,part->state_->parts[r]->tree);
         else writeVtu(file,part->state_->parts[r]->tree);
     }
+    partition::writeIndex(dir,count);
+}
+
+void partition::writeIndex(const std::filesystem::path& dir,unsigned count) {
     std::ofstream out(dir/"mesh.pvtu");
     out.exceptions(std::ios::failbit|std::ios::badbit);
     out<<R"(<VTKFile type="PUnstructuredGrid" version="1.0" byte_order="LittleEndian">
