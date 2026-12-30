@@ -8,7 +8,7 @@ namespace octree::partition {
 // Each nonempty word addresses a subset of 32 consecutive local leaves.
 struct ExteriorZones {
     struct Word {unsigned first,mask;};
-    struct Impact {MortonCode code;unsigned count,faces;};
+    struct Impact {unsigned long long code;unsigned count,faces;};
     struct Group {
         unsigned id=0,first=0,count=0,ghostFirst=0,ghostCount=0;
         bool open=false,saved=false;

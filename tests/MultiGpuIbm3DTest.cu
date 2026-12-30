@@ -4,6 +4,7 @@
 #include "BackgroundQuality.hpp"
 #include "RootSpacing.hpp"
 #include "../src/3D/PartitionTransfer.hpp"
+#include "../src/3D/WindowZones.cuh"
 #include <cmath>
 #include <iostream>
 #include <set>
@@ -16,6 +17,41 @@
 namespace {
 using namespace octree;
 void require(bool ok,const char* reason) {if (!ok) throw std::runtime_error(reason);}
+
+// The same leaf keys can tile one refined root or more roots than the
+// compact report table can hold. Morton zero must work on both paths.
+void exteriorReport(bool refined) {
+    constexpr unsigned edge=64,n=edge*edge*edge;
+    PartitionView3D v;
+    v.grid.unitLevel=refined ? 7 : 1;
+    for (int d=0;d<3;++d) {
+        v.grid.unitCount[d]=edge;
+        v.grid.rootCount[d]=refined ? 1 : edge;
+    }
+    v.count=n;
+    std::vector<MortonCode> input(n);
+    std::iota(input.begin(),input.end(),MortonCode{0});
+    gpu::DeviceArray<MortonCode> codes;
+    codes.upload(input);
+    gpu::DeviceArray<Level> levels(n);
+    levels.fillBytes(v.grid.unitLevel);
+    gpu::DeviceArray<unsigned> labels(n);
+    labels.fillBytes(0);
+    v.codes=codes.data();
+    v.levels=levels.data();
+    partition::Stitch links;
+    links.groups.push_back({0,7});
+    partition::ExteriorZones index;
+    index.build(labels.data(),n,links);
+    std::map<MortonCode,RootChange3D> rows;
+    const unsigned open[]={7};
+    index.describe(v,open,rows);
+    require(rows.size()==(refined ? 1u : n),"exterior report lost a root");
+    unsigned i=0;
+    for (const auto& [code,row]:rows)
+        require(code==i++ && row.code==code && row.relabeled==(refined ? n : 1u) && row.labelFaces==63,
+                "invalid exterior report on a wide component");
+}
 
 void peerPackets(int from) {
     if (!partition::peerCapable(0,from,false)) return;
@@ -367,6 +403,8 @@ int main(int argc,char** argv) {
             std::cout<<"scale comparison passed\n";
             return 0;
         }
+        exteriorReport(true);
+        exteriorReport(false);
         peerPackets(devices.back());
         for (unsigned axes=0;axes<8;++axes) {
             verify(devices,PeriodicAxes(axes),false,0.,false);

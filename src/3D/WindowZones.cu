@@ -49,26 +49,52 @@ __global__ void changeGhosts(HaloLeaf3D* ghosts,const unsigned* slots,unsigned n
     if (i<n) ghosts[slots[i]].zone=zone;
 }
 
+// Group common root keys before downloading. A long probe rejects the
+// entire tentative table. The bounded packet path can cover any root count.
+constexpr unsigned slots=4096;
+template<bool grouped>
+__device__ void emit(ExteriorZones::Impact* out,unsigned* status,ExteriorZones::Impact entry,
+                     unsigned shift) {
+    if constexpr (!grouped) {
+        out[atomicAdd(status,1u)]=entry;
+    } else {
+        const auto key=entry.code+1; // Morton zero is a valid root
+        const auto ordinal=entry.code>>shift;
+        unsigned slot=unsigned(ordinal^(ordinal>>12)^(ordinal>>32))&(slots-1);
+        for (int i=0;i<32;++i,slot=(slot+1)&(slots-1)) {
+            auto& row=out[slot];
+            const auto prior=atomicCAS(&row.code,0ull,key);
+            if (prior && prior!=key) continue;
+            atomicAdd(&row.count,entry.count);
+            if (entry.faces) atomicOr(&row.faces,entry.faces);
+            return;
+        }
+        atomicExch(status,1u);
+    }
+}
+
 // A word can straddle several roots. Emit one record for each root it
 // intersects, without visiting other components or pulling back leaf arrays.
+template<bool grouped>
 __global__ void describeWords(PartitionView3D view,const ExteriorZones::Word* words,unsigned n,
-                              ExteriorZones::Impact* result,unsigned* used) {
+                              ExteriorZones::Impact* result,unsigned* status) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     const auto word=words[i];
     const auto mask=~lastDescendant(view.grid,0,kBaseLevel);
+    const unsigned shift=3*(view.grid.unitLevel-kBaseLevel);
     ExteriorZones::Impact entry{};
     for (unsigned bits=word.mask;bits;bits&=bits-1) {
         const unsigned k=word.first+__ffs(bits)-1;
         const auto key=view.codes[k];
         if ((key&mask)!=entry.code) {
-            if (entry.count) result[atomicAdd(used,1u)]=entry;
+            if (entry.count) emit<grouped>(result,status,entry,shift);
             entry={key&mask,0,0};
         }
         ++entry.count;
         entry.faces|=touched(view.grid,key,view.levels[k]);
     }
-    result[atomicAdd(used,1u)]=entry;
+    emit<grouped>(result,status,entry,shift);
 }
 } // namespace
 
@@ -126,11 +152,25 @@ void ExteriorZones::describe(PartitionView3D view,std::span<const unsigned> targ
             // Bound the temporary storage even for a large cavity.
             std::map<MortonCode,Impact> rows;
             used.resizeDiscard(1);
-            for (unsigned i=0;i<g.count;) {
+            if (g.count>=slots/4) {
+                data.resizeDiscard(slots);
+                data.fillBytes(0);
+                used.fillBytes(0);
+                describeWords<true><<<blocks(g.count),threads>>>(view,words.data()+g.first,g.count,
+                                                                data.data(),used.data());
+                check(cudaGetLastError(),"group exterior label changes");
+                if (!used.download()[0]) {
+                    for (auto entry:data.download()) if (entry.code) {
+                        --entry.code;
+                        rows.emplace(entry.code,entry);
+                    }
+                }
+            }
+            if (rows.empty()) for (unsigned i=0;i<g.count;) {
                 const auto n=std::min(4096u,g.count-i);
                 data.resizeDiscard(32*n);
                 used.fillBytes(0);
-                describeWords<<<blocks(n),threads>>>(view,words.data()+g.first+i,n,data.data(),used.data());
+                describeWords<false><<<blocks(n),threads>>>(view,words.data()+g.first+i,n,data.data(),used.data());
                 check(cudaGetLastError(),"inspect exterior label changes");
                 const auto size=used.download()[0];
                 if (!size || size>data.size()) throw std::logic_error("invalid exterior changes");
