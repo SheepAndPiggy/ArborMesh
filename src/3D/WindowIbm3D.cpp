@@ -328,6 +328,50 @@ RootWindow3D MotionBounds3D::select(const GridGeometry& grid,Level level,
     return box;
 }
 
+std::vector<MotionBounds3D> MotionBounds3D::components(std::span<const mesh::Triangle> triangles,
+    std::span<const mesh::Vec3d> lower,std::span<const mesh::Vec3d> upper) {
+    if (lower.size()!=upper.size() || lower.size()>UINT32_MAX)
+        throw std::invalid_argument("inconsistent vertex sweep count");
+    std::vector<unsigned> parent(lower.size(),UINT32_MAX);
+    auto root=[&](unsigned i) {
+        if (parent[i]==UINT32_MAX) parent[i]=i;
+        while (i!=parent[i]) {
+            parent[i]=parent[parent[i]];
+            i=parent[i];
+        }
+        return i;
+    };
+    auto moving=[&](unsigned i) {
+        if (i>=lower.size()) throw std::invalid_argument("invalid vertex in motion sweep");
+        const auto a=lower[i],b=upper[i];
+        return a.x!=b.x || a.y!=b.y || a.z!=b.z;
+    };
+    for (auto t:triangles) {
+        const bool a=moving(t.v0),b=moving(t.v1),c=moving(t.v2);
+        if (!(a || b || c)) continue;
+        const auto i=root(t.v0),j=root(t.v1),k=root(t.v2);
+        parent[i]=parent[j]=parent[k]=std::min({i,j,k});
+    }
+
+    std::vector<MotionBounds3D> groups;
+    std::map<unsigned,std::size_t> index;
+    for (unsigned i=0;i<lower.size();++i) {
+        const double a[]={lower[i].x,lower[i].y,lower[i].z},b[]={upper[i].x,upper[i].y,upper[i].z};
+        for (int d=0;d<3;++d)
+            if (!(std::isfinite(a[d]) && std::isfinite(b[d]) && a[d]<=b[d]))
+                throw std::invalid_argument("invalid vertex sweep bounds");
+        if (parent[i]==UINT32_MAX) continue;
+        const auto [it,first]=index.try_emplace(root(i),groups.size());
+        if (first) groups.emplace_back().sweep_.emplace();
+        auto& box=*groups[it->second].sweep_;
+        for (int d=0;d<3;++d) {
+            box.lo[d]=first ? a[d] : std::min(box.lo[d],a[d]);
+            box.hi[d]=first ? b[d] : std::max(box.hi[d],b[d]);
+        }
+    }
+    return groups;
+}
+
 std::vector<RootWindow3D> MotionBounds3D::selectWindows(std::span<const MotionBounds3D> sweeps,
     const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options) {
     std::vector<RootWindow3D> boxes;

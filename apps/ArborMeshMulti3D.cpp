@@ -260,7 +260,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                    same(f.translation,p.translation) && f.radians==p.radians;
         });
         fixed[b]=stationary && (!shapes || shapes->usesReferenceOnly(b));
-        if (local && stationary && shapes && !fixed[b] && !shapes->weights(0).empty()) {
+        if ((local || o.automaticWindow) && stationary && shapes && !fixed[b] && !shapes->weights(0).empty()) {
             auto ids=shapes->modalSupport(b);
             if (ids.empty()) fixed[b]=true;
             else if (ids.size()<bodies[b]->positions.size()) support[b]=std::move(ids);
@@ -270,29 +270,21 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
     std::vector<octree::VertexUpdate3D> edits;
     std::vector<octree::RootWindow3D> selected;
     if (o.automaticWindow) {
-        std::vector<octree::MotionBounds3D> bounds(bodies.size());
+        std::vector<octree::MotionBounds3D> bounds;
         for (std::size_t b=0;b<bodies.size();++b) if (!fixed[b]) {
             const auto& ids=support[b];
-            mesh::Geometry first;
-            first.positions=coordinates(0,b);
-            if (ids.empty()) first.triangles=bodies[b]->triangles;
-            else {
-                // Keep the stationary corners of every incident triangle
-                // in the envelope. A vertex-only bound can be too small.
-                std::vector<std::uint8_t> live(first.positions.size());
-                for (auto id:ids) live[id]=1;
-                for (auto t:bodies[b]->triangles)
-                    if (live.at(t.v0) || live.at(t.v1) || live.at(t.v2)) first.triangles.push_back(t);
-            }
-            auto current=first;
+            auto lo=coordinates(0,b),hi=lo;
             for (std::size_t i=1;i<poses.times.size();++i) {
-                if (ids.empty()) current.positions=coordinates(i,b);
-                else {
-                    const auto points=coordinates(i,b,ids);
-                    for (unsigned j=0;j<ids.size();++j) current.positions[ids[j]]=points[j];
+                const auto points=coordinates(i,b,ids);
+                for (unsigned j=0;j<points.size();++j) {
+                    const auto k=ids.empty() ? j : ids[j];
+                    const auto p=points[j];
+                    lo[k]={std::min(lo[k].x,p.x),std::min(lo[k].y,p.y),std::min(lo[k].z,p.z)};
+                    hi[k]={std::max(hi[k].x,p.x),std::max(hi[k].y,p.y),std::max(hi[k].z,p.z)};
                 }
-                bounds[b].include(first,current);
             }
+            const auto groups=octree::MotionBounds3D::components(bodies[b]->triangles,lo,hi);
+            bounds.insert(bounds.end(),groups.begin(),groups.end());
         }
         const auto grid=octree::OcTreeData::describeGrid(o.domain,size,false,axes);
         selected=octree::MotionBounds3D::selectWindows(bounds,grid,o.level,o.policy);

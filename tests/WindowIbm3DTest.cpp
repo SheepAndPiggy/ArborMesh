@@ -266,6 +266,25 @@ void checkBounds(const mesh::Geometry& small,const mesh::Geometry& far) {
     const auto joined=MotionBounds3D::selectWindows(bridged,grid,9);
     check(joined.size()==1 && joined.front().begin[0]==2 && joined.front().end[0]==14,
           "failed to coalesce windows bridged by a third body");
+    // The interior faces share the moving faces' fixed edges. Only
+    // the ends move, but their stationary corners widen both boxes.
+    const mesh::Triangle strip[]={{0,1,2},{1,2,3},{2,3,4},{3,4,5}};
+    const std::vector<mesh::Vec3d> lo{{0,0,0},{.2,.2,0},{1.2,0,0},{6.8,.2,0},{7.8,0,0},{8,.2,0}};
+    auto hi=lo;
+    check(MotionBounds3D::components(strip,lo,hi).empty(),"static strip selected");
+    hi[0].z=.1;
+    hi[5].z=.1;
+    const auto parts=MotionBounds3D::components(strip,lo,hi);
+    const auto tips=MotionBounds3D::selectWindows(parts,grid,9);
+    check(parts.size()==2 && tips.size()==2 && tips[0].end[0]==7 && tips[1].begin[0]==9,
+          "stationary corners dropped or connected through inactive faces");
+    hi[2].y=.04;
+    check(MotionBounds3D::components(strip,lo,hi).size()==1,"missed incident faces");
+    hi[0].z=-1;
+    bool bad=false;
+    try {MotionBounds3D::components(strip,lo,hi);}
+    catch (const std::invalid_argument&) {bad=true;}
+    check(bad,"accepted inverted vertex sweep");
     MultiGpuIbmOptions policy;
     policy.sizing.emplace();
     checkBox(policy,full);
@@ -491,13 +510,14 @@ void separatedBodies(const std::vector<int>& devices,const std::filesystem::path
     check(three.changes.movedTriangles.size()==24,"counted stationary middle body");
 }
 
-void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int length,Level level,bool field) {
+void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int length,Level level,bool field,
+          bool both=false) {
     const auto folder=dir/std::to_string(length);
     const auto body=mesh::SurfaceMesh((folder/"body.vtu").string()).geometry();
     const mesh::Geometry* bodies[]={&body};
     motion_io::VertexSequence motion(folder/"motion.txt",bodies);
     Test t;
-    t.domain={{-double(length)-4,-4,-4},{6,4,4}};
+    t.domain={{-double(length)-(both ? 6 : 4),-4,-4},{6,4,4}};
     t.seeds={{3.4,3.4,-3.4}};
     t.level=level;
     t.policy.predict=true;
@@ -515,16 +535,38 @@ void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int l
         posed.positions=motion.read(i,0,body);
         bounds.include(first,posed);
     }
-    t.window=bounds.select(OcTreeData::describeGrid(t.domain,t.spacing,false,t.axes),level,t.policy);
+    const auto grid=OcTreeData::describeGrid(t.domain,t.spacing,false,t.axes);
+    if (both) {
+        // Both endpoints return to rest. Use the two opposite extremes
+        // of this sinusoidal mode as an independent sweep oracle.
+        auto low=motion.read(2,0,body),high=motion.read(6,0,body);
+        for (unsigned i=0;i<low.size();++i) {
+            if (low[i].y>high[i].y) std::swap(low[i].y,high[i].y);
+            if (low[i].z>high[i].z) std::swap(low[i].z,high[i].z);
+        }
+        const auto groups=MotionBounds3D::components(body.triangles,low,high);
+        t.windows=MotionBounds3D::selectWindows(groups,grid,t.level,t.policy);
+        check(groups.size()==2 && t.windows.size()==(length==4 ? 1u : 2u),"wrong active tip count");
+        t.policy.rebalance=true;
+    } else t.window=bounds.select(grid,level,t.policy);
     for (unsigned i=0;i<=8;++i) {
         posed.positions=motion.read(i,0,body);
         t.sparse=i%2;
         t.step(devices,posed,true,false,level<=7 || i==2);
-        check(t.cutPairs>0,"tail fixture did not cross the window");
+        if (!both || length!=4) check(t.cutPairs>0,"tail fixture did not cross the window");
+        if (both && i) check(t.changes.movedTriangles.size()==52,"lost moving tip faces");
         if (i) check(t.changes.movedTriangles.size()>0 && t.mesh->stats().classifiedLeaves<t.previous.codes.size(),
                      "no incremental work on a connected body");
     }
     if (level>7) return;
+    if (both) {
+        if (length>4) {
+            t.sparse=true;
+            posed.positions[posed.positions.size()/2].z+=.02;
+            t.step(devices,posed,false);
+        }
+        return;
+    }
     // Moving the far end of the body must invalidate the frozen exterior.
     posed.positions[0].z+=.02;
     t.step(devices,posed,false);
@@ -1008,12 +1050,15 @@ int main(int argc,char** argv) {
         }
         const bool connected=argc==5 && std::string_view(argv[4])=="--tail";
         const bool sizedTail=argc==5 && std::string_view(argv[4])=="--tail-size";
+        const bool tips=argc==5 && std::string_view(argv[4])=="--tips";
+        const bool sizedTips=argc==5 && std::string_view(argv[4])=="--tips-size";
         const bool door=argc==5 && std::string_view(argv[4])=="--gate";
         const bool pair=argc==5 && std::string_view(argv[4])=="--separated";
         const bool sizedPair=argc==5 && std::string_view(argv[4])=="--separated-size";
-        check(argc>=2 && argc<=5 && (argc!=5 || connected || sizedTail || door || pair || sizedPair ||
+        check(argc>=2 && argc<=5 && (argc!=5 || connected || sizedTail || tips || sizedTips || door || pair || sizedPair ||
               std::string_view(argv[4])=="--feature-size"),
-              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail|--tail-size|--separated|--separated-size]]]"
+              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail|--tail-size|"
+              "--tips|--tips-size|--separated|--separated-size]]]"
               " or window_ibm_test gate-directory stationary.vtu level --gate");
         int n;
         gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
@@ -1024,6 +1069,7 @@ int main(int argc,char** argv) {
         check(level>=5 && level<=12,"test level must be in [5,12]");
         if (door) scaledGate(devices,argv[1],argv[2],level);
         else if (pair || sizedPair) separatedBodies(devices,argv[1],argv[2],level,sizedPair);
+        else if (tips || sizedTips) tail(devices,argv[1],std::stoi(argv[2]),level,sizedTips,true);
         else if (connected || sizedTail) tail(devices,argv[1],std::stoi(argv[2]),level,sizedTail);
         else run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0,argc==5);
         std::cout<<"window checks passed on "<<n<<" devices\n";

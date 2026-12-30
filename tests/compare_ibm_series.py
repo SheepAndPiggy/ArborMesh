@@ -1,4 +1,4 @@
-"""Compare an ArborMesh VTU/PVD series against its PVTU/PVD partitions."""
+"""Compare a serial or partitioned ArborMesh reference with PVTU/PVD partitions."""
 import argparse
 import base64
 from pathlib import Path
@@ -56,7 +56,14 @@ def compare(ref,actual,by_position=False):
         raise ValueError('time steps differ or missing')
     total = 0
     for time,file in computed.items():
-        expected = arrays(original[time])
+        source = original[time]
+        if source.suffix=='.pvtu':
+            pieces = [arrays(source.parent/p.get('Source')) for p in ET.parse(source).iter('Piece')]
+            if not pieces:
+                raise ValueError(f'{source} empty reference partition list')
+            expected = {k:np.concatenate([p[k] for p in pieces]) for k in pieces[0]}
+        else:
+            expected = arrays(source)
         if by_position:
             # Disjoint root windows have independent Morton sequences.
             # A non-overlapping leaf tiling has unique minimum corners.

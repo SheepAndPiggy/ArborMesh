@@ -9,7 +9,11 @@ class MotionBounds3D {
 public:
     void include(const mesh::Geometry& before,const mesh::Geometry& after);
     RootWindow3D select(const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options={}) const;
-    // One sweep per moving body. Touching guard layers coalesce before meshing.
+    // Bounds of each vertex over the entire trajectory, in input order.
+    // Group incident moving faces, including all their stationary corners.
+    static std::vector<MotionBounds3D> components(std::span<const mesh::Triangle> triangles,
+        std::span<const mesh::Vec3d> lower,std::span<const mesh::Vec3d> upper);
+    // Touching guard layers coalesce before meshing.
     static std::vector<RootWindow3D> selectWindows(std::span<const MotionBounds3D> sweeps,
         const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options={});
 private:

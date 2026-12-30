@@ -1,4 +1,4 @@
-"""A closed connected body. Only the last three cross sections flex."""
+"""A closed connected body with one or two flexing ends."""
 import argparse
 import csv
 import math
@@ -7,12 +7,14 @@ import statistics
 import sys
 
 
-def generate(folder, length, cycles):
+def generate(folder, length, cycles, both=False):
     # Fixed cross-section at the moving-window boundary. Split the long
     # stationary part into identical panels to avoid one giant moving box.
     rings = [(-length-.25+i,.215,.165,0.) for i in range(length)]
     rings += [(-.75,.215,.165,0.), (-.28,.19,.15,.15),
               (.26,.136,.112,.49), (.82,.061,.19,1.)]
+    if both:
+        rings[:0] = [(-length-1-x,hy,hz,-w) for x,hy,hz,w in reversed(rings[-3:])]
     vertices, mode, faces = [], [], []
     for i,(x,hy,hz,weight) in enumerate(rings):
         for a,b in [(-1,-1),(1,-1),(1,1),(-1,1)]:
@@ -140,6 +142,7 @@ def main():
     p.add_argument('directory',type=Path)
     p.add_argument('--lengths',type=int,nargs='+',default=[4,16,64,192])
     p.add_argument('--cycles',type=int,default=3)
+    p.add_argument('--both-ends',action='store_true',help='bend both ends of one connected surface')
     p.add_argument('--summary',action='store_true',help='read benchmark logs and write CSV to stdout')
     args=p.parse_args()
     if args.cycles<1 or min(args.lengths)<4:
@@ -151,7 +154,7 @@ def main():
     for n in args.lengths:
         path=args.directory/str(n)
         path.mkdir()
-        generate(path,n,args.cycles)
+        generate(path,n,args.cycles,args.both_ends)
 
 
 if __name__=='__main__':
