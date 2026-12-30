@@ -1,5 +1,6 @@
 #include "AdaptiveMotion2D.hpp"
 #include "SurfaceQueries2D.cuh"
+#include "../src/2D/MotionSizing.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -12,6 +13,39 @@ using namespace mesh2d;
 
 void check(bool ok,const char* what) {
     if (!ok) throw std::runtime_error(what);
+}
+
+// Materialize coefficients in a separate launch, as in an actual pose.
+using Metric=motion::Sizing::Metric;
+__global__ void prepare(const Segment* parts,unsigned n,Metric* metrics) {
+    const auto i=threadIdx.x;
+    if (i<n) metrics[i]=Metric::make(parts[i],.5);
+}
+__global__ void compareMetrics(const Segment* parts,const Metric* metrics,unsigned* errors) {
+    const unsigned i=blockIdx.x;
+    const auto s=parts[i];
+    const Vec2 d=s.b-s.a;
+    const auto p=s.a+d*((int(threadIdx.x%16)-3)*.125)+Vec2{-d.y,d.x}*((int(threadIdx.x/16)-8)*.25);
+    const double direct=segmentEnvelope(s,p,.5);
+    if (metrics[i].value(p,.5)!=direct) atomicAdd(errors,1u);
+}
+void checkMetrics() {
+    std::vector<Segment> parts;
+    for (Vec2 d:{Vec2{1,0},Vec2{0,-1},Vec2{.3,.4},Vec2{-.3,-.4},Vec2{.17,-.81}})
+        for (double slope:{-.5,-.375,0.,.375,.5}) {
+            const auto h=1.+length(d)*slope;
+            for (double end:{std::nextafter(h,0.),h,std::nextafter(h,2.)})
+                parts.push_back({{},d,1.,end,{},{}});
+        }
+    gpu::DeviceArray<Segment> segments;
+    segments.upload(parts);
+    gpu::DeviceArray<Metric> metrics(parts.size());
+    gpu::DeviceArray<unsigned> errors(1);
+    errors.fillBytes(0);
+    prepare<<<1,128>>>(segments.data(),parts.size(),metrics.data());
+    compareMetrics<<<parts.size(),256>>>(segments.data(),metrics.data(),errors.data());
+    gpu::check(cudaGetLastError(),"compare motion metrics");
+    check(errors.download()[0]==0,"cached segment size differs from direct evaluation");
 }
 
 // Exercise the public view in a consumer kernel, before any host snapshot.
@@ -305,6 +339,7 @@ int main(int argc,char** argv) {
         verify<AdaptiveMotion2D>(cfg,body,poses,true);
         sizingFallback();
         enclosedSeed();
+        checkMetrics();
         std::cout<<"Device geometry, links and sparse downloads verified\n";
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';

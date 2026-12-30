@@ -25,6 +25,28 @@ class Sizing {
     Box referenceBox_{};
     Pose2D last_{};
 public:
+    struct Metric {
+        Vec2 a,axis;
+        double h,extent,slope,denominator;
+
+        MESH2D_HD static Metric make(const Segment& s,double gradient) {
+            const auto delta=s.b-s.a;
+            const auto len=length(delta);
+            const auto slope=(s.h1-s.h0)/len;
+            return {s.a,delta*(1./len),s.h0,len,slope,
+                    fabs(slope)<gradient ? sqrt(gradient*gradient-slope*slope) : 0.};
+        }
+        // Same arithmetic as segmentEnvelope over the entire segment.
+        MESH2D_HD double value(Vec2 point,double gradient) const {
+            const auto d=point-a;
+            const double along=dot(d,axis),normal=fabs(cross(axis,d));
+            double t=0.;
+            if (slope<=-gradient) t=extent;
+            else if (slope<gradient) t=fmax(0.,fmin(extent,along-slope*normal/denominator));
+            return h+slope*t+gradient*hypot(t-along,normal);
+        }
+    };
+    gpu::DeviceArray<Metric> metrics;
     struct Decision {
         quadtree::MortonCode key;
         double margin;

@@ -23,6 +23,11 @@ using cuda::make_constant_iterator;
 using thrust::make_constant_iterator;
 #endif
 constexpr unsigned threads=128;
+__global__ void prepareMetrics(SizeFieldView field,motion::Sizing::Metric* out) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=unsigned(field.surface.count)) return;
+    out[i]=motion::Sizing::Metric::make(field.sizedSegments[i],field.gradient);
+}
 __global__ void checkSeed(quadtree::DeviceView tree,quadtree::MortonCode key,unsigned* result) {
     *result=tree.flags[quadtree::findLeaf(tree,key)]&quadtree::LeafSurface;
 }
@@ -121,6 +126,9 @@ void motion::Sizing::selectWindow(const MotionGrid& cfg,quadtree::GridGeometry g
 }
 
 void motion::Sizing::begin(const Pose2D& pose) {
+    metrics.resizeDiscard(view.surface.count);
+    prepareMetrics<<<(metrics.size()-1)/threads+1,threads>>>(view,metrics.data());
+    gpu::check(cudaGetLastError(),"prepare moving segment metrics");
     work.resizeDiscard(1);
     work.fillBytes(0);
     change=std::numeric_limits<double>::infinity();
