@@ -43,17 +43,6 @@ void locateRanges(const MultiGpuIbm3D& mesh,std::span<const MortonCode> roots,
 
 struct Counts {unsigned unmatched,labels,topologyFaces,labelFaces;};
 
-__device__ unsigned touched(const GridGeometry& g,MortonCode code,Level level) {
-    unsigned u[3],bits=0;
-    morton::decode(code,u[0],u[1],u[2]);
-    const auto h=cellUnits(g,level),mask=unitsPerRoot(g)-1;
-    for (unsigned a=0;a<3;++a) {
-        if (!(u[a]&mask)) bits|=1u<<(2*a);
-        if (!((u[a]+h)&mask)) bits|=2u<<(2*a);
-    }
-    return bits;
-}
-
 __global__ void markChanges(OcTreeDeviceView src,OcTreeDeviceView dst,
                             const MortonCode* roots,unsigned n,Counts* counts) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -79,6 +68,30 @@ OcTreeDeviceView slice(PartitionView3D v,RootRange3D start,RootRange3D last) {
     return {v.codes+k,v.levels+k,v.flags+k,v.zones+k,last.first+last.count-k,v.grid};
 }
 } // namespace
+
+std::vector<RootRange3D> frozenRanges(PartitionView3D view,std::span<const MortonCode> codes) {
+    if (codes.empty()) return {};
+    if (codes.size()>UINT32_MAX/2) throw std::length_error("too many exterior root bounds");
+    std::vector<MortonCode> bounds;
+    bounds.reserve(2*codes.size());
+    for (auto code:codes) {
+        bounds.push_back(code);
+        bounds.push_back(lastDescendant(view.grid,code,kBaseLevel));
+    }
+    gpu::DeviceArray<MortonCode> keys;
+    keys.upload(bounds);
+    gpu::DeviceArray<unsigned> positions(bounds.size());
+    locateStarts<<<blocks(bounds.size()),threads>>>(view,keys.data(),bounds.size(),positions.data());
+    check(cudaGetLastError(),"locate exterior root bounds");
+    const auto pos=positions.download();
+    std::vector<RootRange3D> result;
+    result.reserve(codes.size());
+    for (std::size_t i=0;i<pos.size();i+=2) {
+        if (pos[i]>pos[i+1] || pos[i+1]>=view.count) throw std::logic_error("invalid exterior root");
+        result.push_back({view.rank,pos[i],pos[i+1]-pos[i]+1});
+    }
+    return result;
+}
 
 void compareWindow(const MultiGpuIbm3D& before,const MultiGpuIbm3D& after,
                    std::span<const MortonCode> codes,RootIndex& prior,RootIndex& current,

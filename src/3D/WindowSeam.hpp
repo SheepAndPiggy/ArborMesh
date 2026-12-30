@@ -12,10 +12,9 @@ struct WindowSeam {
     std::vector<Range> outside;
     std::vector<Border> frozen;
     WindowRows rows;
-
-    using Blocked=std::vector<std::vector<unsigned>>;
-    Blocked connect(const GridGeometry& grid,std::span<const Range> inside,
-                    std::span<const Border> edge,std::span<Border> ranks);
-    static void verify(const Blocked& blocked,std::span<const Stitch> result);
+    std::vector<unsigned> current,pending; // open, initially unseeded exterior components
+    void connect(const GridGeometry& grid,std::span<const Range> inside,
+                 std::span<const Border> edge,std::span<Border> ranks);
+    void resolve(std::span<const Border> ranks,std::span<const Stitch> result);
 };
 } // namespace octree::partition

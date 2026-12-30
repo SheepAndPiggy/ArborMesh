@@ -58,6 +58,8 @@ struct VertexUpdate3D {
 // A moving IBM mesh with one fixed root window. Region 0 is the retained
 // background and region 1 the advancing window. A single region means
 // full-domain fallback. Offsets and interface tables are region-local.
+// Reacquire views after each update. A change in exterior reachability
+// can replace the background zone and ghost buffers without moving leaves.
 class WindowIbm3D {
 public:
     WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,

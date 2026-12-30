@@ -1,6 +1,7 @@
 #include "WindowIbm3D.hpp"
 #include "OctreeNeighbors.cuh"
 #include "PartitionOps.hpp"
+#include "WindowChanges3D.cuh"
 #include "WindowSeam.hpp"
 #include <algorithm>
 #include <chrono>
@@ -136,13 +137,18 @@ void adjacentRoots(const GridGeometry& g,const Shell& shell,std::vector<RootChan
         unsigned u[3];
         morton::decode(row.code,u[0],u[1],u[2]);
         for (unsigned d=0;d<6;++d) if (faces&(1u<<d)) {
-            const auto key=partition::probe(g,u,h,d)&~lastDescendant(g,0,kBaseLevel);
+            const auto probe=partition::probe(g,u,h,d);
+            if (probe==UINT64_MAX) continue;
+            const auto key=probe&~lastDescendant(g,0,kBaseLevel);
             auto it=std::lower_bound(rows.begin(),rows.end(),key,less);
             RootChange3D* neighbor;
             if (it!=rows.end() && it->code==key) neighbor=&*it;
             else {
-                const auto& a=shell.at(key);
-                const RootRange3D span{a.rank,a.local,a.count};
+                RootRange3D span{};
+                if (const auto at=shell.find(key);at!=shell.end()) {
+                    const auto& a=at->second;
+                    span={a.rank,a.local,a.count};
+                } else if (row.region) throw std::logic_error("missing exterior shell root");
                 neighbor=&outer.try_emplace(key,RootChange3D{key,0,span,span}).first->second;
             }
             const auto reverse=1u<<(d^1);
@@ -157,6 +163,25 @@ void adjacentRoots(const GridGeometry& g,const Shell& shell,std::vector<RootChan
     });
     for (const auto& [code,row]:outer) rows.push_back(row);
     if (!outer.empty()) std::sort(rows.begin(),rows.end(),[](const auto& a,const auto& b){return a.code<b.code;});
+}
+
+// The exterior is immutable in Morton order. Resolve only new report
+// entries (including the opposite side of a changed face), once per key.
+void resolveExterior(const MultiGpuIbm3D& background,const partition::WindowSeam& seam,
+                     Shell& shell,std::vector<RootChange3D>& rows) {
+    std::vector<std::vector<MortonCode>> missing(background.rankCount());
+    for (const auto& row:rows) if (!row.region && !row.before.count && !shell.contains(row.code))
+        missing[partition::owner(seam.outside,row.code)].push_back(row.code);
+    for (unsigned r=0;r<missing.size();++r) if (!missing[r].empty()) {
+        check(cudaSetDevice(background.device(r)),"bind exterior root lookup");
+        const auto spans=partition::frozenRanges(background.view(r),missing[r]);
+        for (unsigned i=0;i<spans.size();++i)
+            shell.emplace(missing[r][i],Address{r,spans[i].first,spans[i].count});
+    }
+    for (auto& row:rows) if (!row.region && !row.before.count) {
+        const auto& a=shell.at(row.code);
+        row.before=row.after=RootRange3D{a.rank,a.local,a.count};
+    }
 }
 
 // Both one-root shells are face connected. Uncut L1 and L2 roots
@@ -395,15 +420,18 @@ struct WindowIbm3D::State {
         }
         catch (const partition::WindowInvalidated&) {return false;}
         if (!seam && !next->stats().layoutHeld && !certify(inner,zone)) return false;
+        const bool relabel=seam && !next->stats().layoutHeld && seam->pending!=seam->current;
         if (changes) {
             const auto begin=Clock::now();
             DeviceGuard restore;
             next->comparePrevious(*active,*changes);
             markGeometry(grid,localPrevious ? *localPrevious : previous,*changes);
             markGeometry(grid,wall,*changes);
+            if (relabel) background->describeExterior(seam->pending,*changes);
+            adjacentRoots(grid,shell,changes->roots);
+            if (relabel) resolveExterior(*background,*seam,shell,changes->roots);
             if (localPrevious)
                 for (auto& id:changes->movedTriangles) id=subset.inputFaces.at(id);
-            adjacentRoots(grid,shell,changes->roots);
             changes->seconds=std::chrono::duration<double>(Clock::now()-begin).count();
         }
         if (next->stats().layoutHeld) {
@@ -416,12 +444,20 @@ struct WindowIbm3D::State {
         auto pairs=std::make_unique<Links>(devices);
         const auto start=Clock::now();
         const auto bytes=seam ? uploadLinks(seam->rows,*pairs) : uploadLinks(simpleFaces(grid,shell,inner),*pairs);
-        stats=next->stats();
-        stats.adjacency+=std::chrono::duration<double>(Clock::now()-start).count();
-        stats.hostInterfaceBytes+=bytes;
-        stats.rootCount+=background->stats().rootCount;
-        if (first) addSetup(stats,background->stats());
-        else stats.reusedLeaves+=background->stats().classifiedLeaves;
+        auto result=next->stats();
+        result.adjacency+=std::chrono::duration<double>(Clock::now()-start).count();
+        result.hostInterfaceBytes+=bytes;
+        result.rootCount+=background->stats().rootCount;
+        if (first) addSetup(result,background->stats());
+        else result.reusedLeaves+=background->stats().classifiedLeaves;
+        if (relabel) {
+            DeviceGuard restore;
+            const auto begin=Clock::now();
+            next->updateExterior(*background,seam->pending);
+            seam->current.swap(seam->pending);
+            result.classification+=std::chrono::duration<double>(Clock::now()-begin).count();
+        }
+        stats=std::move(result);
         active=std::move(next);
         links=std::move(pairs);
         return true;

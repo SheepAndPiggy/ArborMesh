@@ -87,9 +87,9 @@ void windowInterface() {
     }
     auto join=[&] {
         std::vector<Border> ranks(1);
-        auto blocked=seam.connect(g,inside.ranges,edge,ranks);
+        seam.connect(g,inside.ranges,edge,ranks);
         const auto result=stitch(g,inside.ranges,ranks);
-        WindowSeam::verify(blocked,result);
+        seam.resolve(ranks,result);
         return result[0].fluidLabels;
     };
     auto invalid=[&] {
@@ -101,6 +101,7 @@ void windowInterface() {
     edge[0].leaves.front().flags=LeafSurface;
     check(invalid(),"missing CUT edge split was accepted");
     edge[0].leaves.front().flags=0;
+    seam.frozen[0].labels.assign(shell.size(),5);
     for (auto& leaf:shell) leaf.zone=mesh::GEOM_ZONE;
     check(join().empty(),"unseeded exterior supplied fluid");
     for (auto& leaf:shell) if (leaf.level==2) {
@@ -108,7 +109,25 @@ void windowInterface() {
         morton::decode(leaf.code,x,y,z);
         if (x==4 && y==8 && z==8) leaf.zone=mesh::FLUID_ZONE;
     }
-    check(invalid(),"new connection to unseeded exterior was missed");
+    edge[0].labels.back()=42;
+    check(join()==std::vector<unsigned>({13,42}) && seam.pending==std::vector<unsigned>{5},
+          "missed return path through the exterior");
+    for (auto& leaf:shell) leaf.zone=mesh::GEOM_ZONE;
+    check(join().empty() && seam.pending.empty(),"closing the path retained an old connection");
+
+    // Two otherwise disjoint branches and a third sealed component.
+    // Only components touching a window face need a mutable group.
+    std::vector<Border> ranks(1),contact(1);
+    ranks[0].seeds={3};
+    contact[0].leaves.resize(4);
+    contact[0].labels={3,18,18,19};
+    const auto result=stitch(g,inside.ranges,ranks,{},contact);
+    check(result[0].groups.size()==2 && contact[0].leaves[0].zone==mesh::FLUID_ZONE &&
+          contact[0].labels[1]==contact[0].labels[2] && contact[0].labels[1]!=contact[0].labels[3],
+          "incorrect component contraction");
+    ranks[0].through={{3,1},{5,1},{5,7},{8,7},{9,12}};
+    check(stitch(g,inside.ranges,ranks)[0].fluidLabels==std::vector<unsigned>({3,5,8}),
+          "wrong transitive component reachability");
 }
 
 std::vector<Forest> bottomUp(const GridGeometry& g,const Roots& roots,const std::vector<Forest>& trees,

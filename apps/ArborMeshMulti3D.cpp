@@ -350,18 +350,19 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" migration_s="<<s.repartition<<" classify_s="<<s.classification
                  <<" update_s="<<update<<" write_s="<<write;
         if (o.changes) {
-            std::uint64_t added=0,removed=0,relabeled=0,moved=0;
+            std::uint64_t added=0,removed=0,relabeled=0,outside=0,moved=0;
             for (const auto& row:changes.roots) {
                 added+=row.added;
                 removed+=row.removed;
                 relabeled+=row.relabeled;
+                if (!row.region) outside+=row.relabeled;
                 moved+=row.before.rank!=row.after.rank;
             }
             std::cout<<" full_change="<<(!i || changes.full)<<" moved_triangles="<<changes.movedTriangles.size()
                      <<" reported_roots="<<changes.roots.size()<<" moved_roots="<<moved
                      <<" added="<<added<<" removed="<<removed<<" relabeled="<<relabeled
                      <<" compared_leaves="<<changes.comparedLeaves<<" comparison_bytes="<<changes.comparisonBytes
-                     <<" changes_s="<<changes.seconds;
+                     <<" changes_s="<<changes.seconds<<" outside_relabeled="<<outside;
         }
         std::cout<<'\n';
 #ifdef ARBORMESH_TRACE_ALLOCATIONS

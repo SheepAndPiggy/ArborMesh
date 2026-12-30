@@ -282,12 +282,15 @@ struct BorderIndex {
 }
 
 std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> ranges,
-                           std::span<Border> border,const ForRanks& run) {
+                           std::span<Border> border,const ForRanks& run,std::span<Border> exterior) {
     if (ranges.size()!=border.size() || ranges.empty() || ranges.size()>UINT32_MAX)
         throw std::invalid_argument("invalid interface partition count");
+    if (!exterior.empty() && exterior.size()!=border.size())
+        throw std::invalid_argument("invalid exterior partition count");
     const unsigned ranks=ranges.size();
     std::vector<Stitch> result(ranks);
     Components sets;
+    std::unordered_map<unsigned,std::size_t> through;
     std::vector<std::vector<BorderIndex>> index(ranks);
     for (unsigned r=0;r<ranks;++r) {
         const auto& b=border[r];
@@ -295,6 +298,13 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
             throw std::invalid_argument("invalid partition label count");
         index[r].resize(b.leaves.size());
         for (auto label:b.seeds) sets.add(r,label,true);
+        // Recreate these links every frame. Removing the last open
+        // window path must be able to disconnect the component again.
+        for (const auto [label,group]:b.through) {
+            const auto node=sets.add(r,label);
+            const auto [it,first]=through.try_emplace(group,node);
+            if (!first) sets.join(node,it->second);
+        }
         for (std::size_t i=0;i<b.leaves.size();++i) {
             const auto& leaf=b.leaves[i];
             if (leaf.level<kBaseLevel || leaf.level>grid.unitLevel || !ranges[r].owns(leaf.code) ||
@@ -392,8 +402,31 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
             peer[j].reverse=i;
         }
     }
-    for (const auto& [id,c]:sets.index)
-        if (sets.seeded[sets.root(c)]) result[id>>32].fluidLabels.push_back(unsigned(id));
+    // Give only unseeded components meeting the window an ID. Other
+    // components cannot gain or lose reachability through this window.
+    std::unordered_map<std::size_t,unsigned> groups;
+    for (unsigned r=0;r<exterior.size();++r) {
+        auto& edge=exterior[r];
+        if (edge.labels.size()!=edge.leaves.size()) throw std::invalid_argument("missing exterior labels");
+        for (unsigned i=0;i<edge.leaves.size();++i) {
+            auto& x=edge.leaves[i];
+            if (x.flags&LeafSurface) {x.zone=mesh::CUT_ZONE;continue;}
+            const auto root=sets.root(sets.add(r,edge.labels[i]));
+            x.zone=sets.seeded[root] ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
+            if (!sets.seeded[root]) {
+                if (groups.size()==UINT32_MAX) throw std::length_error("too many exterior components");
+                edge.labels[i]=groups.try_emplace(root,unsigned(groups.size())).first->second;
+            }
+        }
+    }
+    for (const auto& [id,c]:sets.index) {
+        const auto root=sets.root(c);
+        if (sets.seeded[root]) result[id>>32].fluidLabels.push_back(unsigned(id));
+        else if (!groups.empty()) {
+            const auto it=groups.find(root);
+            if (it!=groups.end()) result[id>>32].groups.push_back({unsigned(id),it->second});
+        }
+    }
     for (unsigned r=0;r<ranks;++r) {
         auto& b=border[r];
         auto& labels=result[r].fluidLabels;
@@ -413,6 +446,10 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
                 entry.receiver=r;
                 entry.slot=unsigned(side.ghosts.size());
                 side.ghosts.push_back(border[f.peer].leaves[f.ghost]);
+                if (!groups.empty() && side.ghosts.back().zone==mesh::GEOM_ZONE) {
+                    const auto it=groups.find(sets.root(entry.component));
+                    if (it!=groups.end()) side.ghostGroups.push_back({entry.slot,it->second});
+                }
             }
             f.ghost=entry.slot;
         }

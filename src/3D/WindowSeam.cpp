@@ -36,13 +36,12 @@ void checkEdges(const GridGeometry& g,const Side& from,const Side& other) {
 }
 } // namespace
 
-WindowSeam::Blocked WindowSeam::connect(const GridGeometry& g,std::span<const Range> inside,
-                                       std::span<const Border> edge,std::span<Border> ranks) {
+void WindowSeam::connect(const GridGeometry& g,std::span<const Range> inside,
+                         std::span<const Border> edge,std::span<Border> ranks) {
     const Side outer{outside,frozen},inner{inside,edge};
     checkEdges(g,outer,inner);
     checkEdges(g,inner,outer);
     rows.assign(ranks.size(),{});
-    Blocked blocked(ranks.size());
     const auto mask=unitsPerRoot(g)-1;
     for (unsigned r=0;r<edge.size();++r) {
         auto& local=rows[r][1];
@@ -75,22 +74,30 @@ WindowSeam::Blocked WindowSeam::connect(const GridGeometry& g,std::span<const Ra
                     local.push_back({x.local,peer,y.local,b,std::uint8_t(d),part,owned});
                     remote.push_back({y.local,r,x.local,a,std::uint8_t(d^1),part,!owned});
                     if ((x.flags|y.flags)&LeafSurface) continue;
-                    auto& labels=y.zone==mesh::FLUID_ZONE ? ranks[r].seeds : blocked[r];
-                    labels.push_back(edge[r].labels[i]);
+                    const auto label=edge[r].labels[i];
+                    if (y.zone==mesh::FLUID_ZONE) {
+                        auto& seeds=ranks[r].seeds;
+                        if (seeds.empty() || seeds.back()!=label) seeds.push_back(label);
+                    } else {
+                        auto& through=ranks[r].through;
+                        const auto group=frozen[peer].labels.at(k);
+                        if (through.empty() || through.back().local!=label || through.back().group!=group)
+                            through.push_back({label,group});
+                    }
                 }
             }
         }
     }
-    return blocked;
 }
 
-void WindowSeam::verify(const Blocked& blocked,std::span<const Stitch> result) {
-    // If a newly reachable component opens into a frozen unseeded
-    // component, a path can change exterior labels. Rebuild globally.
-    for (unsigned r=0;r<blocked.size();++r) {
+void WindowSeam::resolve(std::span<const Border> ranks,std::span<const Stitch> result) {
+    pending.clear();
+    for (unsigned r=0;r<ranks.size();++r) {
         const auto& fluid=result[r].fluidLabels;
-        for (auto label:blocked[r])
-            if (std::binary_search(fluid.begin(),fluid.end(),label)) throw WindowInvalidated{};
+        for (const auto [label,group]:ranks[r].through)
+            if (std::binary_search(fluid.begin(),fluid.end(),label)) pending.push_back(group);
     }
+    std::sort(pending.begin(),pending.end());
+    pending.erase(std::unique(pending.begin(),pending.end()),pending.end());
 }
 } // namespace octree::partition

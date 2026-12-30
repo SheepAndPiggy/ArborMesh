@@ -70,6 +70,8 @@ public:
 private:
     friend class WindowIbm3D;
     void comparePrevious(const MultiGpuIbm3D& old,WindowChanges3D& changes);
+    void updateExterior(MultiGpuIbm3D& exterior,std::span<const unsigned> open);
+    void describeExterior(std::span<const unsigned> open,WindowChanges3D& changes);
     struct State;
     std::unique_ptr<State> state_;
     MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,

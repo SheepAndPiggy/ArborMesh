@@ -79,8 +79,10 @@ void checkReport(const WindowChanges3D& report,const GridGeometry& grid,const me
             morton::decode(base,v[0],v[1],v[2]);
             const int a=d/2;
             if (d&1 ? box.hi[a]!=root.hi[a] : box.lo[a]!=root.lo[a]) continue;
-            v[a]+=d&1 ? unitsPerRoot(grid) : -unitsPerRoot(grid);
+            v[a]=v[a]/unitsPerRoot(grid)+(d&1 ? 1u : -1u);
             expected.at(base).*mask|=1u<<d;
+            if (!grid.wrapIndex(v[a],grid.rootCount[a],a)) continue;
+            v[a]*=unitsPerRoot(grid);
             expected.at(morton::encode(v[0],v[1],v[2])).*mask|=1u<<(d^1);
         }
     };
@@ -270,7 +272,8 @@ struct Test {
     SpanMap spans;
     mesh::Geometry priorWall;
     WindowChanges3D changes;
-    bool sparse=false;
+    bool sparse=false,exteriorChange=false,inspectGate=false;
+    std::size_t outerChanges=0;
     unsigned cutPairs=0;
 
     void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,
@@ -306,8 +309,9 @@ struct Test {
                 if (stats.frame==1) frozen.push_back(v);
                 const auto old=frozen.at(r);
                 check(v.count==old.count && v.codes==old.codes && v.levels==old.levels &&
-                      v.flags==old.flags && v.zones==old.zones && v.ghosts==old.ghosts &&
+                      v.flags==old.flags && (exteriorChange || (v.zones==old.zones && v.ghosts==old.ghosts)) &&
                       v.faces==old.faces && v.offsets==old.offsets,"background was replaced");
+                frozen[r]=v;
             }
             if (!stats.layoutHeld && stats.frame>1) {
                 std::uint64_t expected=0;
@@ -337,12 +341,35 @@ struct Test {
                                        "held layout scanned history");
             std::cout<<" change_roots="<<changes.roots.size()<<" comparison_bytes="<<changes.comparisonBytes;
         }
-        std::size_t kept=0,changed=0,i=0;
+        std::size_t kept=0,changed=0,i=0,flags=0,zones=0;
+        outerChanges=0;
         for (unsigned k=0;k<current.codes.size();++k) {
             while (i<previous.codes.size() && previous.codes[i]<current.codes[k]) ++i;
             if (i<previous.codes.size() && previous.codes[i]==current.codes[k] && previous.levels[i]==current.levels[k]) {
                 ++kept;
                 changed+=current.flags[k]!=previous.flags[i] || current.zones[k]!=previous.zones[i];
+                if (inspectGate) {
+                    flags+=current.flags[k]!=previous.flags[i];
+                    if (current.zones[k]!=previous.zones[i]) {
+                        ++zones;
+                        unsigned u[3];
+                        morton::decode(current.codes[k],u[0],u[1],u[2]);
+                        bool out=false;
+                        for (int a=0;a<3;++a) {
+                            const auto root=u[a]/unitsPerRoot(tree.grid());
+                            out|=root<window.begin[a] || root>=window.end[a];
+                        }
+                        outerChanges+=out;
+                    }
+                }
+            }
+        }
+        if (inspectGate) {
+            std::cout<<" flags_diff="<<flags<<" zones_diff="<<zones<<" outside_diff="<<outerChanges;
+            if (local && report && stats.frame>1) {
+                std::uint64_t reported=0;
+                for (const auto& row:changes.roots) if (!row.region) reported+=row.relabeled;
+                check(reported==outerChanges,"exterior label count differs from full tree");
             }
         }
         std::cout<<" leaves="<<current.codes.size()<<" new="<<current.codes.size()-kept
@@ -406,6 +433,7 @@ void gate(const std::vector<int>& devices) {
     t.level=4;
     t.axes=PeriodicAxes::Y|PeriodicAxes::Z;
     t.sparse=true;
+    t.inspectGate=true;
     mesh::Geometry wall;
     auto panel=[&](double a,double b,double c,double d) {
         const auto k=unsigned(wall.positions.size());
@@ -427,18 +455,142 @@ void gate(const std::vector<int>& devices) {
         }
         throw std::logic_error("missing far-side probe");
     };
-    t.step(devices,wall,true);
-    check(t.cutPairs && rightZone()==mesh::GEOM_ZONE,"closed lid leaked through the wall");
     auto open=wall;
     for (auto i=hinge;i<open.positions.size();++i) {
         auto& p=open.positions[i];
         p.x+=.5-p.y;
         p.y=.5;
     }
-    t.step(devices,open,false);
-    check(rightZone()==mesh::FLUID_ZONE && t.changes.full,"stale exterior after opening");
-    t.step(devices,wall,false);
+    // In the tight window the opened lid forces a 2:1 split in the
+    // exterior. Keep this as a separate geometric rejection fixture.
+    Test tight;
+    tight.domain=t.domain;
+    tight.level=t.level;
+    tight.axes=t.axes;
+    tight.sparse=true;
+    tight.inspectGate=true;
+    tight.step(devices,wall,true);
+    tight.step(devices,open,false);
+    check(tight.changes.full,"missing balance fallback");
+    tight.step(devices,wall,false);
+    t.window.end[0]=7;
+    t.step(devices,wall,true);
+    check(t.cutPairs && rightZone()==mesh::GEOM_ZONE,"closed lid leaked through the wall");
+    const auto closed=t.frozen;
+    t.exteriorChange=true;
+    t.step(devices,open,true);
+    check(rightZone()==mesh::FLUID_ZONE && !t.changes.full,"stale exterior after opening");
+    check(t.outerChanges!=0,"no exterior label changes");
+    check(std::any_of(t.changes.roots.begin(),t.changes.roots.end(),[](const auto& r) {
+        return r.region==0 && r.relabeled && r.labelFaces;
+    }),"missing changed exterior roots");
+    const auto opened=t.frozen;
+    auto invalid=open;
+    invalid.positions[hinge]=t.seeds.front();
+    bool rejected=false;
+    try {t.mesh->updateGeometry(invalid,t.changes);}
+    catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected && t.mesh->stats().frame==2 && t.changes.to==2 &&
+          t.mesh->regionCount()==2,"failed door update damaged the last publication");
+    t.exteriorChange=false;
+    t.step(devices,open,true,true);
+    t.exteriorChange=true;
+    t.step(devices,wall,true);
     check(rightZone()==mesh::GEOM_ZONE,"stale exterior after closing");
+    auto cached=[&](const auto& state) {
+        for (unsigned r=0;r<state.size();++r)
+            check(t.frozen[r].zones==state[r].zones && t.frozen[r].ghosts==state[r].ghosts,
+                  "a repeated exterior state replaced a cached buffer");
+    };
+    cached(closed);
+    t.sparse=false;
+    t.step(devices,open,true);
+    cached(opened);
+    t.step(devices,wall,true);
+    cached(closed);
+    Test initiallyOpen;
+    initiallyOpen.domain=t.domain;
+    initiallyOpen.level=t.level;
+    initiallyOpen.axes=t.axes;
+    initiallyOpen.window=t.window;
+    initiallyOpen.step(devices,open,true);
+    initiallyOpen.exteriorChange=true;
+    initiallyOpen.step(devices,wall,true);
+
+    for (unsigned end:{6u,7u}) {
+        Test both;
+        both.domain=t.domain;
+        both.level=t.level;
+        both.axes=t.axes;
+        both.window.end[0]=end;
+        both.inspectGate=true;
+        both.seeds.push_back({3.5,3.5,3.5});
+        both.step(devices,wall,true);
+        both.step(devices,open,end==7);
+        check(!both.outerChanges,"opening changed seeded exterior");
+        both.step(devices,wall,end==7);
+        check(!both.outerChanges,"closing changed seeded exterior");
+    }
+
+    // A divider behind the doors creates two independent exterior
+    // components. Visit more than two sets of reachable components.
+    wall={};
+    panel(-3.999,3.999,-3.999,-.5);
+    panel(-3.999,3.999,.5,3.999);
+    panel(-3.999,-1.4,-.5,.5);
+    panel(-.6,.6,-.5,.5);
+    panel(1.4,3.999,-.5,.5);
+    const auto k=unsigned(wall.positions.size());
+    wall.positions.insert(wall.positions.end(),{{.17,.04,-3.999},{3.999,.04,-3.999},
+                                                {3.999,.04,3.999},{.17,.04,3.999}});
+    wall.triangles.push_back({k,k+1,k+2});
+    wall.triangles.push_back({k,k+2,k+3});
+    panel(-1.4,-.6,-.5,.5);
+    panel(.6,1.4,-.5,.5);
+    Test two;
+    two.domain=t.domain;
+    two.level=t.level;
+    two.axes=PeriodicAxes::Z;
+    two.window={{2,1,2},{7,7,6}};
+    two.inspectGate=true;
+    for (unsigned state:{0,1,3,2,1,0,3,0}) {
+        auto pose=wall;
+        for (unsigned door=0;door<2;++door) if (state&(1u<<door)) {
+            for (unsigned i=0;i<4;++i) {
+                auto& p=pose.positions[k+4+4*door+i];
+                const double hinge=door ? 1.4 : -.6;
+                p.x+=hinge-p.y;
+                p.y=hinge;
+            }
+        }
+        two.exteriorChange=bool(two.mesh);
+        const bool report=!two.mesh || two.mesh->stats().frame!=1;
+        two.step(devices,pose,true,false,true,report);
+        if (two.exteriorChange) check(two.outerChanges!=0,"independent doors changed no distant labels");
+        two.sparse=!two.sparse;
+    }
+}
+
+void scaledGate(const std::vector<int>& devices,const std::filesystem::path& dir,
+                const std::filesystem::path& stationary,Level level) {
+    const auto plate=mesh::SurfaceMesh((dir/"gate.vtu").string()).geometry();
+    const auto cube=mesh::SurfaceMesh(stationary.string()).geometry();
+    const mesh::Geometry* bodies[]={&plate,&cube};
+    motion_io::VertexSequence frames(dir/"motion.txt",bodies);
+    Test t;
+    t.window.end[0]=7;
+    t.axes=PeriodicAxes::Y|PeriodicAxes::Z;
+    t.seeds={{3.5,-3.5,-3.5}};
+    t.level=level;
+    t.inspectGate=t.policy.predict=true;
+    for (unsigned i=0;i<=4;++i) {
+        auto moving=plate;
+        moving.positions=frames.read(i,0,plate);
+        t.sparse=i%2;
+        t.exteriorChange=i>0;
+        t.step(devices,combine(moving,cube),true,false,level<=7 || i==1);
+        if (i) check(t.outerChanges && t.changes.movedTriangles.size()==2,"missing remote gate update");
+    }
 }
 
 void run(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,
@@ -685,8 +837,10 @@ int main(int argc,char** argv) {
             return 0;
         }
         const bool connected=argc==5 && std::string_view(argv[4])=="--tail";
-        check(argc>=2 && argc<=5 && (argc!=5 || connected || std::string_view(argv[4])=="--feature-size"),
-              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail]]]");
+        const bool door=argc==5 && std::string_view(argv[4])=="--gate";
+        check(argc>=2 && argc<=5 && (argc!=5 || connected || door || std::string_view(argv[4])=="--feature-size"),
+              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail]]]"
+              " or window_ibm_test gate-directory stationary.vtu level --gate");
         int n;
         gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
         check(n>0,"select idle GPUs with CUDA_VISIBLE_DEVICES");
@@ -694,7 +848,8 @@ int main(int argc,char** argv) {
         std::iota(devices.rbegin(),devices.rend(),0);
         const auto level=argc>=4 ? std::stoi(argv[3]) : 9;
         check(level>=5 && level<=12,"test level must be in [5,12]");
-        if (connected) tail(devices,argv[1],std::stoi(argv[2]),level);
+        if (door) scaledGate(devices,argv[1],argv[2],level);
+        else if (connected) tail(devices,argv[1],std::stoi(argv[2]),level);
         else run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0,argc==5);
         std::cout<<"window checks passed on "<<n<<" devices\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}

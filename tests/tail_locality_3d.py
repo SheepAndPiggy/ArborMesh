@@ -25,7 +25,18 @@ def generate(folder, length, cycles):
                 faces.extend([(k,j,j+4),(k,j+4,k+4)])
     m=len(vertices)-4
     faces.extend([(0,3,2),(0,2,1),(m,m+1,m+2),(m,m+2,m+3)])
-    with (folder/'body.vtu').open('x') as out:
+    write_surface(folder/'body.vtu',vertices,faces)
+    with (folder/'tail.disp').open('x') as out:
+        for v in mode:
+            print(*v,file=out)
+    with (folder/'motion.txt').open('x') as out:
+        print('@mode tail.disp',file=out)
+        for i in range(8*(1+cycles)+1):
+            print(i,math.sin((i%8)*math.pi/4),file=out)
+
+
+def write_surface(path,vertices,faces):
+    with path.open('x') as out:
         print('<VTKFile type="UnstructuredGrid" version="0.1" byte_order="LittleEndian">',file=out)
         print(f'<UnstructuredGrid><Piece NumberOfPoints="{len(vertices)}" NumberOfCells="{len(faces)}">',file=out)
         print('<Points><DataArray type="Float64" NumberOfComponents="3" format="ascii">',file=out)
@@ -40,13 +51,6 @@ def generate(folder, length, cycles):
                 print(*row,file=out)
             print('</DataArray>',file=out)
         print('</Cells></Piece></UnstructuredGrid></VTKFile>',file=out)
-    with (folder/'tail.disp').open('x') as out:
-        for v in mode:
-            print(*v,file=out)
-    with (folder/'motion.txt').open('x') as out:
-        print('@mode tail.disp',file=out)
-        for i in range(8*(1+cycles)+1):
-            print(i,math.sin((i%8)*math.pi/4),file=out)
 
 
 def summarize(directory, cycles):
@@ -81,7 +85,8 @@ def summarize(directory, cycles):
         timed = frames[9:]
         summary = dict(variant=variant,length=length,level=level,steps=len(timed),
                        local_steps=sum(int(r['regions'])==2 for r in timed),
-                       first_s=frames[0]['update_s'])
+                       first_s=frames[0]['update_s'],first_update_s=frames[1]['update_s'],
+                       first_report_s=frames[1]['changes_s'])
         for field in ('leaves','input_vertices','lbvh_triangles','classified','balance_visits','balance_writes','assembled',
                       'window_pairs','halo_bytes','interface_host_bytes','lbvh_s','refine_s',
                       'balance_s','exchange_s','adjacency_s','classify_s','host_merge_s',
@@ -90,6 +95,9 @@ def summarize(directory, cycles):
         for field in ('added','removed','relabeled','moved_triangles','compared_leaves','comparison_bytes'):
             summary[field] = (format(statistics.median(float(r[field]) for r in timed), '.10g')
                               if all(not int(r['full_change']) for r in timed) else '')
+        summary['outside_relabeled'] = (
+            format(statistics.median(int(r['outside_relabeled']) for r in timed), '.10g')
+            if all('outside_relabeled' in r and not int(r['full_change']) for r in timed) else '')
         summary['p95_s'] = sorted(float(r['update_s']) for r in timed)[math.ceil(.95*len(timed))-1]
         summary['rss_kib'] = frames[-1]['rss_kib']
         summary['peak_bytes'] = '|'.join(peak[i] for i in sorted(peak))

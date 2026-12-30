@@ -6,6 +6,7 @@
 #include "PartitionTransfer.hpp"
 #include "WindowChanges3D.cuh"
 #include "WindowSeam.hpp"
+#include "WindowZones.cuh"
 #include "SplitClosure.hpp"
 #include "FieldRefinement.cuh"
 #include <thrust/scan.h>
@@ -313,6 +314,7 @@ struct UseWorkspace {
 
 struct Part {
     std::shared_ptr<Workspace> workspace;
+    std::unique_ptr<ExteriorZones> exterior;
     OcTreeData tree;
     surface::SurfaceData geometry;
     std::optional<feature::SizeField> sizing;
@@ -1021,6 +1023,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             p.border.reset();
         }
         if (!edge.empty()) capture(r,p,edge[r],labels);
+        if (seam && region->exterior) capture(r,p,seam->frozen[r],labels);
         for (auto seed:points[r]) {
             const auto i=p.tree.locateSeed(seed);
             std::uint8_t flags;
@@ -1037,15 +1040,17 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         }
     });
     const auto reconcile=Clock::now();
-    partition::WindowSeam::Blocked blocked;
-    if (!edge.empty()) blocked=seam->connect(g,plan.ranges,edge,borders);
+    if (!edge.empty()) seam->connect(g,plan.ranges,edge,borders);
+    const auto frozen=seam && region->exterior ? std::span<Border>(seam->frozen) : std::span<Border>{};
     const auto result=partition::stitch(g,plan.ranges,borders,
-                                        [&](auto task){s.workers->run(std::move(task));});
-    if (!edge.empty()) partition::WindowSeam::verify(blocked,result);
+                                        [&](auto task){s.workers->run(std::move(task));},frozen);
+    if (!edge.empty()) seam->resolve(borders,result);
     for (unsigned r=0;r<ranks;++r) {
         stats.hostInterfaceBytes+=borders[r].leaves.size()*(sizeof(HaloLeaf3D)+sizeof(unsigned))+
             result[r].ghosts.size()*sizeof(HaloLeaf3D)+s.offsets.size()*sizeof(std::uint64_t)+
-            result[r].faces.size()*sizeof(InterfaceFace3D)+result[r].fluidLabels.size()*sizeof(unsigned);
+            result[r].faces.size()*sizeof(InterfaceFace3D)+result[r].fluidLabels.size()*sizeof(unsigned)+
+            result[r].groups.size()*(sizeof(GroupMember)+2*sizeof(unsigned))+
+            result[r].ghostGroups.size()*sizeof(unsigned);
     }
     stats.merge=std::chrono::duration<double>(Clock::now()-reconcile).count();
     stats.classification+=stats.merge;
@@ -1062,8 +1067,11 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                                                      selected.size(),t.zones_.data());
         check(cudaGetLastError(),"classify partition");
         t.zonesValid_=true;
+        if (!result[r].groups.empty() || !result[r].ghostGroups.empty()) {
+            p.exterior=std::make_unique<ExteriorZones>();
+            p.exterior->build(t.labels_.data(),t.leafCount(),result[r]);
+        }
         t.labels_.reset();
-        if (seam && region->exterior) capture(r,p,seam->frozen[r],nullptr);
         if (region && !region->shell.empty() && !region->shell[r].empty()) {
             auto& rows=region->shell[r];
             p.border.upload(rows);
@@ -1104,6 +1112,37 @@ void MultiGpuIbm3D::comparePrevious(const MultiGpuIbm3D& old,WindowChanges3D& ch
     for (auto& p:state_->parts) buffers.push_back(p->exchange());
     partition::compareWindow(old,*this,h.plan.codes,old.state_->history->published,h.published,
                              h.options.forceStaging,buffers,run,changes);
+}
+
+void MultiGpuIbm3D::describeExterior(std::span<const unsigned> open,WindowChanges3D& changes) {
+    std::map<MortonCode,RootChange3D> rows;
+    for (unsigned r=0;r<rankCount();++r) {
+        auto& p=*state_->parts[r];
+        if (!p.exterior) continue;
+        check(cudaSetDevice(device(r)),"inspect exterior device");
+        p.exterior->describe(view(r),open,rows);
+    }
+    for (const auto& [key,row]:rows) changes.roots.push_back(row);
+    std::sort(changes.roots.begin(),changes.roots.end(),[](const auto& a,const auto& b){return a.code<b.code;});
+}
+
+void MultiGpuIbm3D::updateExterior(MultiGpuIbm3D& exterior,std::span<const unsigned> open) {
+    // Reuse the active workers, but keep the background buffers outside
+    // their temporary pools. All ranks finish before any view is changed.
+    auto& parts=exterior.state_->parts;
+    state_->workers->run([&](unsigned r) {
+        auto& p=*parts[r];
+        if (!p.exterior) return;
+        check(cudaSetDevice(exterior.device(r)),"bind exterior device");
+        try {
+            p.exterior->prepare(exterior.view(r),open);
+        } catch (...) {
+            cudaStreamSynchronize(nullptr);
+            throw;
+        }
+        check(cudaStreamSynchronize(nullptr),"complete exterior update");
+    });
+    for (auto& p:parts) if (p->exterior) p->exterior->publish(p->tree.zones_,p->ghosts,open);
 }
 
 void MultiGpuIbm3D::updateGeometry(const mesh::Geometry& wall) {

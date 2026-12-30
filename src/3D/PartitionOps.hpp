@@ -152,17 +152,21 @@ OCTREE_HD void mark(OcTreeDeviceView t,Range local,MortonCode code,Level level,
 
 // Host reconciliation stores only interface leaves, local component IDs on
 // that interface, and seed labels. Interior leaves stay on their devices.
+struct GroupMember {unsigned local,group;};
 struct Border {
     std::vector<HaloLeaf3D> leaves;
     std::vector<unsigned> labels,seeds;
+    std::vector<GroupMember> through; // local labels joined through a frozen exterior component
 };
 struct Stitch {
     std::vector<InterfaceFace3D> faces;
     std::vector<HaloLeaf3D> ghosts;
     std::vector<unsigned> fluidLabels;
+    std::vector<GroupMember> groups,ghostGroups; // exterior labels and ghost slots by component
 };
 using ForRanks=std::function<void(std::function<void(unsigned)>)>;
 std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> ranges,
-                           std::span<Border> border,const ForRanks& run={});
+                           std::span<Border> border,const ForRanks& run={},
+                           std::span<Border> exterior={});
 
 } // namespace octree::partition
