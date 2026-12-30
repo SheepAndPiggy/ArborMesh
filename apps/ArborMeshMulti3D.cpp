@@ -236,9 +236,9 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             wall.triangles.push_back({base+t.v0,base+t.v1,base+t.v2});
         wall.positions.resize(wall.positions.size()+body->positions.size());
     }
-    auto coordinates=[&](std::size_t i,std::size_t b) {
+    auto coordinates=[&](std::size_t i,std::size_t b,std::span<const unsigned> ids={}) {
         mesh::Geometry posed;
-        posed.positions=shapes ? shapes->read(i,b,*bodies[b]) : bodies[b]->positions;
+        posed.positions=shapes ? shapes->read(i,b,*bodies[b],ids) : bodies[b]->positions;
         if (!o.motion.empty()) octree::transform(posed,poses.poses[o.independent ? i*bodies.size()+b : i]);
         for (auto p:posed.positions)
             if (!(p.x>o.domain.min.x && p.x<o.domain.max.x && p.y>o.domain.min.y &&
@@ -246,28 +246,51 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                 throw std::invalid_argument("moving wall outside domain at frame "+std::to_string(i));
         return std::move(posed.positions);
     };
+    const auto scanStart=Clock::now();
     std::vector<bool> fixed(bodies.size());
+    std::vector<std::vector<unsigned>> support(bodies.size());
+    const bool local=o.window && !o.policy.sizing;
+    bool sparse=false;
     for (std::size_t b=0;b<bodies.size();++b) {
         const auto& track=poses.tracks[o.independent ? b : 0];
-        fixed[b]=(!shapes || shapes->usesReferenceOnly(b)) &&
-            std::all_of(track.begin(),track.end(),[&](const auto& p) {
-                auto same=[](auto a,auto b){return a.x==b.x && a.y==b.y && a.z==b.z;};
-                const auto& f=track.front();
-                return same(f.pivot,p.pivot) && same(f.axis,p.axis) &&
-                       same(f.translation,p.translation) && f.radians==p.radians;
-            });
+        const bool stationary=std::all_of(track.begin(),track.end(),[&](const auto& p) {
+            auto same=[](auto a,auto b){return a.x==b.x && a.y==b.y && a.z==b.z;};
+            const auto& f=track.front();
+            return same(f.pivot,p.pivot) && same(f.axis,p.axis) &&
+                   same(f.translation,p.translation) && f.radians==p.radians;
+        });
+        fixed[b]=stationary && (!shapes || shapes->usesReferenceOnly(b));
+        if (local && stationary && shapes && !fixed[b] && !shapes->weights(0).empty()) {
+            auto ids=shapes->modalSupport(b);
+            if (ids.empty()) fixed[b]=true;
+            else if (ids.size()<bodies[b]->positions.size()) support[b]=std::move(ids);
+        }
+        sparse|=local && (fixed[b] || !support[b].empty());
     }
-    const bool sparse=o.window && !o.policy.sizing && std::find(fixed.begin(),fixed.end(),true)!=fixed.end();
     std::vector<octree::VertexUpdate3D> edits;
     auto selected=o.window;
     if (o.automaticWindow) {
-        const auto start=Clock::now();
         octree::MotionBounds3D bounds;
         for (std::size_t b=0;b<bodies.size();++b) if (!fixed[b]) {
-            mesh::Geometry first{coordinates(0,b),bodies[b]->triangles};
+            const auto& ids=support[b];
+            mesh::Geometry first;
+            first.positions=coordinates(0,b);
+            if (ids.empty()) first.triangles=bodies[b]->triangles;
+            else {
+                // Keep the stationary corners of every incident triangle
+                // in the envelope. A vertex-only bound can be too small.
+                std::vector<std::uint8_t> live(first.positions.size());
+                for (auto id:ids) live[id]=1;
+                for (auto t:bodies[b]->triangles)
+                    if (live.at(t.v0) || live.at(t.v1) || live.at(t.v2)) first.triangles.push_back(t);
+            }
             auto current=first;
             for (std::size_t i=1;i<poses.times.size();++i) {
-                current.positions=coordinates(i,b);
+                if (ids.empty()) current.positions=coordinates(i,b);
+                else {
+                    const auto points=coordinates(i,b,ids);
+                    for (unsigned j=0;j<ids.size();++j) current.positions[ids[j]]=points[j];
+                }
                 bounds.include(first,current);
             }
         }
@@ -275,7 +298,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         selected=bounds.select(grid,o.level,o.policy);
         std::cout<<"window_roots="<<selected->begin[0]<<','<<selected->begin[1]<<','<<selected->begin[2]
                  <<','<<selected->end[0]<<','<<selected->end[1]<<','<<selected->end[2]
-                 <<" window_scan_s="<<elapsed(start)<<'\n';
+                 <<" window_scan_s="<<elapsed(scanStart)<<'\n';
     }
     if (!dir.empty()) {
         if (!std::filesystem::create_directory(dir)) throw std::invalid_argument("use a new motion directory");
@@ -288,12 +311,15 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         unsigned base=0;
         for (std::size_t b=0;b<bodies.size();++b) {
             if (!i || !fixed[b]) {
-                const auto points=coordinates(i,b);
-                if (edit) for (unsigned j=0;j<points.size();++j) {
-                    const auto p=points[j],q=wall.positions[base+j];
-                    if (p.x!=q.x || p.y!=q.y || p.z!=q.z) edits.push_back({base+j,p});
+                const auto ids=i ? std::span<const unsigned>(support[b]) : std::span<const unsigned>{};
+                const auto points=coordinates(i,b,ids);
+                if (!edit && ids.empty()) std::copy(points.begin(),points.end(),wall.positions.begin()+base);
+                else for (unsigned j=0;j<points.size();++j) {
+                    const auto k=base+(ids.empty() ? j : ids[j]);
+                    const auto p=points[j],q=wall.positions[k];
+                    if (edit && (p.x!=q.x || p.y!=q.y || p.z!=q.z)) edits.push_back({k,p});
+                    wall.positions[k]=p;
                 }
-                std::copy(points.begin(),points.end(),wall.positions.begin()+base);
             }
             base+=unsigned(bodies[b]->positions.size());
         }

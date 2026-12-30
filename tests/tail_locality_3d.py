@@ -60,7 +60,11 @@ def summarize(directory, cycles):
     for path in sorted(directory.glob('*.log')):
         variant, length, level = path.stem.rsplit('-', 2)
         frames, peak = [], {}
+        scan = ''
         for line in path.read_text().splitlines():
+            if line.startswith('window_roots='):
+                scan = dict(token.split('=', 1) for token in line.split())['window_scan_s']
+                continue
             if not line.startswith(('frame=', 'device=')):
                 continue
             row = dict(token.split('=', 1) for token in line.split())
@@ -85,7 +89,7 @@ def summarize(directory, cycles):
         timed = frames[9:]
         summary = dict(variant=variant,length=length,level=level,steps=len(timed),
                        local_steps=sum(int(r['regions'])==2 for r in timed),
-                       first_s=frames[0]['update_s'],first_update_s=frames[1]['update_s'],
+                       window_scan_s=scan,first_s=frames[0]['update_s'],first_update_s=frames[1]['update_s'],
                        first_report_s=frames[1]['changes_s'])
         for field in ('leaves','input_vertices','lbvh_triangles','classified','balance_visits','balance_writes','assembled',
                       'window_pairs','halo_bytes','interface_host_bytes','lbvh_s','refine_s',

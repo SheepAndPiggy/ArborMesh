@@ -117,20 +117,46 @@ public:
         return std::span(weights_).subspan(frame*width_,width_);
     }
 
-    std::vector<mesh::Vec3d> read(std::size_t frame, std::size_t body, const mesh::Geometry& ref) const {
+    // With a fixed rigid pose only nonzero entries of time-varying
+    // columns can move. Keep all columns when evaluating these points.
+    std::vector<unsigned> modalSupport(std::size_t body) const {
+        const auto& b=basis_.at(body);
+        const auto n=b.values.size()/(b.columns.size()+1);
+        if (n>UINT32_MAX) throw std::length_error("too many modal vertices");
+        std::vector<unsigned> columns;
+        for (unsigned j=0;j<b.columns.size();++j) {
+            const auto col=b.columns[j];
+            for (std::size_t i=1;i<times_.size();++i) if (weights(i)[col]!=weights(0)[col]) {
+                columns.push_back(j);
+                break;
+            }
+        }
+        std::vector<unsigned> ids;
+        for (unsigned i=0;i<n;++i) for (auto j:columns) {
+            const auto& v=b.values[(j+1)*n+i];
+            if (v.x!=0. || v.y!=0. || v.z!=0.) {ids.push_back(i);break;}
+        }
+        return ids;
+    }
+
+    std::vector<mesh::Vec3d> read(std::size_t frame, std::size_t body, const mesh::Geometry& ref,
+                                 std::span<const unsigned> selection={}) const {
         if (width_) {
             const auto& b=basis_.at(body);
             const BasisView mode{b.values.data(),b.columns.data(),ref.positions.size(),b.columns.size()};
-            std::vector<mesh::Vec3d> points(mode.points);
+            std::vector<mesh::Vec3d> points(selection.empty() ? mode.points : selection.size());
             const auto c=weights(frame);
-            for (std::size_t i=0;i<mode.points;++i) {
-                const auto p=mode.at(i,c.data());
+            for (std::size_t i=0;i<points.size();++i) {
+                const auto id=selection.empty() ? i : selection[i];
+                if (id>=mode.points) throw std::out_of_range("invalid modal vertex");
+                const auto p=mode.at(id,c.data());
                 if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
                     throw std::invalid_argument("non-finite modal position at frame "+std::to_string(frame));
                 points[i]=p;
             }
             return points;
         }
+        if (!selection.empty()) throw std::invalid_argument("vertex selection requires modal input");
         const auto& path=rows_.at(frame).at(body);
         if (path.empty()) return ref.positions;
         const auto where="deformation frame "+std::to_string(frame)+", body "+std::to_string(body+1)+

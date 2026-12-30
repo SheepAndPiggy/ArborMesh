@@ -380,6 +380,29 @@ struct Test {
     }
 };
 
+void modalInput(const std::filesystem::path& dir) {
+    const auto body=mesh::SurfaceMesh((dir/"body.vtu").string()).geometry();
+    const mesh::Geometry* bodies[]={&body};
+    motion_io::VertexSequence motion(dir/"motion.txt",bodies);
+    const auto ids=motion.modalSupport(0);
+    check(ids.size()==12 && std::is_sorted(ids.begin(),ids.end()),"unexpected moving modal vertices");
+    auto positions=motion.read(0,0,body);
+    check(positions.front().z==body.positions.front().z+.001,"lost constant shape offset");
+    for (std::size_t i=1;i<motion.times().size();++i) {
+        const auto full=motion.read(i,0,body);
+        const auto subset=motion.read(i,0,body,ids);
+        for (unsigned k=0;k<ids.size();++k) positions.at(ids[k])=subset.at(k);
+        for (unsigned k=0;k<positions.size();++k) {
+            const auto p=positions[k],q=full[k];
+            check(p.x==q.x && p.y==q.y && p.z==q.z,"sparse modal coordinates differ");
+        }
+    }
+    const unsigned missing[]={unsigned(positions.size())};
+    try {motion.read(0,0,body,missing);}
+    catch (const std::out_of_range&) {return;}
+    throw std::runtime_error("invalid modal index accepted");
+}
+
 void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int length,Level level) {
     const auto folder=dir/std::to_string(length);
     const auto body=mesh::SurfaceMesh((folder/"body.vtu").string()).geometry();
@@ -391,10 +414,12 @@ void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int l
     t.level=level;
     t.policy.predict=true;
     MotionBounds3D bounds;
-    auto posed=body;
-    for (unsigned i=0;i<=8;++i) {
+    auto first=body;
+    first.positions=motion.read(0,0,body);
+    auto posed=first;
+    for (unsigned i=1;i<=8;++i) {
         posed.positions=motion.read(i,0,body);
-        bounds.include(body,posed);
+        bounds.include(first,posed);
     }
     t.window=bounds.select(OcTreeData::describeGrid(t.domain,t.spacing,false,t.axes),level,t.policy);
     for (unsigned i=0;i<=8;++i) {
@@ -419,7 +444,7 @@ void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int l
         sized.policy.sizing.emplace();
         sized.policy.sizing->gradation=2.5;
         sized.policy.sizing->stableContacts=true;
-        sized.step(devices,body,false);
+        sized.step(devices,first,false);
         posed.positions=motion.read(1,0,body);
         sized.step(devices,posed,false);
     }
@@ -829,6 +854,11 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
 
 int main(int argc,char** argv) {
     try {
+        if (argc==3 && std::string_view(argv[2])=="--modal-only") {
+            modalInput(argv[1]);
+            std::cout<<"CPU modal input passed\n";
+            return 0;
+        }
         if (argc==3 && std::string_view(argv[2])=="--bounds-only") {
             const std::filesystem::path dir(argv[1]);
             checkBounds(mesh::SurfaceMesh((dir/"moving.vtu").string()).geometry(),
