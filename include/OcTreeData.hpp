@@ -377,7 +377,10 @@ private:
     // Morton order. In local balance, bvh re-tests children of CUT leaves
     // before the next balance round.
     std::size_t splitMarked(const std::uint8_t* split, const std::uint8_t* keep,
-                            surface::LbvhView bvh = {}, unsigned limit = 0);
+                            surface::LbvhView bvh = {}, unsigned limit = 0, bool primary = false);
+
+    // Uniform-depth IBM on a subset of bare roots, before balance.
+    void refinePrimary(const surface::SurfaceData& surface, Level target);
 
     // Fills front_ with the indices of leaves whose state is non-zero.
     std::size_t collectFront();

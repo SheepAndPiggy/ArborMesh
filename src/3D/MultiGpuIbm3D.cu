@@ -651,18 +651,17 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             std::vector<MortonCode> active;
             for (auto i=first;i<end;++i) if (dirty[i]) active.push_back(plan.codes[i]);
             t.codes_.upload(active);
-            t.state_.resizeDiscard(active.size());
         } else {
             t.codes_.upload(plan.codes.data()+first,end-first);
             // Outside the full size-field support an unchanged root
             // cannot require geometry refinement. Balance may still split it.
-            t.state_.upload(dirty.data()+first,end-first);
+            if (options.sizing) t.state_.upload(dirty.data()+first,end-first);
             if (prior) p.reused=std::count(dirty.begin()+first,dirty.begin()+end,0);
         }
         t.levels_.resizeDiscard(t.leafCount());
         t.levels_.fillBytes(kBaseLevel);
         t.flags_.resizeDiscard(t.leafCount());
-        t.flags_.fillBytes(0);
+        if (options.sizing) t.flags_.fillBytes(0);
     });
     struct Refit {
         std::vector<unsigned> offsets;
@@ -672,7 +671,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     std::vector<Refit> refits(prior && !options.sizing ? ranks : 0);
     if (!options.sizing) s.run(stats.refine,[&](unsigned r,Part& p) {
         auto& t=p.tree;
-        if (t.leafCount()) t.refineToSurface(p.geometry,level);
+        if (t.leafCount()) t.refinePrimary(p.geometry,level);
         p.geometry={};
         if (!prior) return;
         const auto first=plan.first[r],end=plan.first[r+1];
@@ -1106,8 +1105,10 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 t.codes_.swap(t.nextCodes_);
                 t.levels_.swap(t.nextLevels_);
                 t.flags_.swap(t.nextFlags_);
-                t.state_.resizeDiscard(t.leafCount());
-                t.state_.fillBytes(0);
+                if (options.sizing) {
+                    t.state_.resizeDiscard(t.leafCount());
+                    t.state_.fillBytes(0);
+                }
             });
             constexpr auto bytes=sizeof(MortonCode)+sizeof(Level)+sizeof(std::uint8_t);
             for (const auto& p:s.parts) stats.migrationPeerBytes+=p->peerMoved*bytes;

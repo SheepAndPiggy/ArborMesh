@@ -395,7 +395,7 @@ __global__ void scatterFamilies(OcTreeDeviceView tree, const std::uint8_t* split
             out.codes[j]=tree.codes[i];
             out.levels[j]=tree.levels[i];
             out.flags[j]=tree.flags[i];
-            out.state[j]=keep && keep[i];
+            if (out.state) out.state[j]=keep && keep[i];
         }
     }
     __syncthreads();
@@ -407,8 +407,8 @@ __global__ void scatterFamilies(OcTreeDeviceView tree, const std::uint8_t* split
             surface::boxIntersectsSurface(bvh,cellBox(tree.grid,code,level)));
         out.codes[j]=code;
         out.levels[j]=level;
-        out.flags[j]=LeafFresh|LeafPending|(cut ? LeafSurface : LeafNone);
-        out.state[j]=1;
+        out.flags[j]=(out.state ? LeafFresh|LeafPending : LeafNone)|(cut ? LeafSurface : LeafNone);
+        if (out.state) out.state[j]=1;
     }
 }
 
@@ -627,7 +627,7 @@ std::size_t OcTreeData::collectFront() {
 }
 
 std::size_t OcTreeData::splitMarked(
-    const std::uint8_t* split, const std::uint8_t* keep, surface::LbvhView bvh, unsigned limit
+    const std::uint8_t* split, const std::uint8_t* keep, surface::LbvhView bvh, unsigned limit, bool primary
 ) {
     const std::size_t n = leafCount();
     if (n == 0) {
@@ -636,7 +636,7 @@ std::size_t OcTreeData::splitMarked(
     // The front has already been consumed on this stream. A prefix
     // of split counts fits in 32 bits even when the output would not.
     front_.resizeDiscard(n);
-    if (split==split_.data()) {
+    if (primary || split==split_.data()) {
         // Internal refinement and balance kernels already enforce their level caps.
         gpu::detail::withScratch([&](auto exec) {
             thrust::transform_inclusive_scan(exec,split,split+n,front_.data(),IsSplit{},thrust::plus<unsigned>{});
@@ -663,16 +663,28 @@ std::size_t OcTreeData::splitMarked(
     nextCodes_.resizeDiscard(total);
     nextLevels_.resizeDiscard(total);
     nextFlags_.resizeDiscard(total);
-    nextState_.resizeDiscard(total);
-    const SplitOutput out{nextCodes_.data(),nextLevels_.data(),nextFlags_.data(),nextState_.data()};
+    if (!primary) nextState_.resizeDiscard(total);
+    const SplitOutput out{nextCodes_.data(),nextLevels_.data(),nextFlags_.data(),
+                          primary ? nullptr : nextState_.data()};
     scatterFamilies<<<blocksFor(n),kBlockSize>>>(deviceView(),split,keep,front_.data(),bvh,out);
     checkLaunch("emit kept leaves and children");
     codes_.swap(nextCodes_);
     levels_.swap(nextLevels_);
     flags_.swap(nextFlags_);
-    state_.swap(nextState_);
+    if (!primary) state_.swap(nextState_);
     zonesValid_ = false;
     return splits;
+}
+
+void OcTreeData::refinePrimary(const surface::SurfaceData& surface,Level target) {
+    // At the start of wave d every surviving CUT has level d. Clear
+    // leaves stay clear, and all CUTs split until the common target.
+    // Classify children in the scatter. Only the resulting CUT bit is
+    // needed for the next scan, including when no child intersects.
+    flags_.fillBytes(LeafSurface);
+    updateSurfaceFlags(surface,LeafSurface);
+    for (Level d=kBaseLevel;d<target;++d)
+        if (!splitMarked(flags_.data(),nullptr,surface.view(),0,true)) break;
 }
 
 RefineStats OcTreeData::refineToSurface(

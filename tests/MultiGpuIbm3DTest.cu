@@ -463,9 +463,11 @@ void verify(const std::vector<int>& devices,PeriodicAxes axes,bool staged,double
     gpu::check(cudaGetDevice(&active),"check restored CUDA device");
     require(active==0 && result.rankCount()==ranks,"device mismatch");
     const auto& stats=result.stats();
-    require(stats.directBalance==!sized && (sized || stats.balanceWrites<=reference.codes.size()),
+    require(stats.directBalance==(!sized && level>kBaseLevel) && (sized || stats.balanceWrites<=reference.codes.size()),
             "unexpected balance path or multiple layout writes");
-    require(stats.waveBytes && stats.hostInterfaceBytes && (!staged || !stats.peerCopy),"no exchange");
+    const auto empty=std::none_of(reference.flags.begin(),reference.flags.end(),[](auto f){return f&LeafSurface;});
+    require((empty ? !stats.waveBytes : bool(stats.waveBytes)) && stats.hostInterfaceBytes &&
+            (!staged || !stats.peerCopy),"unexpected interface traffic");
     require(stats.waveBytes==stats.peerBytes+stats.stagedBytes,"missing communication counts");
     require(stats.maxAfter<=stats.maxBefore && stats.migrationPeerBytes+stats.migrationStagedBytes==
             stats.migratedLeaves*10 && (!staged || !stats.migrationPeerBytes),"invalid migration totals");
@@ -509,6 +511,11 @@ int main(int argc,char** argv) {
         exteriorReport(false);
         temporaryStorage();
         peerPackets(devices.back());
+        // A face on z=0 touches both closed half-spaces. Exercise the
+        // root-only case, actual children and an entirely clear lattice.
+        verify(devices,PeriodicAxes::Y,false,-.39,false,false,1);
+        verify(devices,PeriodicAxes::Y,true,-.39,false,false,4);
+        verify(devices,PeriodicAxes::All,false,3.,false);
         for (unsigned axes=0;axes<8;++axes) {
             verify(devices,PeriodicAxes(axes),false,0.,false);
             verify(devices,PeriodicAxes(axes),true,-.41,false);
@@ -522,6 +529,6 @@ int main(int argc,char** argv) {
         verify(devices,PeriodicAxes::All,false,-.41,false,true,5,0,true,true);
         moving(devices,false);
         moving(devices,true);
-        std::cout<<"34 same-mesh comparisons passed\n";
+        std::cout<<"37 same-mesh comparisons passed\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }
