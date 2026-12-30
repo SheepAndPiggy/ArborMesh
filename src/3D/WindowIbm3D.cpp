@@ -16,27 +16,33 @@ using Mesh=std::unique_ptr<MultiGpuIbm3D>;
 // triangles whose bounds can reach the window, in original input order.
 struct LocalSurface {
     std::vector<unsigned> vertices;
+    std::vector<unsigned> inputFaces;
     std::vector<mesh::Triangle> triangles;
 
     void select(const mesh::Geometry& wall,const surface::BoxD& box) {
         std::vector<unsigned> remap(wall.positions.size(),UINT32_MAX);
-        std::vector<mesh::Triangle> kept;
-        for (const auto t:wall.triangles) {
+        std::vector<unsigned> kept;
+        for (std::size_t i=0;i<wall.triangles.size();++i) {
+            const auto t=wall.triangles[i];
             const auto a=wall.positions[t.v0],b=wall.positions[t.v1],c=wall.positions[t.v2];
             auto outside=[&](double x,double y,double z,int d) {
                 return std::max({x,y,z})<box.lo[d] || std::min({x,y,z})>box.hi[d];
             };
             if (outside(a.x,b.x,c.x,0) || outside(a.y,b.y,c.y,1) || outside(a.z,b.z,c.z,2)) continue;
-            kept.push_back(t);
+            kept.push_back(unsigned(i));
             remap[t.v0]=remap[t.v1]=remap[t.v2]=0;
         }
         if (kept.empty() || kept.size()==wall.triangles.size()) return;
-        triangles=std::move(kept);
+        inputFaces=std::move(kept);
         for (std::size_t i=0;i<remap.size();++i) if (!remap[i]) {
             remap[i]=unsigned(vertices.size());
             vertices.push_back(unsigned(i));
         }
-        for (auto& t:triangles) t={remap[t.v0],remap[t.v1],remap[t.v2]};
+        triangles.reserve(inputFaces.size());
+        for (const auto i:inputFaces) {
+            const auto t=wall.triangles[i];
+            triangles.push_back({remap[t.v0],remap[t.v1],remap[t.v2]});
+        }
     }
 
     mesh::Geometry extract(const mesh::Geometry& wall) const {
@@ -360,21 +366,24 @@ struct WindowIbm3D::State {
         return true;
     }
 
-    bool advance(const mesh::Geometry& wall,bool first,WindowChanges3D* changes) {
+    bool advance(const mesh::Geometry& wall,bool first,WindowChanges3D* changes,
+                 const mesh::Geometry* localPrevious=nullptr) {
         Subdomain inner{&window,false,{},fieldLimits,interior};
         Mesh next;
         try {
-            if (subset.triangles.empty()) next=build(wall,inner,active.get());
+            if (localPrevious || subset.triangles.empty()) next=build(wall,inner,active.get());
             else next=build(subset.extract(wall),inner,active.get());
         }
-        catch (const partition::ExteriorFieldChanged&) {return false;}
+        catch (const partition::WindowInvalidated&) {return false;}
         if (!next->stats().layoutHeld && !certify(inner,zone)) return false;
         if (changes) {
             const auto begin=Clock::now();
             DeviceGuard restore;
             next->comparePrevious(*active,*changes);
-            markGeometry(grid,previous,*changes);
+            markGeometry(grid,localPrevious ? *localPrevious : previous,*changes);
             markGeometry(grid,wall,*changes);
+            if (localPrevious)
+                for (auto& id:changes->movedTriangles) id=subset.inputFaces.at(id);
             adjacentRoots(grid,shell,changes->roots);
             changes->seconds=std::chrono::duration<double>(Clock::now()-begin).count();
         }
@@ -399,29 +408,32 @@ struct WindowIbm3D::State {
         return true;
     }
 
-    void update(const mesh::Geometry& wall,WindowChanges3D* report=nullptr) {
+    void hold() {
+        const auto roots=stats.rootCount;
+        std::uint64_t retained=0;
+        for (auto* part:{background.get(),active.get()}) if (part)
+            for (unsigned r=0;r<part->rankCount();++r) retained+=part->view(r).count;
+        auto memory=std::move(stats.workspace);
+        stats={};
+        stats.workspace=std::move(memory);
+        stats.held=stats.layoutHeld=true;
+        stats.rootCount=roots;
+        stats.reusedLeaves=retained;
+    }
+
+    void update(const mesh::Geometry& wall,WindowChanges3D* report=nullptr,bool requireFull=false) {
         const auto start=Clock::now();
         const auto frame=stats.frame+1;
         WindowChanges3D pending;
         pending.from=stats.frame;
         pending.to=frame;
         bool held=false;
-        bool local=frame==1 ? prepare(wall) : bool(active);
+        bool local=frame==1 ? prepare(wall) : active && !requireFull;
         if (frame!=1) {
             const auto changes=partition::changedBounds(previous,wall,false,report ? &pending.movedTriangles : nullptr);
             if (changes.before.lo[0]>changes.before.hi[0]) {
-                const auto roots=stats.rootCount;
-                std::uint64_t retained=0;
-                for (auto* part:{background.get(),active.get()}) if (part)
-                    for (unsigned r=0;r<part->rankCount();++r) retained+=part->view(r).count;
-                auto memory=std::move(stats.workspace);
-                stats={};
-                stats.workspace=std::move(memory);
-                stats.held=true;
-                stats.layoutHeld=true;
+                hold();
                 held=true;
-                stats.rootCount=roots;
-                stats.reusedLeaves=retained;
             } else local &= contained(changes.before) && contained(changes.after);
         }
         if (!held) {
@@ -445,6 +457,70 @@ struct WindowIbm3D::State {
         if (report) *report=std::move(pending);
         stats.total=std::chrono::duration<double>(Clock::now()-start).count();
     }
+
+    void edit(std::span<const VertexUpdate3D> updates,WindowChanges3D* report) {
+        const auto start=Clock::now();
+        bool sorted=true,changed=false;
+        for (std::size_t i=0;i<updates.size();++i) {
+            const auto& [id,p]=updates[i];
+            if (id>=previous.positions.size() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+                throw std::invalid_argument("invalid window vertex update");
+            if (i && updates[i-1].vertex>=id) sorted=false;
+            const auto old=previous.positions[id];
+            changed|=old.x!=p.x || old.y!=p.y || old.z!=p.z;
+        }
+        if (!sorted) {
+            std::vector<unsigned> ids;
+            ids.reserve(updates.size());
+            for (const auto& u:updates) ids.push_back(u.vertex);
+            std::sort(ids.begin(),ids.end());
+            if (std::adjacent_find(ids.begin(),ids.end())!=ids.end())
+                throw std::invalid_argument("repeated window vertex ID");
+        }
+        WindowChanges3D pending;
+        pending.from=stats.frame;
+        pending.to=stats.frame+1;
+        if (!changed) hold();
+        else {
+            bool published=false;
+            const bool compact=active && !subset.triangles.empty();
+            if (compact) {
+                auto old=subset.extract(previous);
+                auto candidate=old;
+                bool inside=true;
+                const auto& ids=subset.vertices;
+                auto it=ids.begin();
+                for (const auto& [id,p]:updates) {
+                    const auto q=previous.positions[id];
+                    if (p.x==q.x && p.y==q.y && p.z==q.z) continue;
+                    if (sorted) {
+                        while (it!=ids.end() && *it<id) ++it;
+                    } else it=std::lower_bound(ids.begin(),ids.end(),id);
+                    if (it==ids.end() || *it!=id) {inside=false;break;}
+                    candidate.positions[it-ids.begin()]=p;
+                }
+                if (inside) {
+                    const auto bounds=partition::changedBounds(old,candidate,false,
+                        report ? &pending.movedTriangles : nullptr);
+                    // A vertex shared with an excluded face is necessarily
+                    // outside the window, so its old bounds fail this test.
+                    if (contained(bounds.before) && contained(bounds.after))
+                        published=advance(candidate,false,report ? &pending : nullptr,&old);
+                }
+            }
+            if (!published) {
+                auto full=previous;
+                for (const auto& u:updates) full.positions[u.vertex]=u.position;
+                update(full,report,compact);
+                stats.total=std::chrono::duration<double>(Clock::now()-start).count();
+                return;
+            }
+            for (const auto& u:updates) previous.positions[u.vertex]=u.position;
+        }
+        stats.frame=pending.to;
+        if (report) *report=std::move(pending);
+        stats.total=std::chrono::duration<double>(Clock::now()-start).count();
+    }
 };
 
 WindowIbm3D::WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
@@ -458,6 +534,10 @@ WindowIbm3D::~WindowIbm3D()=default;
 void WindowIbm3D::updateGeometry(const mesh::Geometry& wall) {state_->update(wall);}
 void WindowIbm3D::updateGeometry(const mesh::Geometry& wall,WindowChanges3D& changes) {
     state_->update(wall,&changes);
+}
+void WindowIbm3D::updateVertices(std::span<const VertexUpdate3D> updates) {state_->edit(updates,nullptr);}
+void WindowIbm3D::updateVertices(std::span<const VertexUpdate3D> updates,WindowChanges3D& changes) {
+    state_->edit(updates,&changes);
 }
 unsigned WindowIbm3D::regionCount() const {return state_->active ? 2 : 1;}
 const MultiGpuIbm3D& WindowIbm3D::region(unsigned i) const {

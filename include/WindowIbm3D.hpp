@@ -50,6 +50,11 @@ struct WindowChanges3D {
     std::vector<RootChange3D> roots; // Morton sorted, includes index-only changes
 };
 
+struct VertexUpdate3D {
+    mesh::VertexID vertex; // original input order, zero based
+    mesh::Vec3d position;  // absolute world coordinates
+};
+
 // A moving IBM mesh with one fixed root window. Region 0 is the retained
 // background and region 1 the advancing window. A single region means
 // full-domain fallback. Offsets and interface tables are region-local.
@@ -64,6 +69,10 @@ public:
     // Optional sparse report. A rejected update leaves both the mesh
     // and the caller's last report unchanged.
     void updateGeometry(const mesh::Geometry& wall,WindowChanges3D& changes);
+    // Unlisted vertices keep their last position. Reject repeated or
+    // out-of-range IDs and non-finite coordinates before publishing.
+    void updateVertices(std::span<const VertexUpdate3D> updates);
+    void updateVertices(std::span<const VertexUpdate3D> updates,WindowChanges3D& changes);
     unsigned regionCount() const;
     const MultiGpuIbm3D& region(unsigned i) const;
     WindowFaces3D boundary(unsigned i,unsigned rank) const;

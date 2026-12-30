@@ -39,7 +39,7 @@ struct Roots {
 Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=nullptr,bool exterior=false);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
 
-struct ExteriorFieldChanged {};
+struct WindowInvalidated {};
 struct Subdomain {
     const RootWindow3D* window=nullptr;
     bool exterior=false;

@@ -463,6 +463,10 @@ cmake --build build -j 2 --target arbormesh_multi3d
 
 在窗口命令中追加 `--changes` 可统计每步新增叶 `added`、删除叶 `removed` 和保留叶中的标记或区域变化 `relabeled`。`moved_triangles` 是坐标发生变化的输入三角面数。`full_change=1` 表示本帧需要读取完整布局，不能把该行的增删零值理解为没有变化。统计会计入更新时间，需要单独测建网速度时请省略此选项。
 
+多个物体中只有一部分运动时，在 `--deform` 清单里给静止物体的每一行填 `-`。若还使用 `--body-motion`，让它在各帧保持相同姿态。标准 IBM 窗口会自动跳过静止物体的重复输入，`input_vertices` 显示本帧提交的顶点数。首帧需要完整输入。使用 `--feature-size` 或已切回完整域时仍会提交完整坐标。
+
+若出现 `IBM seed intersects surface`，请检查 `--seed` 指定的位置是否在某一帧落入物面切过的单元。窗口内部的辅助点被物面穿过时，程序会自动切回完整域并使用原来的 `--seed`。
+
 ## 三维近壁体网格预检
 
 可单独检查 HEX8、HEX27、TET4 和 TET10。只读取文件，无需 GPU。第二条命令另外要求最小归一化 Jacobian 达到 0.1，阈值按项目要求选择。

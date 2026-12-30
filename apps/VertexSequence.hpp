@@ -106,6 +106,10 @@ public:
     }
 
     const std::vector<double>& times() const { return times_; }
+    bool usesReferenceOnly(std::size_t body) const {
+        if (width_) return basis_.at(body).columns.empty();
+        return std::all_of(rows_.begin(),rows_.end(),[&](const auto& r){return r.at(body).empty();});
+    }
     // Transfer the fields after the envelope pass. Only weights remain
     // on the host during a modal run.
     std::vector<Basis> takeBasis() { return std::move(basis_); }

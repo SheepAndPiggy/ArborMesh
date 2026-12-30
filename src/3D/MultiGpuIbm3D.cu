@@ -497,7 +497,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 fieldLimits<<<blocks(n),threads>>>(p.sizing->view(),p.geometry.sortedTriangleIds().data(),
                     p.fieldReference.data(),region->limits.at(r),region->interior,p.bits.data());
                 check(cudaGetLastError(),"validate exterior size support");
-                if (!region->exterior && p.bits.download()[0]) throw partition::ExteriorFieldChanged{};
+                if (!region->exterior && p.bits.download()[0]) throw partition::WindowInvalidated{};
             }
         }
     });
@@ -974,7 +974,12 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             const auto i=p.tree.locateSeed(seed);
             std::uint8_t flags;
             check(cudaMemcpy(&flags,t.flags+i,sizeof(flags),cudaMemcpyDeviceToHost),"read seed flag");
-            if (flags&LeafSurface) throw std::invalid_argument("IBM seed intersects surface");
+            if (flags&LeafSurface) {
+                // The only seed inside a clipped window is a proxy for
+                // the exterior. Retry with the caller's actual seeds.
+                if (region && region->window && !region->exterior) throw partition::WindowInvalidated{};
+                throw std::invalid_argument("IBM seed intersects surface");
+            }
             unsigned label;
             check(cudaMemcpy(&label,labels+i,sizeof(label),cudaMemcpyDeviceToHost),"read seed label");
             b.seeds.push_back(label);

@@ -236,28 +236,40 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             wall.triangles.push_back({base+t.v0,base+t.v1,base+t.v2});
         wall.positions.resize(wall.positions.size()+body->positions.size());
     }
-    auto pose=[&](std::size_t i) {
-        auto dest=wall.positions.begin();
-        for (std::size_t b=0;b<bodies.size();++b) {
-            mesh::Geometry posed;
-            posed.positions=shapes ? shapes->read(i,b,*bodies[b]) : bodies[b]->positions;
-            if (!o.motion.empty()) octree::transform(posed,poses.poses[o.independent ? i*bodies.size()+b : i]);
-            dest=std::copy(posed.positions.begin(),posed.positions.end(),dest);
-        }
-        for (auto p:wall.positions)
+    auto coordinates=[&](std::size_t i,std::size_t b) {
+        mesh::Geometry posed;
+        posed.positions=shapes ? shapes->read(i,b,*bodies[b]) : bodies[b]->positions;
+        if (!o.motion.empty()) octree::transform(posed,poses.poses[o.independent ? i*bodies.size()+b : i]);
+        for (auto p:posed.positions)
             if (!(p.x>o.domain.min.x && p.x<o.domain.max.x && p.y>o.domain.min.y &&
                   p.y<o.domain.max.y && p.z>o.domain.min.z && p.z<o.domain.max.z))
                 throw std::invalid_argument("moving wall outside domain at frame "+std::to_string(i));
+        return std::move(posed.positions);
     };
+    std::vector<bool> fixed(bodies.size());
+    for (std::size_t b=0;b<bodies.size();++b) {
+        const auto& track=poses.tracks[o.independent ? b : 0];
+        fixed[b]=(!shapes || shapes->usesReferenceOnly(b)) &&
+            std::all_of(track.begin(),track.end(),[&](const auto& p) {
+                auto same=[](auto a,auto b){return a.x==b.x && a.y==b.y && a.z==b.z;};
+                const auto& f=track.front();
+                return same(f.pivot,p.pivot) && same(f.axis,p.axis) &&
+                       same(f.translation,p.translation) && f.radians==p.radians;
+            });
+    }
+    const bool sparse=o.window && !o.policy.sizing && std::find(fixed.begin(),fixed.end(),true)!=fixed.end();
+    std::vector<octree::VertexUpdate3D> edits;
     auto selected=o.window;
     if (o.automaticWindow) {
         const auto start=Clock::now();
-        pose(0);
-        const auto first=wall;
         octree::MotionBounds3D bounds;
-        for (std::size_t i=1;i<poses.times.size();++i) {
-            pose(i);
-            bounds.include(first,wall);
+        for (std::size_t b=0;b<bodies.size();++b) if (!fixed[b]) {
+            mesh::Geometry first{coordinates(0,b),bodies[b]->triangles};
+            auto current=first;
+            for (std::size_t i=1;i<poses.times.size();++i) {
+                current.positions=coordinates(i,b);
+                bounds.include(first,current);
+            }
         }
         const auto grid=octree::OcTreeData::describeGrid(o.domain,size,false,axes);
         selected=bounds.select(grid,o.level,o.policy);
@@ -271,10 +283,25 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
     }
     for (std::size_t i=0;i<poses.times.size();++i) {
         const auto begin=Clock::now();
-        pose(i);
+        const bool edit=sparse && window && window->regionCount()==2;
+        edits.clear();
+        unsigned base=0;
+        for (std::size_t b=0;b<bodies.size();++b) {
+            if (!i || !fixed[b]) {
+                const auto points=coordinates(i,b);
+                if (edit) for (unsigned j=0;j<points.size();++j) {
+                    const auto p=points[j],q=wall.positions[base+j];
+                    if (p.x!=q.x || p.y!=q.y || p.z!=q.z) edits.push_back({base+j,p});
+                }
+                std::copy(points.begin(),points.end(),wall.positions.begin()+base);
+            }
+            base+=unsigned(bodies[b]->positions.size());
+        }
         if (selected) {
             if (!window) window=std::make_unique<octree::WindowIbm3D>(
                 o.devices,o.domain,size,wall,o.level,o.seeds,*selected,axes,o.policy);
+            else if (edit && o.changes) window->updateVertices(edits,changes);
+            else if (edit) window->updateVertices(edits);
             else if (o.changes) window->updateGeometry(wall,changes);
             else window->updateGeometry(wall);
         } else if (!mesh) mesh=std::make_unique<octree::MultiGpuIbm3D>(
@@ -314,6 +341,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" balance_writes="<<s.balanceWrites<<" direct="<<s.directBalance
                  <<" classified="<<s.classifiedLeaves<<" waves="<<s.waves
                  <<" lbvh_triangles="<<s.geometryTriangles
+                 <<" input_vertices="<<(edit ? edits.size() : wall.positions.size())
                  <<" roots_s="<<s.roots<<" lbvh_s="<<s.geometry<<" adjacency_s="<<s.adjacency
                  <<" host_merge_s="<<s.merge<<" halo_bytes="<<s.waveBytes
                  <<" interface_host_bytes="<<s.hostInterfaceBytes<<" rss_kib="<<rss.ru_maxrss

@@ -6,6 +6,7 @@
 #include "../apps/VertexSequence.hpp"
 #include <algorithm>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <set>
@@ -267,12 +268,21 @@ struct Test {
     SpanMap spans;
     mesh::Geometry priorWall;
     WindowChanges3D changes;
+    bool sparse=false;
 
     void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,
               bool faces=true,bool report=true) {
         gpu::check(cudaSetDevice(0),"reference device");
         if (!mesh) mesh=std::make_unique<WindowIbm3D>(devices,domain,spacing,wall,level,seeds,window,axes,policy);
-        else if (report) mesh->updateGeometry(wall,changes);
+        else if (sparse) {
+            std::vector<VertexUpdate3D> edits;
+            for (unsigned i=wall.positions.size();i--;) {
+                const auto p=wall.positions[i],q=priorWall.positions[i];
+                if (p.x!=q.x || p.y!=q.y || p.z!=q.z) edits.push_back({i,p});
+            }
+            if (report) mesh->updateVertices(edits,changes);
+            else mesh->updateVertices(edits);
+        } else if (report) mesh->updateGeometry(wall,changes);
         else mesh->updateGeometry(wall);
         int device;
         gpu::check(cudaGetDevice(&device),"current device");
@@ -358,6 +368,7 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     for (unsigned i=0;i<=8;++i) {
         auto body=small;
         body.positions=frames.read(i,0,small);
+        t.sparse=i%2;
         t.step(devices,combine(body,far),true,false,!level || i==2);
         if (i) check(t.mesh->stats().geometryTriangles==small.triangles.size()+
                      (featureSize ? far.triangles.size() : 0),"unexpected LBVH input");
@@ -365,16 +376,30 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     if (level) return;
     auto wall=combine(small,far);
     Test reversed;
+    reversed.sparse=true;
     reversed.step(devices,combine(far,small),true);
     auto perturbed=small;
     for (auto& p:perturbed.positions) p.z+=.063;
     reversed.step(devices,combine(far,perturbed),true);
-    check(reversed.changes.movedTriangles.front()==far.triangles.size(),"lost original triangle numbers");
+    check(reversed.changes.movedTriangles.size()==small.triangles.size() &&
+          reversed.changes.movedTriangles.front()==far.triangles.size(),"lost original triangle numbers");
+    const auto* retained=reversed.mesh->region(1).view(0).codes;
+    for (const auto& bad:std::vector<std::vector<VertexUpdate3D>>{
+             {{2,{1,2,3}},{0,{}},{2,{}}},
+             {{0,{std::numeric_limits<double>::infinity(),0,0}}},
+             {{unsigned(wall.positions.size()),{}}}}) {
+        bool failed=false;
+        try {reversed.mesh->updateVertices(bad,reversed.changes);}
+        catch (const std::invalid_argument&) {failed=true;}
+        check(failed && reversed.mesh->stats().frame==2 && reversed.changes.to==2 &&
+              retained==reversed.mesh->region(1).view(0).codes,"invalid vertex edit modified state");
+    }
     auto remote=far;
     remote.positions.front().y+=.01;
     reversed.step(devices,combine(remote,perturbed),false);
     check(reversed.mesh->stats().geometryTriangles==wall.triangles.size(),"stale window on exterior change");
     Test tiny;
+    tiny.sparse=true;
     tiny.policy.predict=tiny.policy.rebalance=true;
     tiny.step(devices,wall,true);
     const auto base=tiny.mesh->region(1).view(0);
@@ -437,6 +462,28 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     Test inside;
     inside.seeds.push_back({.61,.41,.36});
     inside.step(devices,wall,false);
+    Test proxy;
+    proxy.step(devices,small,true);
+    auto crossing=small;
+    for (auto& p:crossing.positions)
+        p={p.x<0 ? -1.5 : -1.1,p.y<0 ? -1.5 : -1.1,p.z<0 ? -1.5 : -1.1};
+    proxy.step(devices,crossing,false);
+    proxy.step(devices,small,false);
+    Test compactProxy;
+    compactProxy.sparse=true;
+    compactProxy.step(devices,combine(far,small),true);
+    compactProxy.step(devices,combine(far,crossing),false);
+    compactProxy.step(devices,combine(far,small),false);
+    Test initialProxy;
+    initialProxy.step(devices,crossing,false);
+    Test real;
+    real.seeds={{-1.5,-1.5,-1.5}};
+    real.step(devices,small,false);
+    rejected=false;
+    try {real.mesh->updateGeometry(crossing);}
+    catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected && real.mesh->stats().frame==1,"real seed collision was silently accepted");
+    real.step(devices,small,false,true);
     Test guard;
     for (auto& p:moved.positions) p.x-=1.52;
     guard.step(devices,moved,false);
@@ -458,6 +505,7 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     // The motion fits well inside the window. But the gap divided by
     // eight crosses the L2 threshold on a stationary exterior triangle.
     Test contact;
+    contact.sparse=true;
     contact.level=5;
     contact.policy.sizing=sized.policy.sizing;
     contact.policy.sizing->layersPerGap=8;
@@ -493,6 +541,7 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     anisotropic.step(devices,combine(bend,far),true);
 
     Test migration;
+    migration.sparse=true;
     migration.domain={{-5,-5,-5},{5,5,5}};
     migration.window={{1,1,1},{9,9,9}};
     migration.seeds={{-4.9,-4.8,-4.6}};
