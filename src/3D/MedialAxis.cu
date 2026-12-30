@@ -6,6 +6,7 @@
 #include <math_constants.h>
 
 #include <cfloat>
+#include <limits>
 #include <stdexcept>
 
 namespace feature {
@@ -223,9 +224,9 @@ __device__ bool separated(const TriangleD& tri, const Frame& frame, double r) {
     return true;
 }
 
-template<bool moving = false, bool buildingCache = false>
+template<bool moving = false, bool buildingCache = false, bool incremental = false>
 __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, Winner best,
-                         int root=0, int omit=-1, unsigned* visits=nullptr) {
+                         int root=0, int omit=-1, unsigned* visits=nullptr,const unsigned* changed=nullptr) {
     int stack[surface::kLbvhStackSize];
     int top = 0;
     stack[top++] = root;
@@ -238,6 +239,7 @@ __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, 
     bool seeded = moving && best.face>=0 && best.radius<extent*1.e7;
     while (top > 0) {
         const int node = stack[--top];
+        if constexpr (incremental) if (changed && !changed[node]) continue;
         if (moving && (node==omit || outsideBall(bvh.boxes[node],frame,best.radius))) continue;
         if (!seeded) {
             const double bound = boxBound(bvh.boxes[node], frame);
@@ -470,16 +472,60 @@ __device__ bool makeFrame(const TriangleD& tri, int side, double cap, Frame& fra
     return true;
 }
 
-__global__ void medialKernel(surface::LbvhView bvh, double cap, MedialBall* balls, const unsigned* order) {
+__global__ void invertOrder(const unsigned* order,unsigned n,unsigned* inverse) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) inverse[order[i]]=i;
+}
+
+__global__ void markPaths(unsigned n,const unsigned* inverse,const int* parent,const unsigned* moved,
+                          unsigned count,unsigned* changed) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=count) return;
+    int node=n-1+inverse[moved[i]];
+    while (node>=0 && !atomicExch(changed+node,1u)) node=parent[node];
+}
+
+struct History {
+    const unsigned* previous=nullptr;
+    const unsigned* inverse=nullptr;
+    const unsigned* changed=nullptr;
+    unsigned* next=nullptr;
+};
+
+template<bool incremental>
+__global__ void medialKernel(surface::LbvhView bvh,double cap,MedialBall* balls,const unsigned* order,
+                             History history) {
     const int face = blockDim.x * blockIdx.x + threadIdx.x;
     if (face >= bvh.triangleCount) return;
     const unsigned i = 2u * face + blockIdx.y;
+    const unsigned slot=incremental ? 2u*order[face]+blockIdx.y : i;
     Frame frame;
     if (!makeFrame(bvh.triangles[face],blockIdx.y,cap,frame)) {
         balls[i] = {{},0,-1,0};
+        if constexpr (incremental) history.next[slot]=UINT32_MAX;
         return;
     }
-    balls[i] = finish(frame,search(bvh,face,frame,Winner{cap,order}));
+    Winner best{cap,order};
+    const unsigned* changed=nullptr;
+    if constexpr (incremental) {
+        const int base=bvh.triangleCount-1;
+        if (history.previous && !history.changed[base+face]) {
+            const auto old=history.previous[slot];
+            // At a stationary anchor, the best stationary triangle is
+            // still optimal among all stationary competitors. If it
+            // moved, the old runner-up is unknown: use the whole tree.
+            if (old==UINT32_MAX || !history.changed[base+history.inverse[old]]) {
+                changed=history.changed;
+                if (old!=UINT32_MAX) best.consider(bvh,history.inverse[old],frame);
+                atomicAdd(history.next+2u*bvh.triangleCount,1u);
+            }
+        }
+    }
+    best=search<false,false,incremental>(bvh,face,frame,best,0,-1,nullptr,changed);
+    // Keep the actual zero-radius witness too. finish() intentionally
+    // presents both a zero clearance and no candidate as invalid balls.
+    if constexpr (incremental) history.next[slot]=best.face<0 ? UINT32_MAX : order[best.face];
+    balls[i]=finish(frame,best);
 }
 
 __global__ void initRoots(surface::LbvhView reference, motion::Segment* bodies, unsigned count) {
@@ -805,10 +851,44 @@ void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* ball
     gpu::check(cudaMemset(balls, 0, static_cast<std::size_t>(count) * sizeof(MedialBall)),
                "initialize medial records");
     const dim3 grid((bvh.triangleCount + block - 1) / block, 2);
-    medialKernel<<<grid, block>>>(bvh, radiusCap, balls, tieOrder);
+    medialKernel<false><<<grid, block>>>(bvh,radiusCap,balls,tieOrder,History{});
     gpu::check(cudaGetLastError(), "medialKernel");
     classifyKernel<<<(count + block - 1) / block, block>>>(bvh, adjacency, sharpAngleDegrees, balls);
     gpu::check(cudaGetLastError(), "classify medial contacts");
+}
+
+void motion::ContactUpdate::compute(surface::LbvhView wall,const FaceAdjacency* adjacency,
+                                    double angle,const unsigned* order,const int* parents,MedialBall* balls) {
+    constexpr unsigned block=128;
+    const unsigned n=wall.triangleCount;
+    if (previous && (previous==&next || previous->size()!=2ull*n+1))
+        throw std::invalid_argument("changed contact history layout");
+    for (auto id:moved) if (id>=n) throw std::invalid_argument("invalid moving contact face");
+    next.resizeDiscard(2ull*n+1);
+    gpu::check(cudaMemset(next.data()+2ull*n,0,sizeof(unsigned)),"reset contact counter");
+    gpu::check(cudaMemset(balls,0,2ull*n*sizeof(MedialBall)),"initialize updated contact records");
+    History history;
+    history.next=next.data();
+    gpu::DeviceArray<unsigned> inverse,changed,ids;
+    if (previous && moved.size()<n) {
+        inverse.resizeDiscard(n);
+        changed.resizeDiscard(2ull*n-1);
+        changed.fillBytes(0);
+        invertOrder<<<(n+block-1)/block,block>>>(order,n,inverse.data());
+        gpu::check(cudaGetLastError(),"invert updated face order");
+        if (!moved.empty()) {
+            ids.upload(moved.data(),moved.size());
+            markPaths<<<(moved.size()+block-1)/block,block>>>(n,inverse.data(),parents,ids.data(),
+                                                             moved.size(),changed.data());
+            gpu::check(cudaGetLastError(),"mark moving contact paths");
+        }
+        history={previous->data(),inverse.data(),changed.data(),next.data()};
+    }
+    const dim3 grid((n+block-1)/block,2);
+    medialKernel<true><<<grid,block>>>(wall,std::numeric_limits<double>::infinity(),balls,order,history);
+    gpu::check(cudaGetLastError(),"update medial samples");
+    classifyKernel<<<(2*n+block-1)/block,block>>>(wall,adjacency,angle,balls);
+    gpu::check(cudaGetLastError(),"reclassify updated contacts");
 }
 
 }  // namespace feature

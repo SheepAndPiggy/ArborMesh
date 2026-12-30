@@ -457,7 +457,7 @@ cmake --build build -j 2 --target arbormesh_multi3d
   --predict-load --rebalance --inline-vtu --out results/window
 ```
 
-打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。可追加 `--feature-size --stable-contacts`。如果物体越过窗口、边缘过密或窗口外的目标尺寸受到影响，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
+打开 `results/window/motion.pvd` 查看动画。日志中 `regions=2` 表示正在使用窗口，`regions=1` 表示按完整域更新。可追加 `--feature-size --stable-contacts`。此时 `restricted_contacts` 显示每张卡上能缩小接触搜索范围的采样方向数。如果物体越过窗口、边缘过密或窗口外的目标尺寸受到影响，程序会自动使用完整域。此后如需再次使用窗口，请调整范围并重新启动。省略 `--out` 可以只测更新时间。
 
 已知范围时，可把上例中的 `--window-roots auto` 换为 `--window-roots 1 2 2 9 6 6`，省去预读。按 X、Y、Z 从 0 开始编号，包含前三个下标，排除后三个。让运动物体和种子点分别留在窗口内外，窗口边缘与物体、计算域边界之间都留出空白。使用尺寸场时建议留出更宽的余量。
 

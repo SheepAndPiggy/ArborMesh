@@ -72,6 +72,16 @@ SizeField::SizeField(const surface::SurfaceData& surface, double hMin, double hM
 
 SizeField::SizeField(surface::LbvhView surface, double hMin, double hMax,
                      const SizeFieldOptions& options, const unsigned* inputIds)
+    : SizeField(surface,hMin,hMax,options,inputIds,nullptr) {}
+
+SizeField motion::ContactUpdate::build(const surface::SurfaceData& wall,double minimum,double maximum,
+                                       const SizeFieldOptions& options) {
+    if (!options.stableContacts) throw std::invalid_argument("cached contacts require stable input order");
+    return SizeField(wall.view(),minimum,maximum,options,wall.sortedTriangleIds().data(),this);
+}
+
+SizeField::SizeField(surface::LbvhView surface,double hMin,double hMax,
+                     const SizeFieldOptions& options,const unsigned* inputIds,motion::ContactUpdate* update)
     : bvh_(surface), hMin_(hMin), hMax_(hMax), gradient_(options.gradation - 1.),
       tieOrder_(options.stableContacts ? inputIds : nullptr) {
     if (options.stableContacts && !tieOrder_)
@@ -94,23 +104,27 @@ SizeField::SizeField(surface::LbvhView surface, double hMin, double hMax,
     gpu::DeviceArray<FaceAdjacency> adjacency(n);
     computeCurvature(bvh_, options.sharpAngleDegrees, options.pointsPerCircle, hMin, hMax,
                      curvatureH_.data(), sharpEdges_.data(), adjacency.data());
-    // A short chord can belong to an arbitrarily large tangent ball. A
-    // radius cap derived from hMax would discard valid gap constraints.
-    computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data(),
-                       adjacency.data(), options.sharpAngleDegrees, tieOrder_);
     gpu::DeviceArray<int> parent(2*n-1), arrivals(n - 1);
     arrivals.fillBytes(0);
     const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
     initLeaves<<<blocks, threads>>>(bvh_.triangleCount, hMax, gapH_.data(), parent.data(), bvh_.left,
                                     bvh_.right);
     gpu::check(cudaGetLastError(), "initialize size-field tree");
+    // A short chord can belong to an arbitrarily large tangent ball. A
+    // radius cap derived from hMax would discard valid gap constraints.
+    if (update) update->compute(bvh_,adjacency.data(),options.sharpAngleDegrees,tieOrder_,parent.data(),
+                                balls_.data());
+    else computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data(),
+                           adjacency.data(), options.sharpAngleDegrees, tieOrder_);
     applyMedialContacts<<<blocks, threads>>>(balls_.data(), bvh_.triangleCount, hMin, hMax,
                                              options.layersPerGap, gapH_.data());
     gpu::check(cudaGetLastError(), "apply medial contacts");
     refitSizes<<<blocks, threads>>>(bvh_.triangleCount, parent.data(), bvh_.left, bvh_.right,
                                     curvatureH_.data(), gapH_.data(), arrivals.data(), nodeMin_.data());
     gpu::check(cudaGetLastError(), "refit size-field minima");
-    gpu::check(cudaDeviceSynchronize(), "build GPU feature size field");
+    if (update) gpu::check(cudaMemcpy(&update->restricted,update->next.data()+2*n,sizeof(unsigned),
+                                      cudaMemcpyDeviceToHost),"read updated contact count");
+    else gpu::check(cudaDeviceSynchronize(), "build GPU feature size field");
 }
 
 SizeFieldView SizeField::view() const noexcept {

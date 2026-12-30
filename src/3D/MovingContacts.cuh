@@ -5,6 +5,20 @@
 #include <span>
 
 namespace feature::motion {
+// Consecutive surfaces have identical input topology. Only the input
+// face IDs survive re-sorting; local adjacency and gap limits do not.
+struct ContactUpdate {
+    const gpu::DeviceArray<unsigned>* previous;
+    std::span<const unsigned> moved;
+    gpu::DeviceArray<unsigned>& next;
+    unsigned restricted=0;
+
+    SizeField build(const surface::SurfaceData& wall,double minimum,double maximum,
+                    const SizeFieldOptions& options);
+    void compute(surface::LbvhView wall,const FaceAdjacency* adjacency,double sharpAngle,
+                 const unsigned* inputIds,const int* parents,MedialBall* balls);
+};
+
 // A rigid transform preserves the intrinsic first contact. Several incident
 // triangles may share it. Never freeze a single rounded winner at an edge.
 struct Self {

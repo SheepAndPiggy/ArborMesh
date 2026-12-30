@@ -62,7 +62,8 @@ Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool 
 // Closed old/new bounds of changed triangles. For nonlocal sizing, pass
 // the field's full support radius to expand both complete surface bounds.
 std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& grid,
-    const mesh::Geometry& old,const mesh::Geometry& next,double support);
+    const mesh::Geometry& old,const mesh::Geometry& next,double support,
+    std::vector<unsigned>* moved=nullptr);
 
 struct Slice {unsigned source,first,count;};
 struct Migration {

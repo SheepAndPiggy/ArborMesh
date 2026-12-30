@@ -93,8 +93,10 @@ int main() {
         for (unsigned i=0;i<3;++i) moved.positions[i].x+=6;
         check(changedRoots(plan,grid,wall,moved,0)==
               std::vector<std::uint8_t>({1,1,0,0,0,0,1,1}),"old or new closed boundary");
-        check(changedRoots(plan,grid,wall,moved,.5)==std::vector<std::uint8_t>(8,1),
+        std::vector<unsigned> faces;
+        check(changedRoots(plan,grid,wall,moved,.5,&faces)==std::vector<std::uint8_t>(8,1),
               "nonlocal field invalidation");
+        check(faces==std::vector<unsigned>{0},"field support confused with moving triangles");
         moved.triangles[0].v1=2;
         bool rejected=false;
         try {changedRoots(plan,grid,wall,moved,0);}

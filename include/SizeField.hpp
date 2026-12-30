@@ -4,6 +4,8 @@
 
 namespace feature {
 
+namespace motion {struct ContactUpdate;}
+
 struct SizeFieldOptions {
     double pointsPerCircle = 20.0;
     double layersPerGap = 4.0;
@@ -46,6 +48,9 @@ public:
     const gpu::DeviceArray<unsigned char>& sharpEdges() const noexcept { return sharpEdges_; }
 
 private:
+    friend struct motion::ContactUpdate;
+    SizeField(surface::LbvhView surface,double hMin,double hMax,const SizeFieldOptions& options,
+              const unsigned* inputIds,motion::ContactUpdate* update);
     surface::LbvhView bvh_;
     double hMin_, hMax_, gradient_;
     const unsigned* tieOrder_;

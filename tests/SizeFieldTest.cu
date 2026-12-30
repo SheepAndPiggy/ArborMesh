@@ -1,7 +1,10 @@
 #include "SizeField.hpp"
+#include "../src/3D/MovingContacts.cuh"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -193,6 +196,119 @@ void testSharedEdgeOwnership() {
             throw std::runtime_error("ordering changed the nearest contact");
     }
 }
+
+void testMovingContacts() {
+    mesh::Geometry wall;
+    auto triangle=[&](mesh::Vec3d a,mesh::Vec3d b,mesh::Vec3d c) {
+        const auto k=unsigned(wall.positions.size());
+        wall.positions.insert(wall.positions.end(),{a,b,c});
+        wall.triangles.push_back({k,k+1,k+2});
+    };
+    triangle({-1,-1,0},{1,-1,0},{0,2,0});
+    triangle({-3,-2,.6},{3,-2,.6},{0,4,.6});
+    triangle({-4,-3,.4},{4,-3,.4},{0,6,.4});
+    triangle({6,-1,-1},{6,1,-1},{6,0,2});
+    feature::SizeFieldOptions options;
+    options.stableContacts=true;
+    gpu::DeviceArray<unsigned> history;
+    std::vector<unsigned> order;
+    bool reordered=false,restricted=false;
+    auto step=[&](std::vector<unsigned> moved,std::optional<int> expect) {
+        const surface::SurfaceData surface(wall);
+        const feature::SizeField full(surface,.001,1.,options);
+        unsigned expected=0;
+        if (!history.empty()) {
+            auto records=history.download();
+            auto changed=[&](unsigned i){return std::find(moved.begin(),moved.end(),i)!=moved.end();};
+            for (unsigned i=0;i<2*wall.triangles.size();++i)
+                expected+=!changed(i/2) && !changed(records[i]);
+        }
+        gpu::DeviceArray<unsigned> next;
+        feature::motion::ContactUpdate update{history.empty() ? nullptr : &history,moved,next};
+        auto candidate=update.build(surface,.001,1.,options);
+        if (update.restricted!=expected)
+            throw std::runtime_error("wrong restricted contact count "+std::to_string(update.restricted)+
+                                     " expected "+std::to_string(expected));
+        restricted|=update.restricted!=0;
+        auto ids=surface.sortedTriangleIds().download();
+        reordered|=!order.empty() && order!=ids;
+        order=ids;
+        const auto a=full.medialBalls().download(),b=candidate.medialBalls().download();
+        const auto records=next.download();
+        for (unsigned i=0;i<a.size();++i) {
+            if (a[i].contact!=b[i].contact || a[i].radius!=b[i].radius ||
+                a[i].classification!=b[i].classification || a[i].contactDistance!=b[i].contactDistance ||
+                a[i].contactAngleDegrees!=b[i].contactAngleDegrees ||
+                !std::equal(a[i].center,a[i].center+3,b[i].center))
+                throw std::runtime_error("incremental contact differs from full search");
+            if (a[i].contact>=0 && records[2*ids[i/2]+i%2]!=ids.at(a[i].contact))
+                throw std::runtime_error("cached contact lost its input face ID");
+            if (expect && ids[i/2]==0 && !(i&1) &&
+                (a[i].contact<0 ? -1 : int(ids.at(a[i].contact)))!=*expect)
+                throw std::runtime_error("contact fixture missed expected witness");
+        }
+        auto compare=[](const double* left,const double* right,unsigned count) {
+            std::vector<double> a(count),b(count);
+            gpu::check(cudaMemcpy(a.data(),left,count*sizeof(double),cudaMemcpyDeviceToHost),"full constraints");
+            gpu::check(cudaMemcpy(b.data(),right,count*sizeof(double),cudaMemcpyDeviceToHost),"cached constraints");
+            if (a!=b) throw std::runtime_error("incremental field differs from full search");
+        };
+        compare(full.view().gapH,candidate.view().gapH,ids.size());
+        compare(full.view().curvatureH,candidate.view().curvatureH,3*ids.size());
+        compare(full.view().nodeMin,candidate.view().nodeMin,2*ids.size()-1);
+        history.swap(next);
+        return update.restricted;
+    };
+    step({},2);
+    // A moving competitor ties, wins, recedes and swaps normal sides.
+    for (const double z:{.4,.25,.75,-.125,.6}) {
+        for (unsigned k=3;k<6;++k) wall.positions[k].z=z;
+        step({1},z>0. && z<=.4 ? 1 : 2);
+    }
+    for (unsigned k=9;k<12;++k) wall.positions[k].x=0.;
+    step({3},-1); // zero clearance, distinct from a missing candidate
+    if (history.download()[0]!=3) throw std::runtime_error("lost the zero-radius contact");
+    step({},-1);
+    for (unsigned k=9;k<12;++k) wall.positions[k].x=-8.;
+    if (step({3},2)) throw std::runtime_error("invalid reuse after all zero-radius witnesses moved");
+    for (auto& p:wall.positions) p.z+=.25;
+    step({0,1,2,3},2);
+    if (!reordered || !restricted) throw std::runtime_error("missing incremental search or reordering");
+
+    // A very long tangent radius can still give a short contact chord.
+    history.reset();
+    order.clear();
+    wall={};
+    triangle({-2,-1,0},{2,-1,0},{0,2,0});
+    triangle({1,-100,.05},{1,100,.05},{100,0,-.2});
+    triangle({-1,5,-1},{1,5,-1},{0,5,-2});
+    step({},1);
+    wall.positions[6].z-=.25;
+    step({2},1);
+    wall.positions[3].z=wall.positions[4].z=.01;
+    step({1},1);
+
+    // Repeatedly change different subsets with a translated origin.
+    // Retired winners, new competitors and unrelated static rays coexist.
+    history.reset();
+    order.clear();
+    wall={};
+    for (unsigned k=0;k<48;++k) {
+        const auto x=1.e5+double(k%6),y=-3.e5+double(k/6);
+        const double z=.2*int(k%7);
+        triangle({x,y,z},{x+1.2,y,z+.1},{x-.2,y+1.4,z-.3});
+    }
+    step({},std::nullopt);
+    for (unsigned i=0;i<24;++i) {
+        std::vector<unsigned> changed;
+        for (unsigned k=0;k<1+i%5;++k) {
+            const auto id=(11*i+7*k)%48;
+            changed.push_back(id);
+            wall.positions[3*id+i%3].z+=.35*std::cos(i*.7+k);
+        }
+        step(changed,std::nullopt);
+    }
+}
 void testSmoothContactsDoNotContribute() {
     mesh::Geometry geom;
     constexpr double pi = 3.14159265358979323846;
@@ -253,6 +369,7 @@ int main() {
         testMedialSizeAtBothContacts();
         testOffNormalContactSize();
         testSharedEdgeOwnership();
+        testMovingContacts();
         mesh::Geometry geom;
         geom.positions = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}};
         geom.triangles = {{0, 1, 2}};

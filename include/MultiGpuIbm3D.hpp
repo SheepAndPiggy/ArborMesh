@@ -42,6 +42,7 @@ struct MultiGpuIbmStats {
     bool directBalance=false;
     struct WorkspaceMemory {std::uint64_t reserved=0,peak=0,demand=0;};
     std::vector<WorkspaceMemory> workspace; // private pool bytes, in rank order
+    std::uint64_t restrictedContacts=0; // per device, rays searching only changed faces
 };
 
 // IBM on two or more distinct CUDA devices. Each device owns contiguous

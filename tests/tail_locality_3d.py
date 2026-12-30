@@ -102,6 +102,9 @@ def summarize(directory, cycles):
         summary['outside_relabeled'] = (
             format(statistics.median(int(r['outside_relabeled']) for r in timed), '.10g')
             if all('outside_relabeled' in r and not int(r['full_change']) for r in timed) else '')
+        summary['restricted_contacts'] = (
+            format(statistics.median(int(r['restricted_contacts']) for r in timed), '.10g')
+            if all('restricted_contacts' in r for r in timed) else '')
         summary['p95_s'] = sorted(float(r['update_s']) for r in timed)[math.ceil(.95*len(timed))-1]
         summary['rss_kib'] = frames[-1]['rss_kib']
         summary['peak_bytes'] = '|'.join(peak[i] for i in sorted(peak))

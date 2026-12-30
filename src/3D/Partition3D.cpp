@@ -30,8 +30,11 @@ Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool 
         const auto& b=next.triangles[i];
         if (a.v0!=b.v0 || a.v1!=b.v1 || a.v2!=b.v2)
             throw std::invalid_argument("changed moving triangle indices");
-        if (!all && !differs(a.v0) && !differs(a.v1) && !differs(a.v2)) continue;
-        if (moved) moved->push_back(unsigned(i));
+        if (!all || moved) {
+            const bool changed=differs(a.v0) || differs(a.v1) || differs(a.v2);
+            if (!all && !changed) continue;
+            if (moved && changed) moved->push_back(unsigned(i));
+        }
         for (auto j:{a.v0,a.v1,a.v2}) {
             include(before,old.positions[j]);
             include(after,next.positions[j]);
@@ -41,8 +44,8 @@ Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool 
 }
 
 std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
-    const mesh::Geometry& old,const mesh::Geometry& next,double support) {
-    const auto [before,after]=changedBounds(old,next,support!=0);
+    const mesh::Geometry& old,const mesh::Geometry& next,double support,std::vector<unsigned>* moved) {
+    const auto [before,after]=changedBounds(old,next,support!=0,moved);
     const auto inf=std::numeric_limits<double>::infinity();
     std::vector<std::uint8_t> changed(plan.codes.size());
     for (std::size_t i=0;i<plan.codes.size();++i) {

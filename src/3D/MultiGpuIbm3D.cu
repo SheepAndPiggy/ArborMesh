@@ -9,6 +9,7 @@
 #include "WindowZones.cuh"
 #include "SplitClosure.hpp"
 #include "FieldRefinement.cuh"
+#include "MovingContacts.cuh"
 #include <thrust/scan.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
@@ -324,6 +325,7 @@ struct Part {
     surface::SurfaceData geometry;
     std::optional<feature::SizeField> sizing;
     gpu::DeviceArray<double4> fieldReference;
+    gpu::DeviceArray<unsigned> contactFaces;
     std::map<unsigned,Channel> to;
     gpu::DeviceArray<HaloLeaf3D> border,ghosts;
     gpu::DeviceArray<unsigned> bits;
@@ -477,7 +479,10 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                                                      region && region->exterior);
     const auto radius=options.sizing ? (g.maxRootSize()-std::ldexp(g.maxRootSize(),1-int(level)))/
                                       (options.sizing->gradation-1) : 0.;
-    const auto dirty=prior ? partition::changedRoots(plan,g,prior->wall,surface,radius) :
+    const bool trackContacts=options.trackMotion && options.sizing && options.sizing->stableContacts;
+    std::vector<unsigned> moved;
+    const auto dirty=prior ? partition::changedRoots(plan,g,prior->wall,surface,radius,
+                                                     trackContacts ? &moved : nullptr) :
                              std::vector<std::uint8_t>(plan.codes.size(),1);
 
     std::vector<MortonCode> seedKeys;
@@ -521,7 +526,13 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         p.geometry.build(surface,{},bool(options.sizing));
         if (options.sizing) {
             const double h=g.maxRootSize();
-            p.sizing.emplace(p.geometry,std::ldexp(h,1-int(level)),h,*options.sizing);
+            const auto minimum=std::ldexp(h,1-int(level));
+            if (trackContacts) {
+                feature::motion::ContactUpdate update{prior ? &previous->parts[r]->contactFaces : nullptr,
+                                                      moved,p.contactFaces};
+                p.sizing.emplace(update.build(p.geometry,minimum,h,*options.sizing));
+                if (!r) stats.restrictedContacts=update.restricted;
+            } else p.sizing.emplace(p.geometry,minimum,h,*options.sizing);
             if (localField) {
                 const unsigned n=p.geometry.triangleCount();
                 if (region->exterior) {
