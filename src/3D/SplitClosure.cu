@@ -70,7 +70,7 @@ __global__ void scatter(Layout layout,Output out) {
 }
 } // namespace
 
-void Requests::build(OcTreeDeviceView tree,unsigned roots,Level limit,std::span<const Range> ranks) {
+void Requests::build(OcTreeDeviceView tree,unsigned roots,Level limit,std::span<const Range> ranks,Region region) {
     first.assign(ranks.size()+1,0);
     if (tree.count==roots) {
         ready=true;
@@ -92,7 +92,6 @@ void Requests::build(OcTreeDeviceView tree,unsigned roots,Level limit,std::span<
         keys.resizeDiscard(capacity);
         progress.fillBytes(0);
         Insert put{slots.data(),keys.data(),progress.data(),unsigned(n-1),capacity};
-        const auto region=ranks.front().region;
         initial<<<blocks(tree.count),threads>>>(tree,region,put);
         gpu::check(cudaGetLastError(),"mark primary split nodes");
         visits+=tree.count;

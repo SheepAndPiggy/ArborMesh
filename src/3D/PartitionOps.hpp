@@ -6,18 +6,38 @@
 namespace octree {class MultiGpuIbm3D;}
 namespace octree::partition {
 
+struct WindowBlock {
+    RootWindow3D roots;
+    MortonCode lo,hi;
+    surface::BoxD interior{}; // strict physical bounds after the sizing margin
+    WindowBlock(const GridGeometry& grid,RootWindow3D box);
+};
+inline bool separated(const RootWindow3D& a,const RootWindow3D& b) {
+    for (int d=0;d<3;++d)
+        if (a.end[d]<b.begin[d] || b.end[d]<a.begin[d]) return true;
+    return false;
+}
+
 // Morton order interleaves the window and its complement. Test each
-// coordinate without decoding or moving the origin of the lattice.
+// coordinate without decoding or moving the origin of the lattice. The
+// first box stays inline. Additional boxes belong to the fixed window set.
 struct Region {
     MortonCode lo=0,hi=UINT64_MAX;
     bool exterior=false;
-    OCTREE_HD bool contains(MortonCode key) const {
-        if (hi==UINT64_MAX) return true;
+    unsigned count=0;
+    const WindowBlock* extra=nullptr;
+    OCTREE_HD static bool covers(MortonCode key,MortonCode lo,MortonCode hi) {
         bool inside=true;
         for (int d=0;d<3;++d) {
             const auto mask=0x1249249249249249ull<<d;
             inside &= (lo&mask)<=(key&mask) && (key&mask)<=(hi&mask);
         }
+        return inside;
+    }
+    OCTREE_HD bool contains(MortonCode key) const {
+        if (hi==UINT64_MAX) return true;
+        bool inside=covers(key,lo,hi);
+        for (unsigned i=0;!inside && i<count;++i) inside=covers(key,extra[i].lo,extra[i].hi);
         return inside!=exterior;
     }
 };
@@ -38,18 +58,19 @@ struct Roots {
     Region region{};
 };
 Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=nullptr,bool exterior=false);
+// Blocks must outlive the resulting ranges and their copies.
+Roots divide(const GridGeometry& grid,unsigned ranks,std::span<const WindowBlock> blocks,bool exterior);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
 
 struct WindowInvalidated {};
 struct WindowSeam;
 struct Subdomain {
-    const RootWindow3D* window=nullptr;
+    std::span<const WindowBlock> windows{};
     bool exterior=false;
     // Innermost or outermost one-root shell, including edges and corners.
     std::vector<std::vector<HaloLeaf3D>> shell;
     // Device pointers into the retained exterior, one per physical rank.
     std::vector<const double4*> limits{};
-    surface::BoxD interior{};
     WindowSeam* seam=nullptr;
     std::vector<std::vector<unsigned>> rootCounts{};
     MultiGpuIbm3D* initial=nullptr; // transfers the exterior communication buffers on first publication
@@ -160,6 +181,7 @@ struct Border {
     std::vector<HaloLeaf3D> leaves;
     std::vector<unsigned> labels,seeds;
     std::vector<GroupMember> through; // local labels joined through a frozen exterior component
+    bool isolated=false; // no neighboring rank in this region, established from whole roots
 };
 struct Stitch {
     std::vector<InterfaceFace3D> faces;

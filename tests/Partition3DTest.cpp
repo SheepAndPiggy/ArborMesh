@@ -265,8 +265,34 @@ void deep(unsigned axes,Level limit) {
     throw std::runtime_error("deep wave comparison did not converge");
 }
 
+void sharedShell() {
+    GridGeometry g;
+    g.unitLevel=4;
+    for (int a=0;a<3;++a) {
+        g.rootCount[a]=a ? 5 : 9;
+        g.unitCount[a]=8*g.rootCount[a];
+    }
+    const WindowBlock pair[]={{g,{{1,1,1},{4,4,4}}},{g,{{5,1,1},{8,4,4}}}};
+    auto plan=divide(g,4,pair,true);
+    Subdomain exterior{pair,true,{}};
+    selectShell(g,plan,exterior);
+    // This gap is one root thick. The outer shells cover the entire
+    // complement and have a common 5x5 slab which must be stored once.
+    std::vector<MortonCode> keys;
+    for (const auto& row:exterior.shell) for (const auto& cell:row) keys.push_back(cell.code);
+    std::sort(keys.begin(),keys.end());
+    check(keys==plan.codes && keys.size()==171,"incomplete or repeated exterior shell");
+    for (unsigned x:{3,4}) {
+        const WindowBlock bad[]={pair[0],{g,{{x,1,1},{8,4,4}}}};
+        bool rejected=false;
+        try {divide(g,4,bad,false);}
+        catch (const std::invalid_argument&) {rejected=true;}
+        check(rejected,"accepted touching root windows");
+    }
+}
+
 void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
-            bool uniform=false,bool weighted=false,const RootWindow3D* window=nullptr,bool exterior=false) {
+            bool uniform=false,bool weighted=false,std::span<const RootWindow3D> windows={},bool exterior=false) {
     GridGeometry g;
     g.periodic=PeriodicAxes(axes);
     g.unitLevel=4;
@@ -280,7 +306,9 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
         g.unitCount[a]=shape[a]*8;
         size*=g.unitCount[a];
     }
-    auto roots=divide(g,ranks,window,exterior);
+    std::vector<WindowBlock> blocks;
+    for (const auto& w:windows) blocks.emplace_back(g,w);
+    auto roots=divide(g,ranks,blocks,exterior);
     std::vector<Forest> trees(ranks);
     std::vector<unsigned> weights;
     for (auto code:roots.codes) {
@@ -324,6 +352,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
         };
         for (unsigned r=0;r<ranks;++r) {
             const auto t=trees[r].view(g);
+            border[r].isolated=roots.peers[r].empty();
             for (unsigned i=0;i<t.count;++i) {
                 auto id=i+offsets[r];
                 cut[id]=t.flags[i];
@@ -350,11 +379,15 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
         for (int y=0;y<int(g.unitCount[1]);++y)
         for (int x=0;x<int(g.unitCount[0]);++x) {
             const unsigned i=raster[slot(x,y,z)];
-            if (window) {
+            if (!windows.empty()) {
                 const unsigned root[]={unsigned(x)/8,unsigned(y)/8,unsigned(z)/8};
-                bool inside=true;
-                for (unsigned d=0;d<3;++d)
-                    inside &= root[d]>=window->begin[d] && root[d]<window->end[d];
+                bool inside=false;
+                for (const auto& w:windows) {
+                    bool match=true;
+                    for (unsigned d=0;d<3;++d)
+                        match &= root[d]>=w.begin[d] && root[d]<w.end[d];
+                    inside|=match;
+                }
                 if (inside==exterior) {
                     check(i==UINT32_MAX,"gap in the Morton sequence was filled");
                     continue;
@@ -495,7 +528,10 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
             check(unique.size()==v.ghostCount,"duplicate or unused ghosts");
         }
         check(interfaces.empty(),"missing cross-partition faces");
-        check(!border[0].leaves.empty(),"empty border");
+        if (border[0].leaves.empty()) {
+            check(border[0].isolated && windows.size()>1,"unexpected empty border");
+            border[0].isolated=false;
+        }
         border[0].leaves.clear();
         border[0].labels.clear();
         try {stitch(g,roots.ranges,border);}
@@ -510,13 +546,16 @@ int main() {
     try {
         unsigned cases=0;
         windowInterface();
+        sharedShell();
         for (unsigned axes=0;axes<8;++axes) for (Level limit:{8,9,19}) deep(axes,limit);
         std::cout<<"24 deep closure comparisons passed\n";
-        const RootWindow3D window{{1,1,1},{3,3,3}};
+        const RootWindow3D window[]={{{1,1,1},{3,3,3}}};
+        const RootWindow3D pair[]={window[0],{{5,1,1},{7,3,3}}};
         for (unsigned ranks:{2,3,4}) for (unsigned axes=0;axes<8;++axes)
             for (bool exterior:{false,true}) {
-                verify(ranks,axes,4,4,4,false,true,&window,exterior);
-                ++cases;
+                verify(ranks,axes,4,4,4,false,true,window,exterior);
+                verify(ranks,axes,8,4,4,false,true,pair,exterior);
+                cases+=2;
             }
         for (unsigned ranks:{2,3,4,5,8,12}) {
             for (unsigned axes=0;axes<8;++axes) {

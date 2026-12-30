@@ -55,6 +55,14 @@ def inputs(folder, template, cycles):
     wall('moving.vtu', (0, 0, 0), (.176, .154, .139))
     for label, side in zip(('1m', '10m', '50m', '100m'), (.645, 2.17, 5.10, 7.01)):
         wall(label+'.vtu', (8, 2, 2), (side/2,)*3)
+    # Two moving.vtu inputs and one stationary cube between them.
+    # Change only the cube size to measure work in the gap.
+    with (folder/'separated.txt').open('x') as out:
+        for i in range(1 + 8*(cycles+1)):
+            u = math.sin((i%8)*math.pi/4)
+            print(i, 0,0,0, 0,0,1, 12*u, -1+.09*u,-1,-1,
+                  0,0,0, 0,1,0, -17*u, 17,5-.071*u,5,
+                  0,0,0, 0,0,1, 0, 0,0,0, file=out)
     # The other body is stationary. Use identical modal coordinates even
     # at cycle boundaries, so leaf count deltas can be compared exactly.
     with (folder/'flex.disp').open('x') as out:

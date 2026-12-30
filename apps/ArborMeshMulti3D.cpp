@@ -268,9 +268,9 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         sparse|=local && (fixed[b] || !support[b].empty());
     }
     std::vector<octree::VertexUpdate3D> edits;
-    auto selected=o.window;
+    std::vector<octree::RootWindow3D> selected;
     if (o.automaticWindow) {
-        octree::MotionBounds3D bounds;
+        std::vector<octree::MotionBounds3D> bounds(bodies.size());
         for (std::size_t b=0;b<bodies.size();++b) if (!fixed[b]) {
             const auto& ids=support[b];
             mesh::Geometry first;
@@ -291,15 +291,19 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                     const auto points=coordinates(i,b,ids);
                     for (unsigned j=0;j<ids.size();++j) current.positions[ids[j]]=points[j];
                 }
-                bounds.include(first,current);
+                bounds[b].include(first,current);
             }
         }
         const auto grid=octree::OcTreeData::describeGrid(o.domain,size,false,axes);
-        selected=bounds.select(grid,o.level,o.policy);
-        std::cout<<"window_roots="<<selected->begin[0]<<','<<selected->begin[1]<<','<<selected->begin[2]
-                 <<','<<selected->end[0]<<','<<selected->end[1]<<','<<selected->end[2]
-                 <<" window_scan_s="<<elapsed(scanStart)<<'\n';
-    }
+        selected=octree::MotionBounds3D::selectWindows(bounds,grid,o.level,o.policy);
+        std::cout<<"window_roots=";
+        for (const auto& box:selected) {
+            if (&box!=&selected.front()) std::cout<<'|';
+            std::cout<<box.begin[0]<<','<<box.begin[1]<<','<<box.begin[2]
+                     <<','<<box.end[0]<<','<<box.end[1]<<','<<box.end[2];
+        }
+        std::cout<<" window_scan_s="<<elapsed(scanStart)<<" window_count="<<selected.size()<<'\n';
+    } else if (o.window) selected.push_back(*o.window);
     if (!dir.empty()) {
         if (!std::filesystem::create_directory(dir)) throw std::invalid_argument("use a new motion directory");
         series.emplace(dir/"motion.pvd");
@@ -323,9 +327,9 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             }
             base+=unsigned(bodies[b]->positions.size());
         }
-        if (selected) {
+        if (!selected.empty()) {
             if (!window) window=std::make_unique<octree::WindowIbm3D>(
-                o.devices,o.domain,size,wall,o.level,o.seeds,*selected,axes,o.policy);
+                o.devices,o.domain,size,wall,o.level,o.seeds,selected,axes,o.policy);
             else if (edit && o.changes) window->updateVertices(edits,changes);
             else if (edit) window->updateVertices(edits);
             else if (o.changes) window->updateGeometry(wall,changes);

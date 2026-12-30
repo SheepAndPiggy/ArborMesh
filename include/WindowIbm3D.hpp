@@ -9,6 +9,9 @@ class MotionBounds3D {
 public:
     void include(const mesh::Geometry& before,const mesh::Geometry& after);
     RootWindow3D select(const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options={}) const;
+    // One sweep per moving body. Touching guard layers coalesce before meshing.
+    static std::vector<RootWindow3D> selectWindows(std::span<const MotionBounds3D> sweeps,
+        const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options={});
 private:
     std::optional<surface::BoxD> sweep_;
 };
@@ -55,8 +58,8 @@ struct VertexUpdate3D {
     mesh::Vec3d position;  // absolute world coordinates
 };
 
-// A moving IBM mesh with one fixed root window. Region 0 is the retained
-// background and region 1 the advancing window. A single region means
+// A moving IBM mesh with fixed root windows. Region 0 is the retained
+// background and region 1 the union of the windows. A single region means
 // full-domain fallback. Offsets and interface tables are region-local.
 // Reacquire views after each update. A change in exterior reachability
 // can replace the background zone and ghost buffers without moving leaves.
@@ -65,6 +68,11 @@ public:
     WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
                 const mesh::Geometry& wall,Level level,std::span<const mesh::Vec3d> seeds,
                 RootWindow3D window,PeriodicAxes axes=PeriodicAxes::None,
+                const MultiGpuIbmOptions& options={});
+    // Each pair must have at least one intervening root along some axis.
+    WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
+                const mesh::Geometry& wall,Level level,std::span<const mesh::Vec3d> seeds,
+                std::span<const RootWindow3D> windows,PeriodicAxes axes=PeriodicAxes::None,
                 const MultiGpuIbmOptions& options={});
     ~WindowIbm3D();
     void updateGeometry(const mesh::Geometry& wall);

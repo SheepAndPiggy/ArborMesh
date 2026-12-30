@@ -85,7 +85,7 @@ struct RestoreDevice {
 // triangle. Check all four raw size values in original face order before
 // reusing any exterior subtree, even when the moving bounds are small.
 __global__ void fieldLimits(feature::SizeFieldView field,const unsigned* input,
-                            double4* save,const double4* reference,surface::BoxD interior,unsigned* invalid) {
+                            double4* save,const double4* reference,surface::BoxD interior,Region region,unsigned* invalid) {
     const auto i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=unsigned(field.bvh.triangleCount)) return;
     const auto* h=field.curvatureH+3ull*i;
@@ -98,27 +98,39 @@ __global__ void fieldLimits(feature::SizeFieldView field,const unsigned* input,
     const auto old=reference[j];
     if (old.x==now.x && old.y==now.y && old.z==now.z && old.w==now.w) return;
     const auto& triangle=field.bvh.triangles[i];
-    for (int v=0;v<3;++v) for (int a=0;a<3;++a)
-        if (!(triangle.v[v][a]>interior.lo[a] && triangle.v[v][a]<interior.hi[a])) {
-            atomicExch(invalid,1u);
-            return;
-        }
+    // All three corners of a changed constraint must fit the same box.
+    for (unsigned k=0;;++k) {
+        bool inside=true;
+        for (int v=0;v<3;++v) for (int a=0;a<3;++a)
+            inside &= triangle.v[v][a]>interior.lo[a] && triangle.v[v][a]<interior.hi[a];
+        if (inside) return;
+        if (k==region.count) break;
+        interior=region.extra[k].interior;
+    }
+    atomicExch(invalid,1u);
 }
 // Keep the geometric predicate in its own kernel. Only word counts go
 // through a scan. Each warp writes one mask even in the final partial word.
-__device__ bool touchesWindow(OcTreeDeviceView t,Region region,unsigned i) {
-    unsigned u[3],lo[3],hi[3];
-    morton::decode(t.codes[i],u[0],u[1],u[2]);
-    morton::decode(region.lo,lo[0],lo[1],lo[2]);
-    morton::decode(region.hi,hi[0],hi[1],hi[2]);
-    const auto h=cellUnits(t.grid,t.levels[i]);
+__device__ bool touchesBlock(const unsigned u[3],unsigned h,MortonCode first,MortonCode last,bool exterior) {
+    unsigned lo[3],hi[3];
+    morton::decode(first,lo[0],lo[1],lo[2]);
+    morton::decode(last,hi[0],hi[1],hi[2]);
     bool touches=false;
     for (int a=0;a<3;++a) {
         if (u[a]>hi[a]+1 || u[a]+h<lo[a]) return false;
-        touches|=region.exterior ? u[a]+h==lo[a] || u[a]==hi[a]+1 :
-                                 u[a]==lo[a] || u[a]+h==hi[a]+1;
+        touches|=exterior ? u[a]+h==lo[a] || u[a]==hi[a]+1 : u[a]==lo[a] || u[a]+h==hi[a]+1;
     }
     return touches;
+}
+
+__device__ bool touchesWindow(OcTreeDeviceView t,Region region,unsigned i) {
+    unsigned u[3];
+    morton::decode(t.codes[i],u[0],u[1],u[2]);
+    const auto h=cellUnits(t.grid,t.levels[i]);
+    if (touchesBlock(u,h,region.lo,region.hi,region.exterior)) return true;
+    for (unsigned j=0;j<region.count;++j)
+        if (touchesBlock(u,h,region.extra[j].lo,region.extra[j].hi,region.exterior)) return true;
+    return false;
 }
 
 template<bool window>
@@ -324,6 +336,7 @@ struct UseWorkspace {
 struct Part {
     std::shared_ptr<Workspace> workspace;
     std::shared_ptr<PeerBuffers> transport;
+    std::shared_ptr<gpu::DeviceArray<WindowBlock>> windows;
     std::unique_ptr<ExteriorZones> exterior;
     OcTreeData tree;
     surface::SurfaceData geometry;
@@ -343,6 +356,10 @@ struct Part {
     closure::Requests requests;
 
     PeerBuffers* exchange() const {return transport.get();}
+    Range onDevice(Range range) const {
+        if (range.region.count) range.region.extra=windows->data();
+        return range;
+    }
     PeerSlice slot(unsigned rank) const {return transport ? transport->slice(rank) : PeerSlice{};}
 
     const gpu::DeviceArray<HaloLeaf3D>& outgoing(unsigned peer) const {
@@ -482,8 +499,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     if (level<kBaseLevel || level>g.unitLevel || (seeds.empty() && !region) || seeds.size()>UINT32_MAX)
         throw std::invalid_argument("invalid static IBM depth or seeds");
     const auto* prior=previous ? previous->history.get() : nullptr;
-    auto plan=prior ? prior->plan : partition::divide(g,ranks,region ? region->window : nullptr,
-                                                     region && region->exterior);
+    const auto windows=region ? region->windows : std::span<const WindowBlock>{};
+    auto plan=prior ? prior->plan : partition::divide(g,ranks,windows,region && region->exterior);
     const auto radius=options.sizing ? (g.maxRootSize()-std::ldexp(g.maxRootSize(),1-int(level)))/
                                       (options.sizing->gradation-1) : 0.;
     const bool trackContacts=options.trackMotion && options.sizing && options.sizing->stableContacts;
@@ -541,9 +558,16 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         }
     }
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
-    const bool localField=region && region->window && options.sizing;
+    const bool localField=!windows.empty() && options.sizing;
     if (localField && region->exterior) region->limits.resize(ranks);
     s.run(stats.geometry,[&](unsigned r,Part& p) {
+        if (plan.region.count) {
+            if (prior) p.windows=previous->parts[r]->windows;
+            else {
+                p.windows=std::make_shared<gpu::DeviceArray<WindowBlock>>();
+                p.windows->upload(plan.region.extra,plan.region.count);
+            }
+        }
         // A window transfers these buffers from its first exterior to
         // the moving region. Avoid mapping/unmapping for a one-off tree.
         if (!p.transport && (s.history || (region && region->exterior))) {
@@ -573,7 +597,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     p.bits.fillBytes(0);
                 }
                 fieldLimits<<<blocks(n),threads>>>(p.sizing->view(),p.geometry.sortedTriangleIds().data(),
-                    p.fieldReference.data(),region->limits.at(r),region->interior,p.bits.data());
+                    p.fieldReference.data(),region->limits.at(r),windows.front().interior,
+                    p.onDevice(plan.ranges[r]).region,p.bits.data());
                 check(cudaGetLastError(),"validate exterior size support");
                 if (!region->exterior && p.bits.download()[0]) throw partition::WindowInvalidated{};
             }
@@ -750,12 +775,16 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     // Only indices are compacted. No host copy of either leaf array.
     auto exportBoundary=[&](unsigned r,Part& p) {
         if (ranks==1) return;
+        if (plan.peers[r].empty() && plan.region.count) {
+            p.border.reset();
+            return;
+        }
         const auto t=p.tree.deviceView();
-        compactBoundary(t,plan.ranges[r],nullptr,t.count,p.bits,p.border);
+        compactBoundary(t,p.onDevice(plan.ranges[r]),nullptr,t.count,p.bits,p.border);
         if (p.border.empty()) throw std::logic_error("empty partition interface");
         // A peer touching only an edge can have an empty send list.
         if (p.to.size()>1) for (auto& [peer,channel]:p.to)
-            compactBoundary(t,plan.ranges[peer],p.border.data(),p.border.size(),p.bits,channel.send);
+            compactBoundary(t,p.onDevice(plan.ranges[peer]),p.border.data(),p.border.size(),p.bits,channel.send);
     };
 
     auto direct=[&] {
@@ -770,7 +799,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         std::vector<std::vector<Packet>> packets(ranks);
         s.run(stats.balance,[&](unsigned src,Part& p) {
             auto& req=p.requests;
-            req.build(p.tree.deviceView(),plan.first[src+1]-plan.first[src],level,plan.ranges);
+            req.build(p.tree.deviceView(),plan.first[src+1]-plan.first[src],level,plan.ranges,
+                      p.onDevice(plan.ranges[src]).region);
             if (!req.ready) return;
             std::size_t used=0;
             for (unsigned dst=0;dst<ranks;++dst) {
@@ -846,7 +876,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 t.nextCodes_.resizeDiscard(count);
                 t.nextLevels_.resizeDiscard(count);
                 t.nextFlags_.resizeDiscard(count);
-                closure::emit({t.deviceView(),plan.ranges[r],level,roots.data(),n,split.data(),unsigned(split.size())},
+                closure::emit({t.deviceView(),p.onDevice(plan.ranges[r]),level,roots.data(),n,split.data(),unsigned(split.size())},
                               {t.nextCodes_.data(),t.nextLevels_.data(),t.nextFlags_.data()});
                 t.codes_.swap(t.nextCodes_);
                 t.levels_.swap(t.nextLevels_);
@@ -960,7 +990,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 p.bits.resizeDiscard((t.count-1)/32+1);
                 p.bits.fillBytes(0);
                 const unsigned n=p.incoming.size();
-                markSplits<<<blocks(std::max(t.count,n)),threads>>>(t,plan.ranges[r],p.incoming.data(),n,p.bits.data());
+                markSplits<<<blocks(std::max(t.count,n)),threads>>>(t,p.onDevice(plan.ranges[r]),p.incoming.data(),n,p.bits.data());
                 check(cudaGetLastError(),"mark local and cross-partition splits");
                 p.incoming={};
                 auto& split=p.tree.split_;
@@ -968,7 +998,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 unpack<<<blocks(t.count),threads>>>(t.count,p.bits.data(),split.data(),useField);
                 check(cudaGetLastError(),"expand partition split mask");
                 if (inspect) {
-                    compactBoundary<true>(t,plan.ranges[r],nullptr,t.count,p.bits,p.ghosts,split.data());
+                    compactBoundary<true>(t,p.onDevice(plan.ranges[r]),nullptr,t.count,p.bits,p.ghosts,split.data());
                     trace[r].leaves=p.ghosts.download();
                 }
                 p.splits=p.tree.splitMarked(split.data(),nullptr);
@@ -1096,7 +1126,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     }
     auto capture=[&](unsigned r,Part& p,partition::Border& b,const unsigned* labels) {
         const auto t=p.tree.deviceView();
-        compactBoundary<true>(t,plan.ranges[r],nullptr,t.count,p.bits,p.border);
+        compactBoundary<true>(t,p.onDevice(plan.ranges[r]),nullptr,t.count,p.bits,p.border);
         if (labels && !p.border.empty()) {
             gpu::DeviceArray<unsigned> gathered(p.border.size());
             gatherLabels<<<blocks(p.border.size()),threads>>>(labels,p.border.data(),p.border.size(),gathered.data());
@@ -1116,11 +1146,12 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         LocalPartition::finishSetup(p.tree);
         const auto t=p.tree.deviceView();
         p.bits.resizeDiscard(6ull*t.count);
-        indexLocal<<<blocks(t.count),threads>>>(t,plan.ranges[r],p.bits.data());
+        indexLocal<<<blocks(t.count),threads>>>(t,p.onDevice(plan.ranges[r]),p.bits.data());
         check(cudaGetLastError(),"index partition faces");
     });
     s.run(stats.classification,[&](unsigned r,Part& p) {
         auto& b=borders[r];
+        b.isolated=plan.peers[r].empty();
         const auto t=p.tree.deviceView();
         const auto* labels=p.tree.labelComponents(t.flags,p.bits.data());
         p.bits.reset();
@@ -1141,7 +1172,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             if (flags&LeafSurface) {
                 // The only seed inside a clipped window is a proxy for
                 // the exterior. Retry with the caller's actual seeds.
-                if (region && region->window && !region->exterior) throw partition::WindowInvalidated{};
+                if (!windows.empty() && !region->exterior) throw partition::WindowInvalidated{};
                 throw std::invalid_argument("IBM seed intersects surface");
             }
             unsigned label;
@@ -1164,7 +1195,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     }
     stats.merge=std::chrono::duration<double>(Clock::now()-reconcile).count();
     stats.classification+=stats.merge;
-    if (region && region->window && (!seam || region->exterior)) partition::selectShell(g,plan,*region);
+    if (!windows.empty() && (!seam || region->exterior)) partition::selectShell(g,plan,*region);
     s.run(stats.classification,[&](unsigned r,Part& p) {
         p.ghosts.upload(result[r].ghosts);
         p.offsets.upload(s.offsets);
@@ -1189,7 +1220,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 p.bits.resizeDiscard(rows.size());
                 p.bits.fillBytes(0);
             }
-            gatherShell<<<blocks(rows.size()),threads>>>(t.deviceView(),plan.ranges[r],p.border.data(),rows.size(),
+            gatherShell<<<blocks(rows.size()),threads>>>(t.deviceView(),p.onDevice(plan.ranges[r]),p.border.data(),rows.size(),
                                                          seam ? p.bits.data() : nullptr);
             check(cudaGetLastError(),"inspect window guard layer");
             rows=p.border.download();
@@ -1209,7 +1240,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         if (region->exterior) stats.hostInterfaceBytes+=region->rootCounts[r].size()*sizeof(unsigned);
     }
     if (!s.history) s.workers.reset();
-    else if (region && region->window) s.history->published.cuts=std::move(plan.first);
+    else if (!windows.empty()) s.history->published.cuts=std::move(plan.first);
     stats.total=std::chrono::duration<double>(Clock::now()-start).count();
 }
 

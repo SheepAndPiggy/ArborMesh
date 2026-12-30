@@ -446,7 +446,7 @@ cmake --build build -j 2 --target arbormesh_multi3d
 
 ### 物体只在局部运动
 
-使用 `--window-roots auto` 自动选择运动范围。程序会预读一次完整轨迹，打印所选的六个下标 `window_roots` 和预读耗时 `window_scan_s`。使用逐帧变形文件时会读取两遍文件。可将设备列表替换为 `--device 0` 做单卡运行，单卡时去掉 `--predict-load` 和 `--rebalance`。
+使用 `--window-roots auto` 自动选择运动范围。程序会预读一次完整轨迹，打印窗口数量 `window_count`、各窗口的六个下标 `window_roots` 和预读耗时 `window_scan_s`。相距较远的运动物体请分别用 `--surface` 输入，多个窗口在日志中以 `|` 分隔。使用逐帧变形文件时会读取两遍文件。可将设备列表替换为 `--device 0` 做单卡运行，单卡时去掉 `--predict-load` 和 `--rebalance`。
 
 ```bash
 ./build/arbormesh_multi3d --devices 2 0 1 \

@@ -109,7 +109,28 @@ void discover(Roots& plan,const GridGeometry& g) {
 }
 } // namespace
 
+WindowBlock::WindowBlock(const GridGeometry& g,RootWindow3D box):roots(box) {
+    if (!g.unitLevel || g.unitLevel>morton::kBitsPerAxis+1)
+        throw std::invalid_argument("invalid window lattice");
+    const auto h=unitsPerRoot(g);
+    unsigned start[3],last[3];
+    for (int a=0;a<3;++a) {
+        if (box.end[a]>g.rootCount[a] || box.begin[a]>=box.end[a])
+            throw std::invalid_argument("invalid root window");
+        start[a]=box.begin[a]*h;
+        last[a]=box.end[a]*h-1;
+    }
+    lo=morton::encode(start[0],start[1],start[2]);
+    hi=morton::encode(last[0],last[1],last[2]);
+}
+
 Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,bool exterior) {
+    if (!window) return divide(g,ranks,std::span<const WindowBlock>{},false);
+    const WindowBlock only(g,*window);
+    return divide(g,ranks,{&only,1},exterior);
+}
+
+Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> blocks,bool exterior) {
     if (g.overset || !g.unitLevel || g.unitLevel>morton::kBitsPerAxis+1)
         throw std::invalid_argument("multi-device partition requires an IBM lattice");
     const auto h=unitsPerRoot(g);
@@ -121,34 +142,35 @@ Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,boo
         total*=g.rootCount[a];
     }
     Roots plan;
-    unsigned lo[3]={},hi[3]={g.unitCount[0],g.unitCount[1],g.unitCount[2]};
-    if (window) {
-        std::uint64_t volume=1;
-        unsigned start[3],last[3];
-        for (unsigned a=0;a<3;++a) {
-            if (window->end[a]>g.rootCount[a] || window->begin[a]>=window->end[a])
-                throw std::invalid_argument("invalid root window");
-            volume*=window->end[a]-window->begin[a];
-            start[a]=window->begin[a]*h;
-            last[a]=window->end[a]*h-1;
-            if (!exterior) {
-                lo[a]=start[a];
-                hi[a]=last[a]+1;
-            }
+    if (!blocks.empty()) {
+        if (blocks.size()>UINT32_MAX) throw std::length_error("too many root windows");
+        const auto& first=blocks.front();
+        plan.region={first.lo,first.hi,exterior,unsigned(blocks.size()-1),
+                     blocks.size()>1 ? blocks.data()+1 : nullptr};
+        std::uint64_t volume=0;
+        for (unsigned i=0;i<blocks.size();++i) {
+            const auto& box=blocks[i].roots;
+            for (const auto& prior:blocks.first(i))
+                if (!separated(box,prior.roots)) throw std::invalid_argument("root windows touch or overlap");
+            std::uint64_t count=1;
+            for (int a=0;a<3;++a) count*=box.end[a]-box.begin[a];
+            volume+=count;
         }
-        plan.region={morton::encode(start[0],start[1],start[2]),
-                     morton::encode(last[0],last[1],last[2]),exterior};
         total=exterior ? total-volume : volume;
     }
     if (!ranks || total<ranks || total>UINT32_MAX)
         throw std::invalid_argument("partition requires at least one root per device and 32-bit root indices");
     plan.codes.reserve(total);
-    for (unsigned z=lo[2];z<hi[2];z+=h)
-        for (unsigned y=lo[1];y<hi[1];y+=h)
-            for (unsigned x=lo[0];x<hi[0];x+=h) {
-                const auto code=morton::encode(x,y,z);
-                if (!exterior || plan.region.contains(code)) plan.codes.push_back(code);
-            }
+    auto append=[&](const RootWindow3D& box) {
+        for (unsigned z=box.begin[2];z<box.end[2];++z)
+            for (unsigned y=box.begin[1];y<box.end[1];++y)
+                for (unsigned x=box.begin[0];x<box.end[0];++x) {
+                    const auto code=morton::encode(x*h,y*h,z*h);
+                    if (!exterior || plan.region.contains(code)) plan.codes.push_back(code);
+                }
+    };
+    if (blocks.empty() || exterior) append({{0,0,0},{g.rootCount[0],g.rootCount[1],g.rootCount[2]}});
+    else for (const auto& block:blocks) append(block.roots);
     auto& codes=plan.codes;
     std::sort(codes.begin(),codes.end());
     for (std::uint64_t i=0;i<=ranks;++i) plan.first.push_back(unsigned(total*i/ranks));
@@ -156,8 +178,8 @@ Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,boo
     return plan;
 }
 
-void selectShell(const GridGeometry& g,const Roots& plan,Subdomain& part) {
-    const auto& box=*part.window;
+namespace {
+void appendShell(const GridGeometry& g,const Roots& plan,Subdomain& part,const RootWindow3D& box) {
     unsigned lo[3],hi[3];
     for (int a=0;a<3;++a) {
         if (!box.begin[a] || box.end[a]>=g.rootCount[a] || box.end[a]-box.begin[a]<3)
@@ -166,7 +188,6 @@ void selectShell(const GridGeometry& g,const Roots& plan,Subdomain& part) {
         hi[a]=box.end[a]+part.exterior;
     }
     const auto h=unitsPerRoot(g);
-    part.shell.assign(plan.ranges.size(),{});
     // Visit only the six faces. Shrink the tangential ranges after
     // each axis so edges and corners are emitted exactly once.
     unsigned u[3];
@@ -181,6 +202,17 @@ void selectShell(const GridGeometry& g,const Roots& plan,Subdomain& part) {
         }
         ++lo[a];
         --hi[a];
+    }
+}
+} // namespace
+
+void selectShell(const GridGeometry& g,const Roots& plan,Subdomain& part) {
+    part.shell.assign(plan.ranges.size(),{});
+    for (const auto& w:part.windows) appendShell(g,plan,part,w.roots);
+    // Two windows with a one-root gap can share exterior guard cells.
+    if (part.exterior && part.windows.size()>1) for (auto& rows:part.shell) {
+        std::sort(rows.begin(),rows.end(),[](auto a,auto b){return a.code<b.code;});
+        rows.erase(std::unique(rows.begin(),rows.end(),[](auto a,auto b){return a.code==b.code;}),rows.end());
     }
 }
 
@@ -297,7 +329,8 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
     std::vector<std::vector<BorderIndex>> index(ranks);
     for (unsigned r=0;r<ranks;++r) {
         const auto& b=border[r];
-        if ((ranks>1 && b.leaves.empty()) || b.labels.size()!=b.leaves.size() || b.leaves.size()>UINT32_MAX)
+        if ((ranks>1 && b.leaves.empty() && !(b.isolated && ranges[r].region.count)) ||
+            b.labels.size()!=b.leaves.size() || b.leaves.size()>UINT32_MAX)
             throw std::invalid_argument("invalid partition label count");
         index[r].resize(b.leaves.size());
         for (auto label:b.seeds) sets.add(r,label,true);

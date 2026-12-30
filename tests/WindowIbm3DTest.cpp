@@ -1,8 +1,10 @@
 // Opt-in GPU test. The independent complete tree and its face table are
 // intentionally outside the timing driver and have their own memory cost.
 #include "WindowIbm3D.hpp"
+#include "OctreeNeighbors.cuh"
 #include "FacePatches3D.hpp"
 #include "SurfaceMesh.hpp"
+#include "../apps/PoseSequence3D.hpp"
 #include "../apps/VertexSequence.hpp"
 #include <algorithm>
 #include <iostream>
@@ -248,6 +250,22 @@ void checkBounds(const mesh::Geometry& small,const mesh::Geometry& far) {
     bounds.include(wall,posed);
     bounds.include(wall,wall); // closed trajectory
     checkBox({},{{2,2,2},{6,6,6}});
+    auto other=[&](double x) {
+        auto body=small;
+        for (auto& p:body.positions) p.x+=x;
+        auto next=body;
+        for (auto& p:next.positions) p.x+=.08;
+        MotionBounds3D sweep;
+        sweep.include(body,next);
+        return sweep;
+    };
+    const MotionBounds3D separate[]={bounds,{},other(8)};
+    const auto pair=MotionBounds3D::selectWindows(separate,grid,9);
+    check(pair.size()==2 && pair[0].end[0]==6 && pair[1].begin[0]==10,"filled motion gap");
+    const MotionBounds3D bridged[]={bounds,other(8),other(4)};
+    const auto joined=MotionBounds3D::selectWindows(bridged,grid,9);
+    check(joined.size()==1 && joined.front().begin[0]==2 && joined.front().end[0]==14,
+          "failed to coalesce windows bridged by a third body");
     MultiGpuIbmOptions policy;
     policy.sizing.emplace();
     checkBox(policy,full);
@@ -263,6 +281,7 @@ struct Test {
     mesh::Vec3d spacing{1,1,1};
     std::vector<mesh::Vec3d> seeds{{-3.5,-3.5,-3.5}};
     RootWindow3D window{{2,2,2},{6,6,6}};
+    std::vector<RootWindow3D> windows;
     PeriodicAxes axes=PeriodicAxes::X|PeriodicAxes::Z;
     Level level=6;
     MultiGpuIbmOptions policy;
@@ -279,7 +298,9 @@ struct Test {
     void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,
               bool faces=true,bool report=true) {
         gpu::check(cudaSetDevice(0),"reference device");
-        if (!mesh) mesh=std::make_unique<WindowIbm3D>(devices,domain,spacing,wall,level,seeds,window,axes,policy);
+        if (!mesh && !windows.empty())
+            mesh=std::make_unique<WindowIbm3D>(devices,domain,spacing,wall,level,seeds,windows,axes,policy);
+        else if (!mesh) mesh=std::make_unique<WindowIbm3D>(devices,domain,spacing,wall,level,seeds,window,axes,policy);
         else if (sparse) {
             std::vector<VertexUpdate3D> edits;
             for (unsigned i=wall.positions.size();i--;) {
@@ -354,12 +375,15 @@ struct Test {
                         ++zones;
                         unsigned u[3];
                         morton::decode(current.codes[k],u[0],u[1],u[2]);
-                        bool out=false;
-                        for (int a=0;a<3;++a) {
-                            const auto root=u[a]/unitsPerRoot(tree.grid());
-                            out|=root<window.begin[a] || root>=window.end[a];
-                        }
-                        outerChanges+=out;
+                        auto inside=[&](const RootWindow3D& w) {
+                            for (int a=0;a<3;++a) {
+                                const auto root=u[a]/unitsPerRoot(tree.grid());
+                                if (root<w.begin[a] || root>=w.end[a]) return false;
+                            }
+                            return true;
+                        };
+                        outerChanges+=windows.empty() ? !inside(window) :
+                            std::none_of(windows.begin(),windows.end(),inside);
                     }
                 }
             }
@@ -401,6 +425,70 @@ void modalInput(const std::filesystem::path& dir) {
     try {motion.read(0,0,body,missing);}
     catch (const std::out_of_range&) {return;}
     throw std::runtime_error("invalid modal index accepted");
+}
+
+void separatedBodies(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,
+                     Level level,bool field) {
+    const auto small=mesh::SurfaceMesh((dir/"moving.vtu").string()).geometry();
+    const auto center=mesh::SurfaceMesh((dir/(scale+".vtu")).string()).geometry();
+    const motion_io::PoseSequence3D input((dir/"separated.txt").string(),true,3,{},{});
+    Test t;
+    t.domain={{-8,-6,-6},{24,10,10}};
+    t.seeds={{-6.5,-4.5,-4.5}};
+    t.policy.predict=t.policy.rebalance=devices.size()>1;
+    t.level=level;
+    if (field) {
+        t.policy.sizing.emplace();
+        t.policy.sizing->gradation=2.5;
+        t.policy.sizing->stableContacts=true;
+    }
+    auto body=[&](unsigned b,unsigned frame) {
+        auto result=b==2 ? center : small;
+        transform(result,input.poses.at(3*frame+b));
+        return result;
+    };
+    MotionBounds3D sweeps[3];
+    for (unsigned b=0;b<3;++b)
+        for (unsigned i=1;i<=8;++i) sweeps[b].include(body(b,0),body(b,i));
+    const auto grid=OcTreeData::describeGrid(t.domain,t.spacing,false,t.axes);
+    t.windows=MotionBounds3D::selectWindows(sweeps,grid,t.level,t.policy);
+    check(t.windows.size()==2,"expected two active blocks");
+    for (unsigned i=0;i<=8;++i) {
+        t.sparse=i%2;
+        t.step(devices,combine(combine(body(0,i),body(1,i)),body(2,i)),true,false,level<=7 || i==2);
+        if (!i) continue;
+        check(t.mesh->stats().geometryTriangles==(field ? 36 : 24) && t.changes.movedTriangles.size()==24,
+              "stationary surface or moving face count");
+        for (const auto& row:t.changes.roots) if (!row.region)
+            check(!row.geometry && !row.added && !row.removed && !row.relabeled,"spurious gap update");
+    }
+    if (level>7) return;
+    // An edit without a change report must still reject jumps between
+    // disjoint windows, even when each individual position is protected.
+    t.sparse=!field;
+    t.step(devices,combine(combine(body(0,2),body(1,4)),center),true,false,true,false);
+    t.step(devices,combine(combine(body(1,2),body(0,4)),center),false,false,true,false);
+
+    // More than two disjoint blocks, with the only seed in a gap.
+    // Keep the middle body fixed in the second step.
+    Test three;
+    three.domain={{-4,-4,-4},{16,4,4}};
+    three.seeds={{3.5,.25,.25}};
+    three.windows={{{2,2,2},{6,6,6}},{{8,2,2},{12,6,6}},{{14,2,2},{18,6,6}}};
+    three.policy.sizing=t.policy.sizing;
+    for (int i=0;i<3;++i) {
+        mesh::Geometry wall;
+        for (int j=0;j<3;++j) {
+            auto moving=small;
+            for (auto& p:moving.positions) {
+                p.x+=6*j;
+                p.y+=.054*(j==1 ? std::min(i,1) : i);
+            }
+            wall=combine(std::move(wall),moving);
+        }
+        three.step(devices,wall,true);
+    }
+    check(three.changes.movedTriangles.size()==24,"counted stationary middle body");
 }
 
 void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int length,Level level,bool field) {
@@ -579,6 +667,34 @@ void gate(const std::vector<int>& devices) {
         check(!both.outerChanges,"opening changed seeded exterior");
         both.step(devices,wall,end==7);
         check(!both.outerChanges,"closing changed seeded exterior");
+    }
+
+    // Two lids in series. Their windows share a single exterior slab.
+    // Opening only the remote lid cannot reach the inlet seed.
+    Test chain;
+    chain.domain={{-4,-4,-4},{10,4,4}};
+    chain.windows={t.window,{{8,2,2},{13,6,6}}};
+    chain.level=t.level;
+    chain.axes=t.axes;
+    chain.inspectGate=chain.exteriorChange=true;
+    unsigned prior=0;
+    for (unsigned state:{0,2,3,1,0,1,3,2,0}) {
+        auto far=state&2 ? open : wall;
+        for (auto& p:far.positions) p.x+=6.;
+        chain.step(devices,combine(state&1 ? open : wall,far),true);
+        auto reached=[](unsigned s){return s&1 ? (s==3 ? 2u : 1u) : 0u;};
+        check(bool(chain.outerChanges)==(reached(state)!=reached(prior)),"serial lid reachability");
+        const auto grid=chain.mesh->region(0).view(0).grid;
+        for (double x:{3.5,9.5}) {
+            const auto expected=reached(state)>unsigned(x>4.) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE;
+            MortonCode code=0;
+            check(pointCode(grid,{x,.25,.25},code),"invalid serial lid probe");
+            auto it=std::upper_bound(chain.previous.codes.begin(),chain.previous.codes.end(),code);
+            check(it!=chain.previous.codes.begin() && chain.previous.zones[it-chain.previous.codes.begin()-1]==expected,
+                  "wrong chamber label");
+        }
+        prior=state;
+        chain.sparse=!chain.sparse;
     }
 
     // A divider behind the doors creates two independent exterior
@@ -893,8 +1009,11 @@ int main(int argc,char** argv) {
         const bool connected=argc==5 && std::string_view(argv[4])=="--tail";
         const bool sizedTail=argc==5 && std::string_view(argv[4])=="--tail-size";
         const bool door=argc==5 && std::string_view(argv[4])=="--gate";
-        check(argc>=2 && argc<=5 && (argc!=5 || connected || sizedTail || door || std::string_view(argv[4])=="--feature-size"),
-              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail|--tail-size]]]"
+        const bool pair=argc==5 && std::string_view(argv[4])=="--separated";
+        const bool sizedPair=argc==5 && std::string_view(argv[4])=="--separated-size";
+        check(argc>=2 && argc<=5 && (argc!=5 || connected || sizedTail || door || pair || sizedPair ||
+              std::string_view(argv[4])=="--feature-size"),
+              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail|--tail-size|--separated|--separated-size]]]"
               " or window_ibm_test gate-directory stationary.vtu level --gate");
         int n;
         gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
@@ -904,6 +1023,7 @@ int main(int argc,char** argv) {
         const auto level=argc>=4 ? std::stoi(argv[3]) : 9;
         check(level>=5 && level<=12,"test level must be in [5,12]");
         if (door) scaledGate(devices,argv[1],argv[2],level);
+        else if (pair || sizedPair) separatedBodies(devices,argv[1],argv[2],level,sizedPair);
         else if (connected || sizedTail) tail(devices,argv[1],std::stoi(argv[2]),level,sizedTail);
         else run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0,argc==5);
         std::cout<<"window checks passed on "<<n<<" devices\n";

@@ -21,19 +21,25 @@ struct LocalSurface {
     std::vector<unsigned> inputFaces;
     std::vector<mesh::Triangle> triangles;
 
-    bool select(const mesh::Geometry& wall,const surface::BoxD& box,bool detectOnly) {
+    bool select(const mesh::Geometry& wall,std::span<const surface::BoxD> boxes,bool detectOnly) {
         bool crossing=false;
         std::vector<unsigned> remap(detectOnly ? 0 : wall.positions.size(),UINT32_MAX);
         std::vector<unsigned> kept;
         for (std::size_t i=0;i<wall.triangles.size();++i) {
             const auto t=wall.triangles[i];
             const auto a=wall.positions.at(t.v0),b=wall.positions.at(t.v1),c=wall.positions.at(t.v2);
-            auto outside=[&](double x,double y,double z,int d) {
-                return std::max({x,y,z})<box.lo[d] || std::min({x,y,z})>box.hi[d];
-            };
-            if (outside(a.x,b.x,c.x,0) || outside(a.y,b.y,c.y,1) || outside(a.z,b.z,c.z,2)) continue;
-            for (auto p:{a,b,c}) crossing|=p.x<=box.lo[0] || p.x>=box.hi[0] ||
-                p.y<=box.lo[1] || p.y>=box.hi[1] || p.z<=box.lo[2] || p.z>=box.hi[2];
+            bool hit=false;
+            for (const auto& box:boxes) {
+                auto outside=[&](double x,double y,double z,int d) {
+                    return std::max({x,y,z})<box.lo[d] || std::min({x,y,z})>box.hi[d];
+                };
+                if (outside(a.x,b.x,c.x,0) || outside(a.y,b.y,c.y,1) || outside(a.z,b.z,c.z,2)) continue;
+                for (auto p:{a,b,c}) crossing|=p.x<=box.lo[0] || p.x>=box.hi[0] ||
+                    p.y<=box.lo[1] || p.y>=box.hi[1] || p.z<=box.lo[2] || p.z>=box.hi[2];
+                hit=true;
+                break;
+            }
+            if (!hit) continue;
             if (detectOnly) {
                 if (crossing) return true;
                 continue;
@@ -209,7 +215,7 @@ unsigned incidentChild(Level level,unsigned direction,unsigned q) {
 
 partition::WindowRows simpleFaces(const GridGeometry& g,const Shell& outer,const Subdomain& inner) {
     const auto h=unitsPerRoot(g);
-    const auto& box=*inner.window;
+    const auto& box=inner.windows.front().roots;
     partition::WindowRows rows(inner.shell.size());
     for (unsigned r=0;r<inner.shell.size();++r) for (const auto& leaf:inner.shell[r]) {
         unsigned u[3];
@@ -322,15 +328,36 @@ RootWindow3D MotionBounds3D::select(const GridGeometry& grid,Level level,
     return box;
 }
 
+std::vector<RootWindow3D> MotionBounds3D::selectWindows(std::span<const MotionBounds3D> sweeps,
+    const GridGeometry& grid,Level level,const MultiGpuIbmOptions& options) {
+    std::vector<RootWindow3D> boxes;
+    for (const auto& sweep:sweeps) if (sweep.sweep_) {
+        auto box=sweep.select(grid,level,options);
+        for (auto it=boxes.begin();it!=boxes.end();) {
+            if (partition::separated(box,*it)) {++it;continue;}
+            for (int a=0;a<3;++a) {
+                box.begin[a]=std::min(box.begin[a],it->begin[a]);
+                box.end[a]=std::max(box.end[a],it->end[a]);
+            }
+            // Filling the bounding rectangle may bridge an earlier gap.
+            boxes.erase(it);
+            it=boxes.begin();
+        }
+        boxes.push_back(box);
+    }
+    if (boxes.empty()) boxes.push_back(MotionBounds3D{}.select(grid,level,options));
+    return boxes;
+}
+
 struct WindowIbm3D::State {
     std::vector<int> devices;
     Domain domain;
     mesh::Vec3d spacing;
     Level level;
     std::vector<mesh::Vec3d> seeds,localSeeds;
-    RootWindow3D window;
     GridGeometry grid;
     MultiGpuIbmOptions options;
+    std::vector<partition::WindowBlock> windows;
     mesh::Geometry previous;
     LocalSurface subset;
     Mesh background,active;
@@ -338,62 +365,67 @@ struct WindowIbm3D::State {
     std::optional<partition::WindowSeam> seam;
     int zone=-1;
     std::vector<const double4*> fieldLimits;
-    surface::BoxD interior{};
     std::unique_ptr<Links> links;
     MultiGpuIbmStats stats;
 
     State(const std::vector<int>& ids,const Domain& box,const mesh::Vec3d& size,Level depth,
-          std::span<const mesh::Vec3d> points,RootWindow3D bounds,PeriodicAxes axes,
+          std::span<const mesh::Vec3d> points,std::span<const RootWindow3D> bounds,PeriodicAxes axes,
           const MultiGpuIbmOptions& policy)
         :devices(ids),domain(box),spacing(size),level(depth),seeds(points.begin(),points.end()),
-         window(bounds),grid(OcTreeData::describeGrid(box,size,false,axes)),options(policy) {
+         grid(OcTreeData::describeGrid(box,size,false,axes)),options(policy) {
         if (seeds.empty()) throw std::invalid_argument("a window mesh needs a fluid seed");
-        for (int a=0;a<3;++a)
-            if (window.begin[a]>=window.end[a] || window.end[a]>grid.rootCount[a])
-                throw std::invalid_argument("invalid root window");
+        if (bounds.empty()) throw std::invalid_argument("at least one root window required");
+        for (const auto& w:bounds) {
+            for (const auto& prior:windows)
+                if (!partition::separated(w,prior.roots)) throw std::invalid_argument("root windows touch or overlap");
+            windows.emplace_back(grid,w);
+        }
     }
 
     Mesh build(const mesh::Geometry& wall,Subdomain& part,const MultiGpuIbm3D* old=nullptr) const {
         auto policy=options;
         policy.trackMotion=!part.exterior;
-        const auto& points=part.window && !part.exterior ? localSeeds : seeds;
+        const auto& points=!part.windows.empty() && !part.exterior ? localSeeds : seeds;
         return Mesh(new MultiGpuIbm3D(devices,domain,spacing,wall,level,points,grid.periodic,policy,
                                        old ? old->state_.get() : nullptr,&part));
     }
 
     bool prepare(const mesh::Geometry& wall) {
         const auto h=unitsPerRoot(grid);
-        surface::BoxD boundary{};
-        std::uint64_t inside=1,outside=1;
-        for (int a=0;a<3;++a) {
-            if (!window.begin[a] || window.end[a]==grid.rootCount[a] || window.end[a]-window.begin[a]<3)
-                return false;
-            inside*=window.end[a]-window.begin[a];
-            outside*=grid.rootCount[a];
-            // Strict separation by the largest possible influence radius.
-            const auto margin=influence(grid,level,options,a);
-            if (!(margin>=0 && std::isfinite(margin))) return false;
-            boundary.lo[a]=worldCoordinate(grid,a,window.begin[a]*h);
-            boundary.hi[a]=worldCoordinate(grid,a,window.end[a]*h);
-            interior.lo[a]=boundary.lo[a]+margin;
-            interior.hi[a]=boundary.hi[a]-margin;
-            if (!(interior.lo[a]<interior.hi[a])) return false;
+        std::vector<surface::BoxD> boundaries;
+        std::uint64_t inside=0,outside=1;
+        for (int a=0;a<3;++a) outside*=grid.rootCount[a];
+        for (auto& [window,lo,hi,interior]:windows) {
+            auto& boundary=boundaries.emplace_back();
+            std::uint64_t volume=1;
+            for (int a=0;a<3;++a) {
+                if (!window.begin[a] || window.end[a]==grid.rootCount[a] || window.end[a]-window.begin[a]<3)
+                    return false;
+                volume*=window.end[a]-window.begin[a];
+                // Strict separation by the largest possible influence radius.
+                const auto margin=influence(grid,level,options,a);
+                if (!(margin>=0 && std::isfinite(margin))) return false;
+                boundary.lo[a]=worldCoordinate(grid,a,window.begin[a]*h);
+                boundary.hi[a]=worldCoordinate(grid,a,window.end[a]*h);
+                interior.lo[a]=boundary.lo[a]+margin;
+                interior.hi[a]=boundary.hi[a]-margin;
+                if (!(interior.lo[a]<interior.hi[a])) return false;
+            }
+            inside+=volume;
         }
         if (inside<devices.size() || outside-inside<devices.size() || outside>UINT32_MAX) return false;
         for (const auto seed:seeds) {
             MortonCode code;
             if (!pointCode(grid,seed,code)) throw std::invalid_argument("IBM seed outside domain");
-            unsigned u[3];
-            morton::decode(code,u[0],u[1],u[2]);
-            bool contained=true;
-            for (int a=0;a<3;++a)
-                contained &= u[a]>=window.begin[a]*h && u[a]<window.end[a]*h;
-            if (contained) return false;
+            for (const auto& w:windows) if (partition::Region::covers(code,w.lo,w.hi)) return false;
         }
-        Subdomain outer{&window,true,{}};
+        Subdomain outer{windows,true,{}};
         // A size constraint can originate outside the spatial window.
         // Keep its complete input, including remote medial contacts.
-        if (subset.select(wall,boundary,options.sizing.has_value())) outer.seam=&seam.emplace();
+        // Disconnected shells can belong to different components, even
+        // when no triangle crosses them. Resolve each through real faces.
+        if (subset.select(wall,boundaries,options.sizing.has_value()) || windows.size()>1)
+            outer.seam=&seam.emplace();
         auto frozen=build(wall,outer);
         if (seam) {
             for (unsigned r=0;r<outer.shell.size();++r) for (unsigned i=0;i<outer.shell[r].size();++i) {
@@ -405,6 +437,7 @@ struct WindowIbm3D::State {
         } else if (!certify(outer,zone,&shell)) return false;
         fieldLimits=std::move(outer.limits);
         if (zone==mesh::FLUID_ZONE) {
+            const auto& window=windows.front().roots;
             const auto center=[&](int a) {return worldCoordinate(grid,a,window.begin[a]*h+h/2);};
             localSeeds.push_back({center(0),center(1),center(2)});
         }
@@ -412,16 +445,33 @@ struct WindowIbm3D::State {
         return true;
     }
 
-    bool contained(const surface::BoxD& box) const {
-        for (int a=0;a<3;++a) {
-            if (box.lo[a]<=interior.lo[a] || box.hi[a]>=interior.hi[a]) return false;
+    bool contained(const partition::Changes& bounds,const mesh::Geometry& old,const mesh::Geometry& wall,
+                   std::span<const unsigned> moved) const {
+        if (windows.size()==1) {
+            const auto& interior=windows.front().interior;
+            for (const auto* box:{&bounds.before,&bounds.after}) for (int a=0;a<3;++a)
+                if (box->lo[a]<=interior.lo[a] || box->hi[a]>=interior.hi[a]) return false;
+            return true;
+        }
+        // Endpoints in different windows do not certify the triangle or
+        // its sweep. Check all six corners against one protected box.
+        for (auto i:moved) {
+            const auto t=wall.triangles[i];
+            const auto fits=[&](const auto& w) {
+                const auto& box=w.interior;
+                for (auto j:{t.v0,t.v1,t.v2}) for (auto p:{old.positions[j],wall.positions[j]})
+                    if (p.x<=box.lo[0] || p.x>=box.hi[0] || p.y<=box.lo[1] || p.y>=box.hi[1] ||
+                        p.z<=box.lo[2] || p.z>=box.hi[2]) return false;
+                return true;
+            };
+            if (std::none_of(windows.begin(),windows.end(),fits)) return false;
         }
         return true;
     }
 
     bool advance(const mesh::Geometry& wall,bool first,WindowChanges3D* changes,
                  const mesh::Geometry* localPrevious=nullptr) {
-        Subdomain inner{&window,false,{},fieldLimits,interior};
+        Subdomain inner{windows,false,{},fieldLimits};
         if (first) inner.initial=background.get();
         if (seam) inner.seam=&*seam;
         Mesh next;
@@ -496,11 +546,12 @@ struct WindowIbm3D::State {
         bool held=false;
         bool local=frame==1 ? prepare(wall) : active && !requireFull;
         if (frame!=1) {
-            const auto changes=partition::changedBounds(previous,wall,false,report ? &pending.movedTriangles : nullptr);
+            const auto changes=partition::changedBounds(previous,wall,false,
+                report || (local && windows.size()>1) ? &pending.movedTriangles : nullptr);
             if (changes.before.lo[0]>changes.before.hi[0]) {
                 hold();
                 held=true;
-            } else local &= contained(changes.before) && contained(changes.after);
+            } else if (local) local=contained(changes,previous,wall,pending.movedTriangles);
         }
         if (!held) {
             mesh::Geometry saved=wall;
@@ -568,10 +619,10 @@ struct WindowIbm3D::State {
                 }
                 if (inside) {
                     const auto bounds=partition::changedBounds(old,candidate,false,
-                        report ? &pending.movedTriangles : nullptr);
+                        report || windows.size()>1 ? &pending.movedTriangles : nullptr);
                     // A vertex shared with an excluded face is necessarily
                     // outside the window, so its old bounds fail this test.
-                    if (contained(bounds.before) && contained(bounds.after))
+                    if (contained(bounds,old,candidate,pending.movedTriangles))
                         published=advance(candidate,false,report ? &pending : nullptr,&old);
                 }
             }
@@ -593,7 +644,12 @@ struct WindowIbm3D::State {
 WindowIbm3D::WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
                          const mesh::Geometry& wall,Level level,std::span<const mesh::Vec3d> seeds,
                          RootWindow3D window,PeriodicAxes axes,const MultiGpuIbmOptions& options)
-    :state_(std::make_unique<State>(devices,domain,spacing,level,seeds,window,axes,options)) {
+    :WindowIbm3D(devices,domain,spacing,wall,level,seeds,std::span(&window,1),axes,options) {}
+
+WindowIbm3D::WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
+                         const mesh::Geometry& wall,Level level,std::span<const mesh::Vec3d> seeds,
+                         std::span<const RootWindow3D> windows,PeriodicAxes axes,const MultiGpuIbmOptions& options)
+    :state_(std::make_unique<State>(devices,domain,spacing,level,seeds,windows,axes,options)) {
     state_->update(wall);
 }
 
