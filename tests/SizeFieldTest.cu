@@ -216,6 +216,10 @@ void testMovingContacts() {
     auto step=[&](std::vector<unsigned> moved,std::optional<int> expect) {
         const surface::SurfaceData surface(wall);
         const feature::SizeField full(surface,.001,1.,options);
+        surface::SurfaceData bare;
+        bare.build(wall,{},false);
+        if (bare.view().normals || bare.view().pseudoNormals)
+            throw std::runtime_error("unexpected normal arrays in IBM fixture");
         unsigned expected=0;
         if (!history.empty()) {
             auto records=history.download();
@@ -225,7 +229,7 @@ void testMovingContacts() {
         }
         gpu::DeviceArray<unsigned> next;
         feature::motion::ContactUpdate update{history.empty() ? nullptr : &history,moved,next};
-        auto candidate=update.build(surface,.001,1.,options);
+        auto candidate=update.build(bare,.001,1.,options);
         if (update.restricted!=expected)
             throw std::runtime_error("wrong restricted contact count "+std::to_string(update.restricted)+
                                      " expected "+std::to_string(expected));

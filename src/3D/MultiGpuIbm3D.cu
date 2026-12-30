@@ -523,7 +523,9 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     const bool localField=region && region->window && options.sizing;
     if (localField && region->exterior) region->limits.resize(ranks);
     s.run(stats.geometry,[&](unsigned r,Part& p) {
-        p.geometry.build(surface,{},bool(options.sizing));
+        // IBM needs intersections and unsigned size constraints. Curvature
+        // and medial samples build their frames from the triangles directly.
+        p.geometry.build(surface,{},false);
         if (options.sizing) {
             const double h=g.maxRootSize();
             const auto minimum=std::ldexp(h,1-int(level));
