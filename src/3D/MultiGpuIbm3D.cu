@@ -133,7 +133,8 @@ __global__ void selectBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* 
 }
 
 __global__ void scatterBoundary(OcTreeDeviceView t,const HaloLeaf3D* input,unsigned n,
-                                const unsigned* masks,const unsigned* prefix,HaloLeaf3D* out) {
+                                const unsigned* masks,const unsigned* prefix,HaloLeaf3D* out,
+                                const std::uint8_t* split) {
     const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
     if (k>=n) return;
     const auto word=k/32,bit=1u<<(k&31);
@@ -141,13 +142,17 @@ __global__ void scatterBoundary(OcTreeDeviceView t,const HaloLeaf3D* input,unsig
     if (!(mask&bit)) return;
     const auto i=(word ? prefix[word-1] : 0)+__popc(mask&(bit-1));
     if (input) out[i]=input[k];
-    else out[i]={t.codes[k],k,t.levels[k],std::uint8_t(t.flags[k]&LeafSurface),
-                 std::uint8_t(t.zones ? t.zones[k] : 0)};
+    else {
+        auto flags=std::uint8_t(t.flags[k]&LeafSurface);
+        if (split && split[k]) flags|=WindowSeam::splitting;
+        out[i]={t.codes[k],k,t.levels[k],flags,std::uint8_t(t.zones ? t.zones[k] : 0)};
+    }
 }
 
 template<bool window=false>
 void compactBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,unsigned n,
-                     gpu::DeviceArray<unsigned>& scratch,gpu::DeviceArray<HaloLeaf3D>& out) {
+                     gpu::DeviceArray<unsigned>& scratch,gpu::DeviceArray<HaloLeaf3D>& out,
+                     const std::uint8_t* split=nullptr) {
     const auto words=(n-1)/32+1;
     scratch.resizeDiscard(2ull*words);
     auto* masks=scratch.data();
@@ -162,7 +167,7 @@ void compactBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,unsi
         // Transfers include the alignment byte after zone in HaloLeaf3D.
         // Initialize it on the first pass. Peer filters copy packed records.
         if (!input) out.fillBytes(0);
-        scatterBoundary<<<blocks(n),threads>>>(t,input,n,masks,prefix,out.data());
+        scatterBoundary<<<blocks(n),threads>>>(t,input,n,masks,prefix,out.data(),split);
         check(cudaGetLastError(),"pack partition boundary");
     }
 }
@@ -796,7 +801,10 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         return true;
     };
 
+    auto* seam=region ? region->seam : nullptr;
     auto close=[&](bool useField) {
+        const bool inspect=useField && seam;
+        if (inspect && region->exterior) seam->waveRanges=plan.ranges;
         bool stageAny=false;
         for (unsigned r=0;r<ranks;++r) for (auto peer:plan.peers[r]) {
             const bool capable=peerCapable(devices[peer],devices[r],forceStaging);
@@ -805,6 +813,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         }
 
         for (;;) {
+            std::vector<Border> trace(inspect ? ranks : 0);
             // In the single-device field algorithm a CUT parent constrains
             // nearby edges in the same round that splits it. Delaying balance
             // until after the field converges loses that transient constraint.
@@ -872,11 +881,23 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 split.resizeDiscard(t.count);
                 unpack<<<blocks(t.count),threads>>>(t.count,p.bits.data(),split.data(),useField);
                 check(cudaGetLastError(),"expand partition split mask");
+                if (inspect) {
+                    compactBoundary<true>(t,plan.ranges[r],nullptr,t.count,p.bits,p.ghosts,split.data());
+                    trace[r].leaves=p.ghosts.download();
+                }
                 p.splits=p.tree.splitMarked(split.data(),nullptr);
                 if (!p.splits) p.tree.state_.fillBytes(0);
             });
             for (const auto& p:s.parts) if (p->splits) stats.balanceWrites+=p->tree.leafCount();
-            if (std::none_of(s.parts.begin(),s.parts.end(),[](const auto& p){return p->splits!=0;})) break;
+            const bool done=std::none_of(s.parts.begin(),s.parts.end(),[](const auto& p){return p->splits!=0;});
+            if (inspect) {
+                const auto start=Clock::now();
+                for (const auto& b:trace) stats.hostInterfaceBytes+=b.leaves.size()*sizeof(HaloLeaf3D);
+                if (region->exterior) seam->waves.push_back(std::move(trace));
+                else seam->verifyWave(g,plan.ranges,trace,stats.waves-1,done);
+                stats.balance+=std::chrono::duration<double>(Clock::now()-start).count();
+            }
+            if (done) break;
         }
 
     };
@@ -975,7 +996,6 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     for (unsigned r=0;r<ranks;++r) s.offsets[r+1]=s.offsets[r]+s.parts[r]->tree.leafCount();
     stats.classifiedLeaves=s.offsets.back();
     std::vector<partition::Border> borders(ranks);
-    auto* seam=region ? region->seam : nullptr;
     std::vector<partition::Border> edge;
     if (seam) {
         if (region->exterior) {

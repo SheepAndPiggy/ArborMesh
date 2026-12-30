@@ -21,9 +21,9 @@ struct LocalSurface {
     std::vector<unsigned> inputFaces;
     std::vector<mesh::Triangle> triangles;
 
-    bool select(const mesh::Geometry& wall,const surface::BoxD& box) {
+    bool select(const mesh::Geometry& wall,const surface::BoxD& box,bool detectOnly) {
         bool crossing=false;
-        std::vector<unsigned> remap(wall.positions.size(),UINT32_MAX);
+        std::vector<unsigned> remap(detectOnly ? 0 : wall.positions.size(),UINT32_MAX);
         std::vector<unsigned> kept;
         for (std::size_t i=0;i<wall.triangles.size();++i) {
             const auto t=wall.triangles[i];
@@ -34,6 +34,10 @@ struct LocalSurface {
             if (outside(a.x,b.x,c.x,0) || outside(a.y,b.y,c.y,1) || outside(a.z,b.z,c.z,2)) continue;
             for (auto p:{a,b,c}) crossing|=p.x<=box.lo[0] || p.x>=box.hi[0] ||
                 p.y<=box.lo[1] || p.y>=box.hi[1] || p.z<=box.lo[2] || p.z>=box.hi[2];
+            if (detectOnly) {
+                if (crossing) return true;
+                continue;
+            }
             kept.push_back(unsigned(i));
             remap[t.v0]=remap[t.v1]=remap[t.v2]=0;
         }
@@ -356,6 +360,7 @@ struct WindowIbm3D::State {
 
     bool prepare(const mesh::Geometry& wall) {
         const auto h=unitsPerRoot(grid);
+        surface::BoxD boundary{};
         std::uint64_t inside=1,outside=1;
         for (int a=0;a<3;++a) {
             if (!window.begin[a] || window.end[a]==grid.rootCount[a] || window.end[a]-window.begin[a]<3)
@@ -365,8 +370,10 @@ struct WindowIbm3D::State {
             // Strict separation by the largest possible influence radius.
             const auto margin=influence(grid,level,options,a);
             if (!(margin>=0 && std::isfinite(margin))) return false;
-            interior.lo[a]=worldCoordinate(grid,a,window.begin[a]*h)+margin;
-            interior.hi[a]=worldCoordinate(grid,a,window.end[a]*h)-margin;
+            boundary.lo[a]=worldCoordinate(grid,a,window.begin[a]*h);
+            boundary.hi[a]=worldCoordinate(grid,a,window.end[a]*h);
+            interior.lo[a]=boundary.lo[a]+margin;
+            interior.hi[a]=boundary.hi[a]-margin;
             if (!(interior.lo[a]<interior.hi[a])) return false;
         }
         if (inside<devices.size() || outside-inside<devices.size() || outside>UINT32_MAX) return false;
@@ -383,7 +390,7 @@ struct WindowIbm3D::State {
         Subdomain outer{&window,true,{}};
         // A size constraint can originate outside the spatial window.
         // Keep its complete input, including remote medial contacts.
-        if (!options.sizing && subset.select(wall,interior)) outer.seam=&seam.emplace();
+        if (subset.select(wall,boundary,options.sizing.has_value())) outer.seam=&seam.emplace();
         auto frozen=build(wall,outer);
         if (seam) {
             for (unsigned r=0;r<outer.shell.size();++r) for (unsigned i=0;i<outer.shell[r].size();++i) {

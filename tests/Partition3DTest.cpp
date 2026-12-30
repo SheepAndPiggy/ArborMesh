@@ -100,6 +100,43 @@ void windowInterface() {
     check(join()==std::vector<unsigned>{13} && seam.rows[0][0].size()==24,"open window contact");
     edge[0].leaves.front().flags=LeafSurface;
     check(invalid(),"missing CUT edge split was accepted");
+    // An intermediate CUT can disappear at the contact edge after it
+    // splits. Its request on this round must still reach the other side.
+    seam.waveRanges=outside.ranges;
+    seam.waves={seam.frozen};
+    edge[0].leaves.front().flags|=WindowSeam::splitting;
+    auto parent=edge;
+    bool rejected=false;
+    try {seam.verifyWave(g,inside.ranges,parent,0,false);}
+    catch (const WindowInvalidated&) {rejected=true;}
+    check(rejected,"missed a transient CUT edge demand");
+    for (auto& x:seam.waves[0][0].leaves) if (x.level==1) x.flags=WindowSeam::splitting;
+    seam.verifyWave(g,inside.ranges,parent,0,false);
+    auto coarse=edge;
+    auto& fine=edge[0];
+    const auto key=fine.leaves.front().code;
+    fine.leaves.erase(fine.leaves.begin());
+    fine.labels.resize(15,13);
+    for (unsigned i=8;i--;) fine.leaves.insert(fine.leaves.begin(),
+        HaloLeaf3D{childCode(g,key,2,i),i,3,std::uint8_t(i==7 ? LeafSurface : 0),0});
+    for (unsigned i=0;i<fine.leaves.size();++i) fine.leaves[i].local=i;
+    // Final geometry alone would have accepted the missing earlier split.
+    check(join()==std::vector<unsigned>{13},"final fan unexpectedly invalid");
+    seam.waves={seam.frozen};
+    seam.verifyWave(g,inside.ranges,edge,1,true);
+    // An idle inside can still receive a request from a later exterior
+    // wave. Check the reverse direction, including unequal round counts.
+    std::vector<Border> idle(1);
+    idle[0].leaves.push_back({inside.codes[0],0,1,0,0});
+    seam.waves.push_back(seam.frozen);
+    for (auto& x:seam.waves.back()[0].leaves)
+        if (x.code==morton::encode(4,8,8)) x.flags=LeafSurface;
+    seam.verifyWave(g,inside.ranges,idle,0,false);
+    rejected=false;
+    try {seam.verifyWave(g,inside.ranges,idle,0,true);}
+    catch (const WindowInvalidated&) {rejected=true;}
+    check(rejected,"missed a late exterior CUT after local convergence");
+    edge=std::move(coarse);
     edge[0].leaves.front().flags=0;
     seam.frozen[0].labels.assign(shell.size(),5);
     for (auto& leaf:shell) leaf.zone=mesh::GEOM_ZONE;

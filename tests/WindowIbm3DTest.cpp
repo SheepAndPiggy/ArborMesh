@@ -403,7 +403,7 @@ void modalInput(const std::filesystem::path& dir) {
     throw std::runtime_error("invalid modal index accepted");
 }
 
-void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int length,Level level) {
+void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int length,Level level,bool field) {
     const auto folder=dir/std::to_string(length);
     const auto body=mesh::SurfaceMesh((folder/"body.vtu").string()).geometry();
     const mesh::Geometry* bodies[]={&body};
@@ -413,6 +413,12 @@ void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int l
     t.seeds={{3.4,3.4,-3.4}};
     t.level=level;
     t.policy.predict=true;
+    if (field) {
+        t.policy.rebalance=true;
+        t.policy.sizing.emplace();
+        t.policy.sizing->gradation=2.5;
+        t.policy.sizing->stableContacts=true;
+    }
     MotionBounds3D bounds;
     auto first=body;
     first.positions=motion.read(0,0,body);
@@ -434,19 +440,37 @@ void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int l
     // Moving the far end of the body must invalidate the frozen exterior.
     posed.positions[0].z+=.02;
     t.step(devices,posed,false);
-    if (length==4) {
-        // The same crossing is not certified for intermediate size-field CUTs.
+    if (length==4 && !field) {
+        // Keep the original narrow window but expand the field support
+        // well past it. A geometric contact check alone is not sufficient.
         Test sized;
         sized.domain=t.domain;
         sized.seeds=t.seeds;
         sized.level=level;
         sized.window=t.window;
         sized.policy.sizing.emplace();
-        sized.policy.sizing->gradation=2.5;
+        sized.policy.sizing->gradation=1.1;
         sized.policy.sizing->stableContacts=true;
         sized.step(devices,first,false);
         posed.positions=motion.read(1,0,body);
         sized.step(devices,posed,false);
+    }
+    if (field && length==16 && level==6) {
+        // A slower growth rate needs room even on the stationary side.
+        for (double rate:{1.1,1.3,1.5,2.5}) {
+            Test wide;
+            wide.domain={{-32,-16,-16},{16,16,16}};
+            wide.seeds={{13.4,-14.4,13.7}};
+            wide.policy=t.policy;
+            wide.policy.sizing->gradation=rate;
+            wide.level=level;
+            wide.window=bounds.select(OcTreeData::describeGrid(wide.domain,wide.spacing,false,wide.axes),
+                                      level,wide.policy);
+            for (unsigned i=0;i<=8;++i) {
+                posed.positions=motion.read(i,0,body);
+                wide.step(devices,posed,true,false,i==2);
+            }
+        }
     }
 }
 
@@ -867,9 +891,10 @@ int main(int argc,char** argv) {
             return 0;
         }
         const bool connected=argc==5 && std::string_view(argv[4])=="--tail";
+        const bool sizedTail=argc==5 && std::string_view(argv[4])=="--tail-size";
         const bool door=argc==5 && std::string_view(argv[4])=="--gate";
-        check(argc>=2 && argc<=5 && (argc!=5 || connected || door || std::string_view(argv[4])=="--feature-size"),
-              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail]]]"
+        check(argc>=2 && argc<=5 && (argc!=5 || connected || sizedTail || door || std::string_view(argv[4])=="--feature-size"),
+              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail|--tail-size]]]"
               " or window_ibm_test gate-directory stationary.vtu level --gate");
         int n;
         gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
@@ -879,7 +904,7 @@ int main(int argc,char** argv) {
         const auto level=argc>=4 ? std::stoi(argv[3]) : 9;
         check(level>=5 && level<=12,"test level must be in [5,12]");
         if (door) scaledGate(devices,argv[1],argv[2],level);
-        else if (connected) tail(devices,argv[1],std::stoi(argv[2]),level);
+        else if (connected || sizedTail) tail(devices,argv[1],std::stoi(argv[2]),level,sizedTail);
         else run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0,argc==5);
         std::cout<<"window checks passed on "<<n<<" devices\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}

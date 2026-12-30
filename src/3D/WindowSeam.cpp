@@ -34,7 +34,43 @@ void checkEdges(const GridGeometry& g,const Side& from,const Side& other) {
         }
     }
 }
+
+void checkWave(const GridGeometry& g,const Side& from,const Side& other) {
+    for (const auto& rank:from.border) for (const auto& x:rank.leaves) {
+        if (x.level==kBaseLevel) continue;
+        const bool cut=x.flags&LeafSurface;
+        unsigned u[3];
+        morton::decode(x.code,u[0],u[1],u[2]);
+        const auto h=cellUnits(g,x.level);
+        auto check=[&](MortonCode p,bool edge) {
+            if (p==UINT64_MAX || from.ranges.front().region.contains(p)) return;
+            const auto [r,i]=other.find(g,p);
+            const auto& y=other.border[r].leaves[i];
+            if (y.level>=x.level || (y.flags&WindowSeam::splitting)) return;
+            if ((!edge && y.level+1<x.level) || (cut && !(y.flags&LeafSurface)))
+                throw WindowInvalidated{};
+        };
+        for (unsigned a=0;a<3;++a) {
+            check(probe(g,u,h,2*a+unsigned((u[a]&h)!=0)),false);
+            if (cut) check(edgeProbe(g,u,h,a),true);
+        }
+    }
+}
 } // namespace
+
+void WindowSeam::verifyWave(const GridGeometry& g,std::span<const Range> inside,
+                            std::span<const Border> active,unsigned wave,bool final) const {
+    if (waves.empty()) throw std::logic_error("missing exterior refinement history");
+    // After either side converges, repeat its last (unsplit) snapshot
+    // through the other side's remaining rounds.
+    const Side inner{inside,active};
+    const auto end=final ? std::max<std::size_t>(wave+1,waves.size()) : wave+1;
+    for (std::size_t i=wave;i<end;++i) {
+        const Side outer{waveRanges,waves[std::min(i,waves.size()-1)]};
+        checkWave(g,inner,outer);
+        checkWave(g,outer,inner);
+    }
+}
 
 void WindowSeam::connect(const GridGeometry& g,std::span<const Range> inside,
                          std::span<const Border> edge,std::span<Border> ranks) {
