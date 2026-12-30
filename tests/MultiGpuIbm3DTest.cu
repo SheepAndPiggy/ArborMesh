@@ -5,6 +5,7 @@
 #include "RootSpacing.hpp"
 #include "../src/3D/PartitionTransfer.hpp"
 #include "../src/3D/WindowZones.cuh"
+#include "../src/3D/WorkerScratch.cuh"
 #include <cmath>
 #include <iostream>
 #include <set>
@@ -51,6 +52,37 @@ void exteriorReport(bool refined) {
     for (const auto& [code,row]:rows)
         require(code==i++ && row.code==code && row.relabeled==(refined ? n : 1u) && row.labelFaces==63,
                 "invalid exterior report on a wide component");
+}
+
+void temporaryStorage() {
+    gpu::check(cudaSetDevice(0),"select temporary storage device");
+    int supported=0;
+    gpu::check(cudaDeviceGetAttribute(&supported,cudaDevAttrMemoryPoolsSupported,0),"query stream pools");
+    if (!supported) return;
+    cudaMemPool_t pool;
+    gpu::check(cudaDeviceGetDefaultMemPool(&pool,0),"read default test pool");
+    gpu::detail::ScratchBuffer buffer;
+    gpu::detail::WorkerScratch alloc{pool,&buffer};
+    auto* first=alloc.allocate(1279);
+    auto* nested=alloc.allocate(767);
+    require(first!=nested && buffer.busy,"overlapping temporary storage");
+    gpu::check(cudaMemsetAsync(first,7,1279),"write retained temporary storage");
+    gpu::check(cudaMemsetAsync(nested,1,767),"write nested temporary storage");
+    alloc.deallocate(nested,767);
+    const auto outer=buffer.bytes.download();
+    require(buffer.busy && outer.size()==1279 && std::all_of(outer.begin(),outer.end(),[](char b){return b==7;}),
+            "inner request damaged outer storage");
+    alloc.deallocate(first,1279);
+    auto* large=alloc.allocate(256*1024+1);
+    require(!buffer.busy && large!=first,"large scratch pinned in cache");
+    alloc.deallocate(large,256*1024+1);
+    auto* next=alloc.allocate(767);
+    require(next==first && buffer.busy,"temporary storage was not reused");
+    gpu::check(cudaMemsetAsync(next,2,767),"overwrite reused temporary storage");
+    alloc.deallocate(next,767);
+    const auto bytes=buffer.bytes.download();
+    require(!buffer.busy && bytes.size()==767 && std::all_of(bytes.begin(),bytes.end(),[](char b){return b==2;}),
+            "wrong data after stream reuse");
 }
 
 void peerPackets(int from) {
@@ -475,6 +507,7 @@ int main(int argc,char** argv) {
         }
         exteriorReport(true);
         exteriorReport(false);
+        temporaryStorage();
         peerPackets(devices.back());
         for (unsigned axes=0;axes<8;++axes) {
             verify(devices,PeriodicAxes(axes),false,0.,false);

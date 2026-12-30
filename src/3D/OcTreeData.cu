@@ -5,6 +5,7 @@
 #include "FaceAnchors.cuh"
 #include "SizeField.hpp"
 #include "FieldRefinement.cuh"
+#include "WorkerScratch.cuh"
 
 #include <thrust/binary_search.h>
 #include <thrust/copy.h>
@@ -615,14 +616,11 @@ void OcTreeData::buildGrid(const Domain& domain, const mesh::Vec3d& baseSize, bo
 std::size_t OcTreeData::collectFront() {
     const std::size_t n = leafCount();
     front_.resizeDiscard(n);
-    std::uint32_t* end = thrust::copy_if(
-        thrust::device,
-        thrust::counting_iterator<std::uint32_t>(0),
-        thrust::counting_iterator<std::uint32_t>(static_cast<std::uint32_t>(n)),
-        state_.data(),
-        front_.data(),
-        IsNonZero{}
-    );
+    auto* end = gpu::detail::withScratch([&](auto exec) {
+        return thrust::copy_if(exec,thrust::counting_iterator<std::uint32_t>(0),
+            thrust::counting_iterator<std::uint32_t>(static_cast<std::uint32_t>(n)),
+            state_.data(),front_.data(),IsNonZero{});
+    });
     const auto count = static_cast<std::size_t>(end - front_.data());
     front_.resizeDiscard(count);
     return count;
@@ -640,8 +638,9 @@ std::size_t OcTreeData::splitMarked(
     front_.resizeDiscard(n);
     if (split==split_.data()) {
         // Internal refinement and balance kernels already enforce their level caps.
-        thrust::transform_inclusive_scan(thrust::device,split,split+n,front_.data(),
-                                         IsSplit{},thrust::plus<unsigned>{});
+        gpu::detail::withScratch([&](auto exec) {
+            thrust::transform_inclusive_scan(exec,split,split+n,front_.data(),IsSplit{},thrust::plus<unsigned>{});
+        });
     } else {
         const auto first=thrust::counting_iterator<unsigned>(0);
         thrust::transform_inclusive_scan(thrust::device,first,first+n,front_.data(),
@@ -723,9 +722,9 @@ RefineStats OcTreeData::refineToSurface(
     state_.fillBytes(0);
     clearFlags(LeafFresh | LeafPending);
     stats.leafCount = leafCount();
-    stats.surfaceLeafCount = static_cast<std::size_t>(thrust::count_if(
-        thrust::device, flags_.data(), flags_.data() + leafCount(), HasFlag{LeafSurface}
-    ));
+    stats.surfaceLeafCount = gpu::detail::withScratch([&](auto exec) {
+        return thrust::count_if(exec,flags_.data(),flags_.data()+leafCount(),HasFlag{LeafSurface});
+    });
     gpu::check(cudaDeviceSynchronize(), "OcTreeData::refineToSurface");
     return stats;
 }

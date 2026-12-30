@@ -10,6 +10,7 @@
 #include "SplitClosure.hpp"
 #include "FieldRefinement.cuh"
 #include "MovingContacts.cuh"
+#include "WorkerScratch.cuh"
 #include <thrust/scan.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
@@ -173,7 +174,7 @@ void compactBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,unsi
     auto* prefix=masks+words;
     selectBoundary<window><<<blocks(n),threads>>>(t,range,input,n,masks,prefix);
     check(cudaGetLastError(),"select partition boundary");
-    thrust::inclusive_scan(thrust::device,prefix,prefix+words,prefix);
+    gpu::detail::withScratch([&](auto exec) {thrust::inclusive_scan(exec,prefix,prefix+words,prefix);});
     unsigned count;
     check(cudaMemcpy(&count,prefix+words-1,sizeof(count),cudaMemcpyDeviceToHost),"read boundary count");
     out.resizeDiscard(count);
@@ -290,7 +291,11 @@ struct Primary {
 struct Workspace {
     cudaMemPool_t pool=nullptr;
     std::uint64_t high=0;
-    ~Workspace() {if (pool) cudaMemPoolDestroy(pool);}
+    gpu::detail::ScratchBuffer scratch;
+    ~Workspace() {
+        scratch.bytes.reset();
+        if (pool) cudaMemPoolDestroy(pool);
+    }
 
     void create(int device) {
         int supported=0;
@@ -329,8 +334,14 @@ struct Workspace {
 
 struct UseWorkspace {
     cudaMemPool_t previous;
-    explicit UseWorkspace(cudaMemPool_t pool):previous(std::exchange(gpu::detail::workerPool,pool)) {}
-    ~UseWorkspace() {gpu::detail::workerPool=previous;}
+    gpu::detail::ScratchBuffer* scratch;
+    explicit UseWorkspace(Workspace* w)
+        :previous(std::exchange(gpu::detail::workerPool,w ? w->pool : nullptr)),
+         scratch(std::exchange(gpu::detail::workerScratch,w ? &w->scratch : nullptr)) {}
+    ~UseWorkspace() {
+        gpu::detail::workerPool=previous;
+        gpu::detail::workerScratch=scratch;
+    }
 };
 
 struct Part {
@@ -432,7 +443,7 @@ struct MultiGpuIbm3D::State {
         for (unsigned r=0;r<parts.size();++r) if (parts[r]) {
             cudaSetDevice(devices[r]);
             const auto owner=parts[r]->workspace;
-            UseWorkspace scope(owner ? owner->pool : nullptr);
+            UseWorkspace scope(owner.get());
             parts[r].reset();
             if (owner && owner->pool) cudaStreamSynchronize(nullptr);
         }
@@ -449,7 +460,7 @@ struct MultiGpuIbm3D::State {
                 p.workspace=std::make_shared<Workspace>();
                 p.workspace->create(devices[r]);
             }
-            UseWorkspace scope(p.workspace ? p.workspace->pool : nullptr);
+            UseWorkspace scope(p.workspace.get());
             try {
                 fn(r,p);
             } catch (...) {

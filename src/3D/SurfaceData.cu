@@ -1,5 +1,6 @@
 #include "SurfaceData.hpp"
 #include "Refit.cuh"
+#include "WorkerScratch.cuh"
 
 #include "Morton.hpp"
 
@@ -503,14 +504,9 @@ void SurfaceData::build(
         empty.lo[a] = std::numeric_limits<double>::infinity();
         empty.hi[a] = -std::numeric_limits<double>::infinity();
     }
-    bounds_ = thrust::transform_reduce(
-        thrust::device,
-        unsorted.data(),
-        unsorted.data() + n,
-        TriangleBounds{},
-        empty,
-        BoxUnion{}
-    );
+    bounds_ = gpu::detail::withScratch([&](auto exec) {
+        return thrust::transform_reduce(exec,unsorted.data(),unsorted.data()+n,TriangleBounds{},empty,BoxUnion{});
+    });
 
     // 2. Morton keys of triangle centroids, sorted with their ids.
     gpu::DeviceArray<std::uint64_t> keys(n);
@@ -520,9 +516,9 @@ void SurfaceData::build(
     );
     checkLaunch("computeMortonKeys");
     groupKeys(keys,groups);
-    thrust::sort_by_key(
-        thrust::device, keys.data(), keys.data() + n, sortedIds_.data()
-    );
+    gpu::detail::withScratch([&](auto exec) {
+        thrust::sort_by_key(exec,keys.data(),keys.data()+n,sortedIds_.data());
+    });
 
     triangles_.resizeDiscard(n);
     gatherByIds<<<blocksFor(n), kBlockSize>>>(

@@ -1,4 +1,5 @@
 #include "SplitClosure.hpp"
+#include "WorkerScratch.cuh"
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
 #include <thrust/merge.h>
@@ -111,7 +112,7 @@ void Requests::build(OcTreeDeviceView tree,unsigned roots,Level limit,std::span<
         slots.reset();
         keys.resizeDiscard(end.size);
         if (!end.size) throw std::logic_error("missing primary split nodes");
-        thrust::sort(thrust::device,keys.data(),keys.data()+end.size);
+        gpu::detail::withScratch([&](auto exec) {thrust::sort(exec,keys.data(),keys.data()+end.size);});
         first.back()=end.size;
         if (ranks.size()>1) {
             std::vector<MortonCode> start;
@@ -135,14 +136,18 @@ std::span<const MortonCode> Requests::merge(unsigned rank,std::span<MortonCode> 
     if (received.empty()) return {local,n};
     auto* incoming=received.data();
     auto* end=incoming+received.size();
-    if (n) end=thrust::remove_if(thrust::device,incoming,end,Present{local,n});
+    if (n) end=gpu::detail::withScratch([&](auto exec) {
+        return thrust::remove_if(exec,incoming,end,Present{local,n});
+    });
     if (end==incoming) return {local,n};
-    thrust::sort(thrust::device,incoming,end);
-    end=thrust::unique(thrust::device,incoming,end);
+    end=gpu::detail::withScratch([&](auto exec) {
+        thrust::sort(exec,incoming,end);
+        return thrust::unique(exec,incoming,end);
+    });
     const auto added=std::size_t(end-incoming);
     if (!n) return {incoming,added};
     gpu::DeviceArray<MortonCode> combined(n+added);
-    thrust::merge(thrust::device,local,local+n,incoming,end,combined.data());
+    gpu::detail::withScratch([&](auto exec) {thrust::merge(exec,local,local+n,incoming,end,combined.data());});
     keys.swap(combined);
     return {keys.data(),keys.size()};
 }
