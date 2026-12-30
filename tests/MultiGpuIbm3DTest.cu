@@ -63,10 +63,11 @@ void peerPackets(int from) {
     partition::PeerBuffers sender;
     constexpr unsigned limit=1u<<20;
     std::size_t used=0;
-    const auto* a=sender.post(from,source.data(),3,used);
-    const auto* skipped=sender.post(from,source.data()+3,limit-2,used);
-    const auto* b=sender.post(from,source.data()+3,limit-3,used);
-    require(a && b && !skipped && used==limit && !sender.post(from,source.data(),1,used),
+    const int devices[]={from,0};
+    const auto a=sender.post(from,source.data(),3,used,devices);
+    const auto skipped=sender.post(from,source.data()+3,limit-2,used,devices);
+    const auto b=sender.post(from,source.data()+3,limit-3,used,devices);
+    require(a && b && !skipped && used==limit && !sender.post(from,source.data(),1,used,devices),
             "invalid peer packet capacity accounting");
     gpu::check(cudaStreamSynchronize(nullptr),"finish packet input");
     gpu::check(cudaSetDevice(0),"bind receiver");
@@ -87,7 +88,7 @@ void peerPackets(int from) {
     gpu::check(cudaSetDevice(from),"release packet input");
     source.reset();
     gpu::check(cudaSetDevice(0),"restore test device");
-    std::cout<<"chunked peer transfer passed\n";
+    std::cout<<"chunked peer transfer passed, mapped bytes="<<sender.mappedBytes()<<'\n';
 }
 
 mesh::Geometry box(double dz) {
@@ -295,13 +296,14 @@ void wideHalo(const std::vector<int>& devices) {
         const auto pairs=compare(*mesh,tree.download(),read(v.patches,v.count),tree.grid(),devices);
         gpu::check(cudaSetDevice(0),"restore plate reference device");
         const auto& stats=mesh->stats();
-        require(stats.waveBytes==stats.peerBytes+stats.stagedBytes && stats.postedPeerBytes<=stats.peerBytes,
+        require(stats.waveBytes==stats.peerBytes+stats.stagedBytes && stats.postedPeerBytes<=stats.peerBytes &&
+                stats.mappedPeerBytes<=stats.postedPeerBytes,
                 "incorrect plate byte totals");
         if (!stats.stagedBytes && (devices.size()==2 || devices.size()==4))
             require(stats.postedPeerBytes && stats.postedPeerBytes<stats.peerBytes,"no mixed peer traffic");
         std::cout<<"plate frame="<<frame<<" leaves="<<tree.leafCount()<<" pairs="<<pairs
                  <<" prepared="<<stats.postedPeerBytes<<" chunked="<<stats.peerBytes-stats.postedPeerBytes
-                 <<" staged="<<stats.stagedBytes<<std::endl;
+                 <<" staged="<<stats.stagedBytes<<" mapped="<<stats.mappedPeerBytes<<std::endl;
     }
 }
 

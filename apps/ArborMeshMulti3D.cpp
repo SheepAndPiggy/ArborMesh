@@ -378,6 +378,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" restricted_contacts="<<s.restrictedContacts
                  <<" balance_peer_bytes="<<s.peerBytes<<" balance_host_bytes="<<s.stagedBytes
                  <<" posted_peer_bytes="<<s.postedPeerBytes
+                 <<" mapped_peer_bytes="<<s.mappedPeerBytes
                  <<" migration_peer_bytes="<<s.migrationPeerBytes
                  <<" migration_staged_bytes="<<s.migrationStagedBytes;
         if (o.changes) {
@@ -404,6 +405,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             std::cout<<"device="<<device<<" explicit_peak_bytes="<<info.peak
                      <<" pool_peak_bytes="<<memory.peak<<" pool_reserved_bytes="<<memory.reserved
                      <<" pool_demand_bytes="<<memory.demand
+                     <<" mapped_reserved_bytes="<<memory.mapped
                      <<" pool_calls="<<info.poolCalls
                      <<" live_bytes="<<info.live<<" allocation_calls="<<info.calls<<'\n';
         }

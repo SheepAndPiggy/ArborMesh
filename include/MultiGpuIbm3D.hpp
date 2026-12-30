@@ -28,7 +28,7 @@ struct MultiGpuIbmStats {
     std::uint64_t migratedLeaves=0,migrationPeerBytes=0,migrationStagedBytes=0;
     unsigned maxBefore=0,maxAfter=0; // refined loads, before 2:1 closure
     unsigned waves=0;
-    bool peerCopy=false; // CUDA peer-copy API requested, not proof of physical route
+    bool peerCopy=false; // peer transport requested, not proof of physical route
     std::uint64_t frame=0,reusedLeaves=0,relocatedLeaves=0;
     unsigned changedRoots=0,rootCount=0;
     bool held=false;
@@ -40,10 +40,11 @@ struct MultiGpuIbmStats {
     // count separately. Assembly counts the pre-balance old/new splice.
     std::uint64_t assembledLeaves=0,balanceVisits=0,classifiedLeaves=0,balanceWrites=0;
     bool directBalance=false;
-    struct WorkspaceMemory {std::uint64_t reserved=0,peak=0,demand=0;};
-    std::vector<WorkspaceMemory> workspace; // private pool bytes, in rank order
+    struct WorkspaceMemory {std::uint64_t reserved=0,peak=0,demand=0,mapped=0;};
+    std::vector<WorkspaceMemory> workspace; // private pool and separately mapped bytes, rank order
     std::uint64_t restrictedContacts=0; // per device, rays reusing the stationary search
     std::uint64_t postedPeerBytes=0; // subset of peerBytes prepared on senders
+    std::uint64_t mappedPeerBytes=0; // subset of postedPeerBytes using read-only peer mappings
 };
 
 // IBM on two or more distinct CUDA devices. Each device owns contiguous

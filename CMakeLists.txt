@@ -34,7 +34,7 @@ file(GLOB_RECURSE ARBORMESH_SOURCES CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
 )
 list(FILTER ARBORMESH_SOURCES EXCLUDE REGEX "/ExportDmh[.]cu$")
-list(FILTER ARBORMESH_SOURCES EXCLUDE REGEX "/(MultiGpuIbm3D[.]cu|WindowIbm3D[.]cpp|SplitClosure[.]cu|WindowChanges3D[.]cu|WindowZones[.]cu)$")
+list(FILTER ARBORMESH_SOURCES EXCLUDE REGEX "/(MultiGpuIbm3D[.]cu|WindowIbm3D[.]cpp|SplitClosure[.]cu|WindowChanges3D[.]cu|WindowZones[.]cu|PeerMemory[.]cpp)$")
 # Preserve the CPU clipping order at coincident donor edges.
 set_source_files_properties(src/2D/AdaptiveDonors.cu PROPERTIES COMPILE_OPTIONS "--fmad=false")
 add_library(arbormesh STATIC ${ARBORMESH_SOURCES})
@@ -70,9 +70,13 @@ arbormesh_executable(arbormesh_iso apps/IsoSurface.cu)
 find_package(Threads REQUIRED)
 add_library(arbormesh_multigpu STATIC EXCLUDE_FROM_ALL
     src/3D/MultiGpuIbm3D.cu src/3D/WindowIbm3D.cpp src/3D/SplitClosure.cu src/3D/WindowChanges3D.cu
-    src/3D/WindowZones.cu)
+    src/3D/WindowZones.cu src/3D/PeerMemory.cpp)
 add_library(arbormesh_dual ALIAS arbormesh_multigpu)
 target_link_libraries(arbormesh_multigpu PUBLIC arbormesh PRIVATE Threads::Threads)
+if(TARGET CUDA::cuda_driver)
+    target_link_libraries(arbormesh_multigpu PRIVATE CUDA::cuda_driver)
+    target_compile_definitions(arbormesh_multigpu PRIVATE ARBORMESH_DRIVER_VMM)
+endif()
 target_compile_options(arbormesh_multigpu PRIVATE
     "$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra;-Wpedantic>"
     "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>")

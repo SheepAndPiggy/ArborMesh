@@ -267,6 +267,7 @@ void addSetup(MultiGpuIbmStats& s,const MultiGpuIbmStats& b) {
     s.waveBytes+=b.waveBytes;
     s.peerBytes+=b.peerBytes;
     s.postedPeerBytes+=b.postedPeerBytes;
+    s.mappedPeerBytes+=b.mappedPeerBytes;
     s.stagedBytes+=b.stagedBytes;
     s.peerCopy|=b.peerCopy;
     s.hostInterfaceBytes+=b.hostInterfaceBytes;

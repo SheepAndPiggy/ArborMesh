@@ -250,7 +250,7 @@ __global__ void assignZones(OcTreeDeviceView t,const unsigned* labels,const unsi
 
 struct Channel {
     bool peerCopy=false;
-    const void* posted=nullptr;
+    PostedPacket posted;
     gpu::DeviceArray<HaloLeaf3D> send;
     std::vector<HaloLeaf3D> staging;
 };
@@ -297,6 +297,7 @@ struct Workspace {
 
     MultiGpuIbmStats::WorkspaceMemory finish() {
         MultiGpuIbmStats::WorkspaceMemory info;
+        info.mapped=exchange.mappedBytes();
         if (!pool) return info;
         auto& used=info.demand;
         std::uint64_t zero=0;
@@ -748,7 +749,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         struct Packet {
             unsigned from,to,first,count;
             std::vector<MortonCode> stage;
-            const void* posted=nullptr;
+            PostedPacket posted{};
         };
         // A split request can turn a corner and reach a non-neighbor.
         // Prepare outgoing packets in the producer's existing phase.
@@ -765,7 +766,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 if (!peerCapable(devices[dst],devices[src],forceStaging)) packet.stage.resize(n);
                 else if (p.workspace) {
                     packet.posted=p.exchange()->post(devices[src],req.keys.data()+packet.first,
-                                                     sizeof(MortonCode)*n,used);
+                                                     sizeof(MortonCode)*n,used,devices);
                 }
             }
         });
@@ -786,6 +787,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             stats.waveBytes+=bytes;
             if (packet.posted) stats.postedPeerBytes+=bytes;
             else prepared[packet.to]=0;
+            if (packet.posted.mapped) stats.mappedPeerBytes+=bytes;
             if (packet.stage.empty()) stats.peerBytes+=bytes;
             else stats.stagedBytes+=bytes;
         }
@@ -806,8 +808,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             for (const auto& list:packets) for (const auto& packet:list) if (packet.to==r) {
                 const auto bytes=packet.count*sizeof(MortonCode);
                 if (inbox) {
-                    check(cudaMemcpyPeerAsync(dst,devices[r],packet.posted,devices[packet.from],bytes,nullptr),
-                          "receive prepared split requests");
+                    packet.posted.receive(dst,devices[r],devices[packet.from],bytes);
                 } else if (packet.stage.empty()) {
                     const auto* src=s.parts[packet.from]->requests.keys.data()+packet.first;
                     peerTransfer(dst,devices[r],src,devices[packet.from],bytes,p.exchange(),packet.posted);
@@ -877,7 +878,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 std::size_t used=0;
                 for (auto& [peer,channel]:p.to) if (channel.peerCopy) {
                     const auto& send=p.outgoing(peer);
-                    channel.posted=p.exchange()->post(devices[r],send.data(),send.size()*sizeof(HaloLeaf3D),used);
+                    channel.posted=p.exchange()->post(devices[r],send.data(),send.size()*sizeof(HaloLeaf3D),
+                                                      used,devices);
                 }
                 p.postedBytes+=used;
             });
@@ -888,6 +890,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 stats.waveBytes+=bytes;
                 if (channel.peerCopy) stats.peerBytes+=bytes;
                 else stats.stagedBytes+=bytes;
+                if (channel.posted.mapped) stats.mappedPeerBytes+=bytes;
             }
             stats.peerCopy=stats.peerBytes!=0;
             if (stageAny) s.run(stats.exchange,[](unsigned,Part& p) {
@@ -926,8 +929,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     auto* dest=base+first;
                     const auto bytes=send.size()*sizeof(HaloLeaf3D);
                     if (inbox) {
-                        check(cudaMemcpyPeerAsync(dest,devices[r],channel.posted,devices[peer],bytes,nullptr),
-                              "receive prepared boundary leaves");
+                        channel.posted.receive(dest,devices[r],devices[peer],bytes);
                     } else if (channel.peerCopy) {
                         peerTransfer(dest,devices[r],send.data(),devices[peer],bytes,p.exchange(),channel.posted);
                     } else {

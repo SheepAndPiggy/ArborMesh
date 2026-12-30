@@ -59,7 +59,7 @@ def summarize(directory, cycles):
     sizes, changes = {}, {}
     for path in sorted(directory.glob('*.log')):
         variant, length, level = path.stem.rsplit('-', 2)
-        frames, peak = [], {}
+        frames, peak, mapped = [], {}, {}
         scan = ''
         for line in path.read_text().splitlines():
             if line.startswith('window_roots='):
@@ -70,6 +70,9 @@ def summarize(directory, cycles):
             row = dict(token.split('=', 1) for token in line.split())
             if 'device' in row:
                 peak[int(row['device'])] = row['explicit_peak_bytes']
+                if 'mapped_reserved_bytes' in row:
+                    device = int(row['device'])
+                    mapped[device] = max(mapped.get(device,0),int(row['mapped_reserved_bytes']))
             else:
                 if int(row['frame']) != len(frames) or int(row['held']) or float(row['write_s']):
                     raise ValueError(f'unexpected frame or timing scope in {path}')
@@ -108,7 +111,7 @@ def summarize(directory, cycles):
             if all('restricted_contacts' in r for r in timed) else '')
         summary['balance_exchange_s'] = format(statistics.median(
             float(r['balance_s'])+float(r['exchange_s']) for r in timed), '.10g')
-        for field in ('balance_peer_bytes','balance_host_bytes','posted_peer_bytes',
+        for field in ('balance_peer_bytes','balance_host_bytes','posted_peer_bytes','mapped_peer_bytes',
                       'migration_peer_bytes','migration_staged_bytes'):
             summary[field] = (format(statistics.median(int(r[field]) for r in timed), '.10g')
                               if all(field in r for r in timed) else '')
@@ -116,12 +119,14 @@ def summarize(directory, cycles):
             if 'posted_peer_bytes' in r:
                 peer, host = int(r['balance_peer_bytes']), int(r['balance_host_bytes'])
                 migrated = int(r['migration_peer_bytes'])+int(r['migration_staged_bytes'])
-                if (not 0<=int(r['posted_peer_bytes'])<=peer or peer+host!=int(r['halo_bytes'])
+                if (not 0<=int(r.get('mapped_peer_bytes',0))<=int(r['posted_peer_bytes'])<=peer
+                        or peer+host!=int(r['halo_bytes'])
                         or migrated!=10*int(r['migrated'])):
                     raise ValueError(f'inconsistent transfer accounting in {path}')
         summary['p95_s'] = sorted(float(r['update_s']) for r in timed)[math.ceil(.95*len(timed))-1]
         summary['rss_kib'] = frames[-1]['rss_kib']
         summary['peak_bytes'] = '|'.join(peak[i] for i in sorted(peak))
+        summary['mapped_peak_bytes'] = '|'.join(str(mapped[i]) for i in sorted(mapped))
         if writer is None:
             writer = csv.DictWriter(sys.stdout,fieldnames=summary,lineterminator='\n')
             writer.writeheader()

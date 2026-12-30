@@ -85,3 +85,32 @@ L9 约 105 万叶，两轮整步从 3.91、3.75 ms 变为 4.03、4.50 ms。L11 �
 将生成命令改为 `python3 tests/tail_locality_3d.py steady --lengths 4 --cycles 63`，固定 L8、四卡、XZ 周期、稳定接触、增长率 2.5，在预测与报告之外增加 `--rebalance`。分别执行默认路径及 `--host-staging`。构造和 512 次更新逐帧网格与报告统计相同。首次运动只有 52 个采样方向复用静止候选，后续固定为 68。第 16 步之后四卡逐相位显式存活字节和内存池保留量不再增长。单卡保留池均为 32 MiB。默认路径中位数 18.01 ms，强制主机中转 16.53 ms。
 
 对上述 L8 参数用 33 帧短轨迹进行额外 Nsight Systems 跟踪，未并入正式计时。079 的 0 至 3 号设备相互查询均支持读写，但 6,030 次 cudaMemcpyPeerAsync 的调用关联到 6,030 次 D2H 和 6,030 次 H2D，两方向各 111,286,310 字节。该环境的 peer 接口调用没有提供直接链路传输证据。程序未改动进程全局的 peer 开关。
+
+## 验证实际的设备间传输
+
+在可用的构建和驱动环境中，按 [NVIDIA 的虚拟内存管理说明](https://developer.nvidia.com/blog/introducing-low-level-gpu-virtual-memory-management/)单独映射每张卡的发送缓冲。源卡可以读写，选定列表中有互访能力的接收卡只能读。映射由缓冲所有者持有，最后一次使用后解除。既不切换进程全局互访状态，也不把整个网格分配池暴露给其他设备。
+
+找不到 CUDA 驱动开发库、设备或驱动不支持映射、分配或设置访问失败时，保留普通显存缓冲和原有跨卡传输。没有互访能力时仍显式走主机中转。`--host-staging` 可以强制使用主机。平衡的 `balance_peer_bytes` 包括映射和普通 peer API 路径，`mapped_peer_bytes` 是通过映射读取的准备包字节数。`mapped_reserved_bytes` 是每设备由驱动单独保留的映射容量，不在运行时分配跟踪器的 explicit_peak_bytes 和私有池中。逻辑有效上限为 1 MiB，079 按 2 MiB 的最小粒度分配。
+
+### 复现
+
+在空闲的四卡节点，沿用上节的输入生成器，默认生成 33 帧。跟踪和正式计时单独运行。以下脚本使用 Nsight Systems 2025.5.2 的 SQLite 表。
+
+```sh
+python3 tests/tail_locality_3d.py tail --lengths 4
+nsys profile --trace=cuda --sample=none --cpuctxsw=none -o peer \
+  ./build/arbormesh_multi3d --devices 0 1 2 3 --level 8 --periodic xz \
+  --domain -8 -4 -4 6 4 4 --root-count 14 8 8 --seed 3.4 3.4 -3.4 \
+  --surface tail/4/body.vtu --deform tail/4/motion.txt --window-roots auto \
+  --predict-load --changes --rebalance --feature-size --gradation 2.5 --stable-contacts >peer.log
+nsys stats --report cuda_gpu_mem_time_sum --format csv peer.nsys-rep
+python3 tests/peer_trace_3d.py peer.sqlite peer.log
+```
+
+079 的四卡组为 0 至 3，拓扑标为 NODE，双向读写能力查询均为 OK。a590ac7 的 6,030 次 peer 接口调用均记录为主机中转。新版本的 5,484 次映射传输由工具记录为 Peer-to-Peer，共有 12 个有向设备对，每对 457 次，合计 81,950,352 字节，等于程序报告的映射量。另有 546 次普通跨卡复制，两段分别为 29,335,958 字节。这个阶段的静态背景、过大报文、迁移和变化比较仍可能中转。脚本只检查直接传输总量下界，不能仅凭总量把任意一条传输归属到某个阶段。旧跟踪与新日志交叉输入会被拒绝。
+
+### 前后对照
+
+[计时与显存](mapped-peer-balance.csv)中 mixed 为 a590ac7，mapped 为启用映射的实现。079 的四卡 L9 长度 192、带尺寸场摆尾，按先旧后新和反序两轮进行。交换中位数分别从 2.16 到 0.56 ms、2.18 到 0.57 ms。整步从 22.44 到 21.09 ms、21.13 到 20.23 ms。标准 IBM 同档交换从 0.153 到 0.024 ms，整步 6.57 与 6.59 ms，未见明确的整步收益。
+
+同一 L8 的 512 次带重平衡更新，启用映射及强制主机中转分别为 15.89、17.50 ms。网格与报告逐帧对照相同，去掉首次建立静止候选的采样方向差异后，同一相位的工作量稳定。前两周期后四张卡的存活显存、池保留量与映射容量逐周期一致。独立编译无 VMM 的后端后在 079 验证窗口与 34 组同网格对照，映射量为零。052 六卡使用主机中转，079 四卡的窗口、百万叶平板、混合大包及分区回归通过 Compute Sanitizer 2026.3.0 的 memcheck、initcheck 和 synccheck。
