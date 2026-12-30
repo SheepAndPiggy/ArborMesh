@@ -254,6 +254,17 @@ __global__ void gatherLabels(const unsigned* labels,const HaloLeaf3D* border,uns
     if (k<n) out[k]=labels[border[k].local];
 }
 
+__global__ void validateWave(OcTreeDeviceView t,Range rank,const std::uint8_t* split,
+                             WaveGuard guard,unsigned* invalid) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<t.count && !guard.check(t,rank,split,t.codes[i],t.levels[i],t.flags[i]&LeafSurface,true))
+        atomicExch(invalid,1u);
+    if (i<guard.count) {
+        const auto x=guard.frozen[i];
+        if (!guard.check(t,rank,split,x.code,x.level,x.flags&LeafSurface,false)) atomicExch(invalid,1u);
+    }
+}
+
 __global__ void gatherShell(OcTreeDeviceView t,Range rank,HaloLeaf3D* shell,unsigned n,unsigned* counts) {
     const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
     if (k>=n) return;
@@ -377,6 +388,8 @@ struct Part {
     std::shared_ptr<Workspace> workspace;
     std::shared_ptr<PeerBuffers> transport;
     std::shared_ptr<gpu::DeviceArray<WindowBlock>> windows;
+    std::shared_ptr<gpu::DeviceArray<HaloLeaf3D>> frozenWaves;
+    gpu::DeviceArray<unsigned> invalidWave;
     std::unique_ptr<ExteriorZones> exterior;
     OcTreeData tree;
     surface::SurfaceData geometry;
@@ -932,7 +945,43 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     auto* seam=region ? region->seam : nullptr;
     auto close=[&](bool useField) {
         const bool inspect=useField && seam;
+        const bool deviceCheck=inspect && !region->exterior && !seam->waveEnds.empty();
         if (inspect && region->exterior) seam->waveRanges=plan.ranges;
+        if (deviceCheck) {
+            std::vector<HaloLeaf3D> records;
+            if (!prior) {
+                records.reserve(seam->waveEnds.back());
+                for (const auto& wave:seam->waves) for (const auto& b:wave)
+                    records.insert(records.end(),b.leaves.begin(),b.leaves.end());
+            }
+            stats.seamBytes=seam->waveEnds.back()*sizeof(HaloLeaf3D);
+            stats.hostInterfaceBytes+=records.size()*sizeof(HaloLeaf3D)*ranks;
+            s.run(stats.balance,[&](unsigned r,Part& p) {
+                if (prior) p.frozenWaves=previous->parts[r]->frozenWaves;
+                else {
+                    p.frozenWaves=std::make_shared<gpu::DeviceArray<HaloLeaf3D>>();
+                    p.frozenWaves->upload(records);
+                }
+                p.invalidWave.resizeDiscard(1);
+                p.invalidWave.fillBytes(0);
+            });
+            if (!prior) {
+                // All future frames share these immutable device records.
+                // Keep the final exterior topology, not its host wave copies.
+                seam->waves.clear();
+                seam->waveRanges.clear();
+            }
+        }
+        auto validate=[&](unsigned r,Part& p,unsigned wave) {
+            const auto& ends=seam->waveEnds;
+            const auto w=std::min(wave,unsigned(ends.size()-1));
+            const unsigned first=w ? ends[w-1] : 0;
+            const WaveGuard guard{p.frozenWaves->data()+first,ends[w]-first};
+            const auto t=p.tree.deviceView();
+            validateWave<<<blocks(std::max(t.count,guard.count)),threads>>>(
+                t,p.onDevice(plan.ranges[r]),p.tree.split_.data(),guard,p.invalidWave.data());
+            check(cudaGetLastError(),"check size field across region boundary");
+        };
         bool stageAny=false;
         for (unsigned r=0;r<ranks;++r) for (auto peer:plan.peers[r]) {
             const bool capable=peerCapable(devices[peer],devices[r],forceStaging);
@@ -941,7 +990,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         }
 
         for (;;) {
-            std::vector<Border> trace(inspect ? ranks : 0);
+            std::vector<Border> trace(inspect && !deviceCheck ? ranks : 0);
             // In the single-device field algorithm a CUT parent constrains
             // nearby edges in the same round that splits it. Delaying balance
             // until after the field converges loses that transient constraint.
@@ -1036,7 +1085,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 split.resizeDiscard(t.count);
                 unpack<<<blocks(t.count),threads>>>(t.count,p.bits.data(),split.data(),useField);
                 check(cudaGetLastError(),"expand partition split mask");
-                if (inspect) {
+                if (deviceCheck) validate(r,p,stats.waves-1);
+                else if (inspect) {
                     compactBoundary<true>(t,p.onDevice(plan.ranges[r]),nullptr,t.count,p.bits,p.ghosts,split.data());
                     trace[r].leaves=p.ghosts.download();
                 }
@@ -1045,11 +1095,26 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             });
             for (const auto& p:s.parts) if (p->splits) stats.balanceWrites+=p->tree.leafCount();
             const bool done=std::none_of(s.parts.begin(),s.parts.end(),[](const auto& p){return p->splits!=0;});
-            if (inspect) {
+            if (deviceCheck && done) {
+                // A single status word accumulates all failed directions
+                // and rounds. Do not publish until all ranks agree.
+                s.run(stats.balance,[&](unsigned r,Part& p) {
+                    for (unsigned w=stats.waves;w<seam->waveEnds.size();++w) validate(r,p,w);
+                    if (p.invalidWave.download()[0]) throw partition::WindowInvalidated{};
+                    p.invalidWave.reset();
+                });
+                stats.hostInterfaceBytes+=ranks*sizeof(unsigned);
+                stats.seamDeviceWaves=std::max(stats.waves,unsigned(seam->waveEnds.size()));
+            } else if (inspect && !deviceCheck) {
                 const auto start=Clock::now();
                 for (const auto& b:trace) stats.hostInterfaceBytes+=b.leaves.size()*sizeof(HaloLeaf3D);
-                if (region->exterior) seam->waves.push_back(std::move(trace));
-                else seam->verifyWave(g,plan.ranges,trace,stats.waves-1,done);
+                if (region->exterior) {
+                    seam->waves.push_back(std::move(trace));
+                    if (done) seam->indexWaves(8u<<20);
+                } else {
+                    seam->verifyWave(g,plan.ranges,trace,stats.waves-1,done);
+                    if (done) stats.seamHostWaves=std::max(stats.waves,unsigned(seam->waves.size()));
+                }
                 stats.balance+=std::chrono::duration<double>(Clock::now()-start).count();
             }
             if (done) break;

@@ -377,7 +377,9 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" mapped_peer_bytes="<<s.mappedPeerBytes
                  <<" mapped_range_bytes="<<s.mappedRangeBytes
                  <<" migration_peer_bytes="<<s.migrationPeerBytes
-                 <<" migration_staged_bytes="<<s.migrationStagedBytes;
+                 <<" migration_staged_bytes="<<s.migrationStagedBytes
+                 <<" seam_device_waves="<<s.seamDeviceWaves<<" seam_host_waves="<<s.seamHostWaves
+                 <<" seam_bytes="<<s.seamBytes;
         if (o.changes) {
             std::uint64_t added=0,removed=0,relabeled=0,outside=0,moved=0;
             for (const auto& row:changes.roots) {

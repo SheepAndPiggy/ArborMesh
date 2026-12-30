@@ -554,6 +554,11 @@ void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int l
         t.sparse=i%2;
         t.step(devices,posed,true,false,level<=7 || i==2);
         if (!both || length!=4) check(t.cutPairs>0,"tail fixture did not cross the window");
+        if (field && t.cutPairs && level<=9) {
+            const auto& s=t.mesh->stats();
+            check(s.seamDeviceWaves && !s.seamHostWaves && s.seamBytes && s.seamBytes<=(8u<<20),
+                  "missing device seam verification");
+        }
         if (both && i) check(t.changes.movedTriangles.size()==52,"lost moving tip faces");
         if (i) check(t.changes.movedTriangles.size()>0 && t.mesh->stats().classifiedLeaves<t.previous.codes.size(),
                      "no incremental work on a connected body");
@@ -601,6 +606,40 @@ void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int l
                 wide.step(devices,posed,true,false,i==2);
             }
         }
+    }
+    if (field && length==4 && level==6) {
+        Test narrow;
+        narrow.policy=t.policy;
+        narrow.domain=t.domain;
+        narrow.seeds=t.seeds;
+        narrow.window={{5,2,2},{10,5,6}};
+        narrow.step(devices,first,false);
+        posed.positions=motion.read(1,0,body);
+        narrow.step(devices,posed,false);
+    }
+}
+
+// Two X-normal faces with 224 x 224 exterior roots each and at least
+// six refinement snapshots exceed the per-device 8 MiB limit.
+void wideSeam(const std::vector<int>& devices,const std::filesystem::path& dir) {
+    const auto body=mesh::SurfaceMesh((dir/"4"/"body.vtu").string()).geometry();
+    const mesh::Geometry* bodies[]={&body};
+    motion_io::VertexSequence motion(dir/"4"/"motion.txt",bodies);
+    Test t;
+    t.domain={{-10,-113,-113},{6,113,113}};
+    t.seeds={{3.4,3.4,-3.4}};
+    t.window={{7,1,1},{13,225,225}};
+    t.policy.sizing.emplace();
+    t.policy.sizing->gradation=2.5;
+    t.policy.sizing->stableContacts=true;
+    for (unsigned i:{0,1}) {
+        auto posed=body;
+        posed.positions=motion.read(i,0,body);
+        t.step(devices,posed,true,false,true,false);
+        const auto& s=t.mesh->stats();
+        check(t.cutPairs && s.seamHostWaves && !s.seamDeviceWaves && !s.seamBytes,
+              "oversized boundary skipped the host check");
+        std::cout<<"host seam waves="<<s.seamHostWaves<<'\n';
     }
 }
 
@@ -1067,7 +1106,8 @@ int main(int argc,char** argv) {
         std::iota(devices.rbegin(),devices.rend(),0);
         const auto level=argc>=4 ? std::stoi(argv[3]) : 9;
         check(level>=5 && level<=12,"test level must be in [5,12]");
-        if (door) scaledGate(devices,argv[1],argv[2],level);
+        if (argc==3 && std::string_view(argv[2])=="--wide-seam") wideSeam(devices,argv[1]);
+        else if (door) scaledGate(devices,argv[1],argv[2],level);
         else if (pair || sizedPair) separatedBodies(devices,argv[1],argv[2],level,sizedPair);
         else if (tips || sizedTips) tail(devices,argv[1],std::stoi(argv[2]),level,sizedTips,true);
         else if (connected || sizedTail) tail(devices,argv[1],std::stoi(argv[2]),level,sizedTail);

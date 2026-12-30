@@ -46,6 +46,8 @@ struct MultiGpuIbmStats {
     std::uint64_t postedPeerBytes=0; // subset of peerBytes prepared on senders
     std::uint64_t mappedPeerBytes=0; // subset of postedPeerBytes using read-only peer mappings
     std::uint64_t mappedRangeBytes=0; // additional chunk traffic, including migration and comparison
+    unsigned seamDeviceWaves=0,seamHostWaves=0; // including checks after one side converged
+    std::uint64_t seamBytes=0; // frozen exterior wave records per active device
 };
 
 // IBM on two or more distinct CUDA devices. Each device owns contiguous

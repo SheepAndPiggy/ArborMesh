@@ -185,14 +185,32 @@ void windowInterface() {
     // splits. Its request on this round must still reach the other side.
     seam.waveRanges=outside.ranges;
     seam.waves={seam.frozen};
+    auto permitted=[&](const Border& interior,const Border& exterior) {
+        Forest cells;
+        std::vector<std::uint8_t> split;
+        for (const auto& x:interior.leaves) {
+            cells.emit(x.code,x.level,x.flags&LeafSurface);
+            split.push_back((x.flags&WindowSeam::splitting)!=0);
+        }
+        const WaveGuard guard{exterior.leaves.data(),unsigned(exterior.leaves.size())};
+        for (auto inner:{false,true}) for (auto x:inner ? interior.leaves : exterior.leaves)
+            if (!guard.check(cells.view(g),inside.ranges[0],split.data(),x.code,x.level,
+                             x.flags&LeafSurface,inner)) return false;
+        return true;
+    };
+    seam.indexWaves(1);
+    check(seam.waveEnds.empty(),"ignored wave storage bound");
+    seam.indexWaves(shell.size()*sizeof(HaloLeaf3D));
+    check(seam.waveEnds==std::vector<unsigned>{unsigned(shell.size())},"wave storage off by one");
     edge[0].leaves.front().flags|=WindowSeam::splitting;
     auto parent=edge;
     bool rejected=false;
     try {seam.verifyWave(g,inside.ranges,parent,0,false);}
     catch (const WindowInvalidated&) {rejected=true;}
-    check(rejected,"missed a transient CUT edge demand");
+    check(rejected && !permitted(parent[0],seam.waves[0][0]),"missed a transient CUT edge demand");
     for (auto& x:seam.waves[0][0].leaves) if (x.level==1) x.flags=WindowSeam::splitting;
     seam.verifyWave(g,inside.ranges,parent,0,false);
+    check(permitted(parent[0],seam.waves[0][0]),"rejected a scheduled split");
     auto coarse=edge;
     auto& fine=edge[0];
     const auto key=fine.leaves.front().code;
@@ -205,6 +223,7 @@ void windowInterface() {
     check(join()==std::vector<unsigned>{13},"final fan unexpectedly invalid");
     seam.waves={seam.frozen};
     seam.verifyWave(g,inside.ranges,edge,1,true);
+    check(permitted(edge[0],seam.frozen[0]),"rejected a valid fine boundary");
     // An idle inside can still receive a request from a later exterior
     // wave. Check the reverse direction, including unequal round counts.
     std::vector<Border> idle(1);
@@ -216,7 +235,25 @@ void windowInterface() {
     rejected=false;
     try {seam.verifyWave(g,inside.ranges,idle,0,true);}
     catch (const WindowInvalidated&) {rejected=true;}
-    check(rejected,"missed a late exterior CUT after local convergence");
+    check(rejected && permitted(idle[0],seam.waves[0][0]) && !permitted(idle[0],seam.waves[1][0]),
+          "missed a late exterior CUT after local convergence");
+    // Compare the two directional device predicates to the independent
+    // host walk for varying split and CUT masks, including unequal depths.
+    seam.waves.resize(1);
+    for (unsigned m=0;m<256;++m) {
+        auto test=m%3==0 ? idle : m%3==1 ? coarse : edge;
+        for (auto& x:test[0].leaves)
+            x.flags=((m>>(x.local%8))&1 ? LeafSurface : 0)|
+                    ((m>>((x.local+1)%8))&1 ? WindowSeam::splitting : 0);
+        auto& exterior=seam.waves[0][0];
+        for (auto& x:exterior.leaves)
+            x.flags=((m>>((x.local+3)%8))&1 ? LeafSurface : 0)|
+                    ((m>>((x.local+5)%8))&1 ? WindowSeam::splitting : 0);
+        bool expected=true;
+        try {seam.verifyWave(g,inside.ranges,test,0,true);}
+        catch (const WindowInvalidated&) {expected=false;}
+        check(permitted(test[0],exterior)==expected,"host and device seam decisions differ");
+    }
     edge=std::move(coarse);
     edge[0].leaves.front().flags=0;
     seam.frozen[0].labels.assign(shell.size(),5);

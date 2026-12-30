@@ -58,6 +58,20 @@ void checkWave(const GridGeometry& g,const Side& from,const Side& other) {
 }
 } // namespace
 
+void WindowSeam::indexWaves(std::size_t bytes) {
+    waveEnds.clear();
+    std::uint64_t count=0;
+    for (const auto& wave:waves) {
+        for (const auto& rank:wave) count+=rank.leaves.size();
+        if (count>bytes/sizeof(HaloLeaf3D) || count>UINT32_MAX) {
+            waveEnds.clear();
+            return;
+        }
+        waveEnds.push_back(unsigned(count));
+    }
+    if (!count) waveEnds.clear();
+}
+
 void WindowSeam::verifyWave(const GridGeometry& g,std::span<const Range> inside,
                             std::span<const Border> active,unsigned wave,bool final) const {
     if (waves.empty()) throw std::logic_error("missing exterior refinement history");

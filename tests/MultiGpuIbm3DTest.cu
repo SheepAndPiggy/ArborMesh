@@ -5,6 +5,7 @@
 #include "RootSpacing.hpp"
 #include "../src/3D/PartitionTransfer.hpp"
 #include "../src/3D/WindowZones.cuh"
+#include "../src/3D/WindowSeam.hpp"
 #include "../src/3D/WorkerScratch.cuh"
 #include <cmath>
 #include <iostream>
@@ -52,6 +53,34 @@ void exteriorReport(bool refined) {
     for (const auto& [code,row]:rows)
         require(code==i++ && row.code==code && row.relabeled==(refined ? n : 1u) && row.labelFaces==63,
                 "invalid exterior report on a wide component");
+}
+
+__global__ void waveCounterexamples(unsigned* errors) {
+    GridGeometry grid;
+    grid.unitLevel=4;
+    grid.rootCount[0]=2;
+    grid.unitCount[0]=16;
+    grid.unitCount[1]=grid.unitCount[2]=8;
+    const auto start=morton::encode(8,0,0),end=lastDescendant(grid,start,kBaseLevel);
+    const partition::Range local{start,end,{start,end,false}};
+    const Level coarse=1;
+    std::uint8_t flags=0,split=0;
+    const OcTreeDeviceView tree{&start,&coarse,&flags,nullptr,1,grid};
+    HaloLeaf3D other{0,0,1,0,0};
+    const partition::WaveGuard guard{&other,1};
+    // The +X and -X probes of these two children address opposite
+    // sides of the same boundary. CUT needs the neighbor to split.
+    const auto outside=morton::encode(4,0,0);
+    unsigned bad=guard.check(tree,local,&split,outside,2,true,false);
+    bad+=guard.check(tree,local,&split,start,2,true,true);
+    bad+=guard.check(tree,local,&split,start,3,false,true);
+    bad+=!guard.check(tree,local,&split,start,2,false,true);
+    split=1;
+    other.flags=partition::WindowSeam::splitting;
+    bad+=!guard.check(tree,local,&split,outside,2,true,false);
+    bad+=!guard.check(tree,local,&split,start,2,true,true);
+    bad+=!guard.check(tree,local,&split,start,3,false,true);
+    *errors=bad;
 }
 
 void temporaryStorage() {
@@ -510,6 +539,12 @@ int main(int argc,char** argv) {
         exteriorReport(true);
         exteriorReport(false);
         temporaryStorage();
+        {
+            gpu::DeviceArray<unsigned> failures(1);
+            waveCounterexamples<<<1,1>>>(failures.data());
+            gpu::check(cudaGetLastError(),"run seam counterexamples");
+            require(!failures.download()[0],"incorrect device-side seam rejection");
+        }
         peerPackets(devices.back());
         // A face on z=0 touches both closed half-spaces. Exercise the
         // root-only case, actual children and an entirely clear lattice.
