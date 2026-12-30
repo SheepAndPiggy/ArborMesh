@@ -217,6 +217,7 @@ if(BUILD_TESTING)
     foreach(test_name
         mesh_access3d_test:tests/MeshAccess3DTest.cu
         face_patches3d_test:tests/FacePatches3DTest.cu
+        face_patch_scan_test:tests/FacePatchScan3D.cpp
         partition3d_test:tests/Partition3DTest.cpp
         rank_balance_test:tests/RankBalanceTest.cpp
         background_quality_test:tests/BackgroundQualityTest.cu

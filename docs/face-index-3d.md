@@ -44,3 +44,22 @@ cp examples/two-wings.txt results/rigid/poses.txt
 ```
 
 构建时启用 BUILD_TESTING。第一条基准还可追加其他表面 VTU，表中两套演示几何取自 motion_demos 的 01_wing/body.vtu 和 02_fish/body.vtu。使用形变前的参考几何，域、层级和邻层见程序。组合基准对照时分别使用基线和当前版的独立构建目录，并检查 GPU 占用。
+
+## 短前缀和与工具链对照
+
+`face_patch_scan_test` 在非阻塞流内多次使用同一个面表。先建 500 × 1 × 1 的非周期根条带，再缩小并跨过 256、512 等分块界点，最后达到 262,145 个叶。长度 N 的条带有 N−1 个内部面和 4N+2 个外边界面。逐个检查所有六向表项、相邻叶、方向和边界类型。起始用例的 500 个叶对应两个工作块和一个累计总数，前缀和输入只有三项。
+
+可按常规方式构建 `face_patch_scan_test`，也可在空目录中分别调用相应工具链的编译器，仅编译面表和独立输入。下例从项目根目录执行，适用于目标为 SM 120，且已选定一张空闲可见卡的环境。
+
+```sh
+nvcc -O3 -DNDEBUG -std=c++20 -arch=sm_120 -lineinfo -Xcompiler=-fPIC \
+  --cudart=static -Iinclude src/3D/FacePatches3D.cu tests/FacePatchScan3D.cpp -o face_input
+./face_input
+for tool in memcheck initcheck synccheck; do
+  compute-sanitizer --tool "$tool" --error-exitcode 39 ./face_input || exit 1
+done
+```
+
+实测采用分开编译和链接的等价设置，GCC 12，RTX PRO 6000 Blackwell Server Edition，驱动 590.48.01。CUDA 12.9 构建配节点 13.1 中的 Compute Sanitizer 2025.4.1，CUDA 13.4.59 构建配 2026.3.0。两版 12 档全部通过，三项检查均为零，输出一致。最小条带为 1 个叶，500 叶对应 2,501 个面，最后一档为 1,310,726 个面。
+
+[NVIDIA CCCL 议题 8288](https://github.com/NVIDIA/cccl/issues/8288)记录了 Blackwell 上旧检查器对部分 DeviceScanKernel 的共享内存读报告。应同时记录编译器、运行库、驱动和检查器版本。本测试没有复现 13.4 编译配较旧检查器的组合，也不据此忽略其它内存报错。
