@@ -211,7 +211,7 @@ void testMovingContacts() {
     feature::SizeFieldOptions options;
     options.stableContacts=true;
     gpu::DeviceArray<unsigned> history;
-    std::vector<unsigned> order;
+    std::vector<unsigned> order,previousMoves;
     bool reordered=false,restricted=false;
     auto step=[&](std::vector<unsigned> moved,std::optional<int> expect) {
         const surface::SurfaceData surface(wall);
@@ -220,15 +220,18 @@ void testMovingContacts() {
         bare.build(wall,{},false);
         if (bare.view().normals || bare.view().pseudoNormals)
             throw std::runtime_error("unexpected normal arrays in IBM fixture");
+        auto changed=[&](unsigned i){return std::find(moved.begin(),moved.end(),i)!=moved.end();};
+        std::vector<unsigned> stopped;
+        if (!history.empty()) for (auto i:previousMoves) if (!changed(i)) stopped.push_back(i);
+        previousMoves=moved;
         unsigned expected=0;
         if (!history.empty()) {
             auto records=history.download();
-            auto changed=[&](unsigned i){return std::find(moved.begin(),moved.end(),i)!=moved.end();};
             for (unsigned i=0;i<2*wall.triangles.size();++i)
                 expected+=!changed(i/2) && !changed(records[i]);
         }
         gpu::DeviceArray<unsigned> next;
-        feature::motion::ContactUpdate update{history.empty() ? nullptr : &history,moved,next};
+        feature::motion::ContactUpdate update{history.empty() ? nullptr : &history,moved,next,stopped};
         auto candidate=update.build(bare,.001,1.,options);
         if (update.restricted!=expected)
             throw std::runtime_error("wrong restricted contact count "+std::to_string(update.restricted)+
@@ -245,8 +248,8 @@ void testMovingContacts() {
                 a[i].contactAngleDegrees!=b[i].contactAngleDegrees ||
                 !std::equal(a[i].center,a[i].center+3,b[i].center))
                 throw std::runtime_error("incremental contact differs from full search");
-            if (a[i].contact>=0 && records[2*ids[i/2]+i%2]!=ids.at(a[i].contact))
-                throw std::runtime_error("cached contact lost its input face ID");
+            if (changed(ids[i/2]) && a[i].contact>=0 && records[2*ids[i/2]+i%2]!=ids.at(a[i].contact))
+                throw std::runtime_error("moving anchor lost its input face ID");
             if (expect && ids[i/2]==0 && !(i&1) &&
                 (a[i].contact<0 ? -1 : int(ids.at(a[i].contact)))!=*expect)
                 throw std::runtime_error("contact fixture missed expected witness");
@@ -260,6 +263,26 @@ void testMovingContacts() {
         compare(full.view().gapH,candidate.view().gapH,ids.size());
         compare(full.view().curvatureH,candidate.view().curvatureH,3*ids.size());
         compare(full.view().nodeMin,candidate.view().nodeMin,2*ids.size()-1);
+        // Build the complementary submesh independently, including its
+        // own Morton order, and verify the hidden stationary candidates.
+        mesh::Geometry stationary;
+        stationary.positions=wall.positions;
+        std::vector<unsigned> source;
+        for (unsigned i=0;i<ids.size();++i) if (!changed(i)) {
+            source.push_back(i);
+            stationary.triangles.push_back(wall.triangles[i]);
+        }
+        if (!source.empty()) {
+            const surface::SurfaceData subset(stationary);
+            const feature::SizeField oracle(subset,.001,1.,options);
+            const auto raw=oracle.medialBalls().download();
+            const auto index=subset.sortedTriangleIds().download();
+            for (unsigned i=0;i<raw.size();++i) {
+                const auto stored=records[2*source[index[i/2]]+i%2];
+                if (changed(stored) || (raw[i].contact>=0 && stored!=source[index.at(raw[i].contact)]))
+                    throw std::runtime_error("wrong stationary witness");
+            }
+        }
         history.swap(next);
         return update.restricted;
     };
@@ -271,8 +294,8 @@ void testMovingContacts() {
     }
     for (unsigned k=9;k<12;++k) wall.positions[k].x=0.;
     step({3},-1); // zero clearance, distinct from a missing candidate
-    if (history.download()[0]!=3) throw std::runtime_error("lost the zero-radius contact");
     step({},-1);
+    if (history.download()[0]!=3) throw std::runtime_error("lost the stationary zero-radius contact");
     for (unsigned k=9;k<12;++k) wall.positions[k].x=-8.;
     if (step({3},2)) throw std::runtime_error("invalid reuse after all zero-radius witnesses moved");
     for (auto& p:wall.positions) p.z+=.25;
@@ -291,6 +314,24 @@ void testMovingContacts() {
     step({2},1);
     wall.positions[3].z=wall.positions[4].z=.01;
     step({1},1);
+
+    // Mirrored grazing edge contacts. The lower input ID enters a
+    // tie from farther away, stops, then competes with the other edge.
+    history.reset();
+    order.clear();
+    wall={};
+    constexpr double h=1.e-6;
+    triangle({-2,-1,0},{2,-1,0},{0,2,0});
+    triangle({1,-100,h/2},{1,100,h/2},{100,0,-.2});
+    triangle({-1,-100,h},{-1,100,h},{-100,0,-.2});
+    step({},2);
+    wall.positions[3].z=wall.positions[4].z=h;
+    step({1},1);
+    if (history.download()[0]!=2) throw std::runtime_error("grazing tie replaced stationary candidate");
+    wall.positions[6].z=wall.positions[7].z=2*h;
+    step({2},2);
+    wall.positions[6].z=wall.positions[7].z=h;
+    step({2},1);
 
     // Repeatedly change different subsets with a translated origin.
     // Retired winners, new competitors and unrelated static rays coexist.

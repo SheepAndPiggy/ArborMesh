@@ -224,9 +224,12 @@ __device__ bool separated(const TriangleD& tri, const Frame& frame, double r) {
     return true;
 }
 
+enum SearchSet : unsigned { Stationary=0, Moving=1, Stopped=2 };
+
 template<bool moving = false, bool buildingCache = false, bool incremental = false>
 __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, Winner best,
-                         int root=0, int omit=-1, unsigned* visits=nullptr,const unsigned* changed=nullptr) {
+                         int root=0, int omit=-1, unsigned* visits=nullptr,const unsigned* changed=nullptr,
+                         SearchSet subset=Stationary) {
     int stack[surface::kLbvhStackSize];
     int top = 0;
     stack[top++] = root;
@@ -239,7 +242,11 @@ __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, 
     bool seeded = moving && best.face>=0 && best.radius<extent*1.e7;
     while (top > 0) {
         const int node = stack[--top];
-        if constexpr (incremental) if (changed && !changed[node]) continue;
+        if constexpr (incremental) {
+            if (subset==Stationary) {
+                if (node>=bvh.triangleCount-1 && (changed[node]&Moving)) continue;
+            } else if (!(changed[node]&subset)) continue;
+        }
         if (moving && (node==omit || outsideBall(bvh.boxes[node],frame,best.radius))) continue;
         if (!seeded) {
             const double bound = boxBound(bvh.boxes[node], frame);
@@ -478,11 +485,11 @@ __global__ void invertOrder(const unsigned* order,unsigned n,unsigned* inverse) 
 }
 
 __global__ void markPaths(unsigned n,const unsigned* inverse,const int* parent,const unsigned* moved,
-                          unsigned count,unsigned* changed) {
+                          unsigned count,unsigned* changed,SearchSet group) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=count) return;
     int node=n-1+inverse[moved[i]];
-    while (node>=0 && !atomicExch(changed+node,1u)) node=parent[node];
+    while (node>=0 && !(atomicOr(changed+node,unsigned(group))&group)) node=parent[node];
 }
 
 struct History {
@@ -490,6 +497,7 @@ struct History {
     const unsigned* inverse=nullptr;
     const unsigned* changed=nullptr;
     unsigned* next=nullptr;
+    bool stopped=false;
 };
 
 template<bool incremental>
@@ -506,22 +514,27 @@ __global__ void medialKernel(surface::LbvhView bvh,double cap,MedialBall* balls,
         return;
     }
     Winner best{cap,order};
-    const unsigned* changed=nullptr;
     if constexpr (incremental) {
         const int base=bvh.triangleCount-1;
-        if (history.previous && !history.changed[base+face]) {
+        if (history.previous && !(history.changed[base+face]&Moving)) {
             const auto old=history.previous[slot];
-            // At a stationary anchor, the best stationary triangle is
-            // still optimal among all stationary competitors. If it
-            // moved, the old runner-up is unknown: use the whole tree.
-            if (old==UINT32_MAX || !history.changed[base+history.inverse[old]]) {
-                changed=history.changed;
+            // Reuse the best stationary competitor, even when a moving
+            // face won the last frame. Newly stationary faces must join
+            // the comparison before the new stationary winner is saved.
+            auto subset=[&](SearchSet set) {
+                return search<false,false,true>(bvh,face,frame,best,0,-1,nullptr,history.changed,set);
+            };
+            if (old==UINT32_MAX || !(history.changed[base+history.inverse[old]]&Moving)) {
                 if (old!=UINT32_MAX) best.consider(bvh,history.inverse[old],frame);
+                if (history.stopped) best=subset(Stopped);
                 atomicAdd(history.next+2u*bvh.triangleCount,1u);
-            }
+            } else best=subset(Stationary);
+            history.next[slot]=best.face<0 ? UINT32_MAX : order[best.face];
+            balls[i]=finish(frame,subset(Moving));
+            return;
         }
     }
-    best=search<false,false,incremental>(bvh,face,frame,best,0,-1,nullptr,changed);
+    best=search(bvh,face,frame,best);
     // Keep the actual zero-radius witness too. finish() intentionally
     // presents both a zero clearance and no candidate as invalid balls.
     if constexpr (incremental) history.next[slot]=best.face<0 ? UINT32_MAX : order[best.face];
@@ -864,6 +877,7 @@ void motion::ContactUpdate::compute(surface::LbvhView wall,const FaceAdjacency* 
     if (previous && (previous==&next || previous->size()!=2ull*n+1))
         throw std::invalid_argument("changed contact history layout");
     for (auto id:moved) if (id>=n) throw std::invalid_argument("invalid moving contact face");
+    for (auto id:stopped) if (id>=n) throw std::invalid_argument("invalid stopped contact face");
     next.resizeDiscard(2ull*n+1);
     gpu::check(cudaMemset(next.data()+2ull*n,0,sizeof(unsigned)),"reset contact counter");
     gpu::check(cudaMemset(balls,0,2ull*n*sizeof(MedialBall)),"initialize updated contact records");
@@ -876,13 +890,16 @@ void motion::ContactUpdate::compute(surface::LbvhView wall,const FaceAdjacency* 
         changed.fillBytes(0);
         invertOrder<<<(n+block-1)/block,block>>>(order,n,inverse.data());
         gpu::check(cudaGetLastError(),"invert updated face order");
-        if (!moved.empty()) {
-            ids.upload(moved.data(),moved.size());
-            markPaths<<<(moved.size()+block-1)/block,block>>>(n,inverse.data(),parents,ids.data(),
-                                                             moved.size(),changed.data());
+        auto mark=[&](std::span<const unsigned> faces,SearchSet group) {
+            if (faces.empty()) return;
+            ids.upload(faces.data(),faces.size());
+            markPaths<<<(faces.size()+block-1)/block,block>>>(n,inverse.data(),parents,ids.data(),
+                                                             faces.size(),changed.data(),group);
             gpu::check(cudaGetLastError(),"mark moving contact paths");
-        }
-        history={previous->data(),inverse.data(),changed.data(),next.data()};
+        };
+        mark(moved,Moving);
+        mark(stopped,Stopped);
+        history={previous->data(),inverse.data(),changed.data(),next.data(),!stopped.empty()};
     }
     const dim3 grid((n+block-1)/block,2);
     medialKernel<true><<<grid,block>>>(wall,std::numeric_limits<double>::infinity(),balls,order,history);

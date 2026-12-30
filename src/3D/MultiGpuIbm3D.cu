@@ -18,6 +18,7 @@
 #include <chrono>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <set>
 #include <numeric>
@@ -262,6 +263,7 @@ struct FrameHistory {
     std::vector<mesh::Vec3d> seeds;
     Roots plan;
     std::vector<unsigned> forecast;
+    std::vector<unsigned> movingFaces;
     std::vector<std::uint64_t> prefix;
     RootIndex published;
 };
@@ -503,6 +505,12 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     stats.rootCount=plan.codes.size();
     stats.geometryTriangles=surface.triangles.size();
     stats.changedRoots=std::count(dirty.begin(),dirty.end(),1);
+    std::vector<unsigned> stopped;
+    if (trackContacts && prior) {
+        // changedBounds emits a sorted, unique list of input face IDs.
+        const auto& old=prior->movingFaces;
+        std::set_difference(old.begin(),old.end(),moved.begin(),moved.end(),std::back_inserter(stopped));
+    }
     if (options.trackMotion) {
         stats.workspace.resize(ranks);
         s.history=std::make_unique<FrameHistory>();
@@ -513,6 +521,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         h.seeds.assign(seeds.begin(),seeds.end());
         h.wall=surface;
         h.options=options;
+        h.movingFaces=std::move(moved);
     }
     s.workers=prior ? previous->workers : std::make_shared<Workers>(ranks);
     for (unsigned r=0;r<ranks;++r) {
@@ -531,7 +540,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             const auto minimum=std::ldexp(h,1-int(level));
             if (trackContacts) {
                 feature::motion::ContactUpdate update{prior ? &previous->parts[r]->contactFaces : nullptr,
-                                                      moved,p.contactFaces};
+                                                      s.history->movingFaces,p.contactFaces,stopped};
                 p.sizing.emplace(update.build(p.geometry,minimum,h,*options.sizing));
                 if (!r) stats.restrictedContacts=update.restricted;
             } else p.sizing.emplace(p.geometry,minimum,h,*options.sizing);

@@ -5,12 +5,14 @@
 #include <span>
 
 namespace feature::motion {
-// Consecutive surfaces have identical input topology. Only the input
-// face IDs survive re-sorting; local adjacency and gap limits do not.
+// Consecutive surfaces have identical input topology. A fixed anchor
+// retains its best stationary candidate and a moving anchor its global
+// candidate, both in input order. Adjacency and gap limits are rebuilt.
 struct ContactUpdate {
     const gpu::DeviceArray<unsigned>* previous;
     std::span<const unsigned> moved;
     gpu::DeviceArray<unsigned>& next;
+    std::span<const unsigned> stopped{}; // moved on the previous step, fixed on this one
     unsigned restricted=0;
 
     SizeField build(const surface::SurfaceData& wall,double minimum,double maximum,

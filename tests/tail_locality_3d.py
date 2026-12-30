@@ -90,7 +90,8 @@ def summarize(directory, cycles):
         summary = dict(variant=variant,length=length,level=level,steps=len(timed),
                        local_steps=sum(int(r['regions'])==2 for r in timed),
                        window_scan_s=scan,first_s=frames[0]['update_s'],first_update_s=frames[1]['update_s'],
-                       first_report_s=frames[1]['changes_s'])
+                       first_report_s=frames[1]['changes_s'],
+                       trajectory_s=format(math.fsum(float(r['update_s']) for r in frames),'.10g'))
         for field in ('leaves','input_vertices','lbvh_triangles','classified','balance_visits','balance_writes','assembled',
                       'window_pairs','halo_bytes','interface_host_bytes','lbvh_s','refine_s',
                       'balance_s','exchange_s','adjacency_s','classify_s','host_merge_s',
