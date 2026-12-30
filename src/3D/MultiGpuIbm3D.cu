@@ -138,6 +138,9 @@ void compactBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,unsi
     check(cudaMemcpy(&count,prefix+words-1,sizeof(count),cudaMemcpyDeviceToHost),"read boundary count");
     out.resizeDiscard(count);
     if (count) {
+        // Transfers include the alignment byte after zone in HaloLeaf3D.
+        // Initialize it on the first pass. Peer filters copy packed records.
+        if (!input) out.fillBytes(0);
         scatterBoundary<<<blocks(n),threads>>>(t,input,n,masks,prefix,out.data());
         check(cudaGetLastError(),"pack partition boundary");
     }
@@ -238,11 +241,12 @@ struct Primary {
 };
 
 struct Workspace {
+    PeerBuffers exchange;
     cudaMemPool_t pool=nullptr;
     std::uint64_t high=0;
     ~Workspace() {if (pool) cudaMemPoolDestroy(pool);}
 
-    void create(int device,const std::vector<int>& devices,bool staged) {
+    void create(int device) {
         int supported=0;
         check(cudaDeviceGetAttribute(&supported,cudaDevAttrMemoryPoolsSupported,device),
               "query memory pool support");
@@ -254,12 +258,6 @@ struct Workspace {
         std::uint64_t threshold=UINT64_MAX;
         check(cudaMemPoolSetAttribute(pool,cudaMemPoolAttrReleaseThreshold,&threshold),
               "retain motion workspace across phases");
-        for (const int other:devices) if (other!=device && peerCapable(other,device,staged)) {
-            cudaMemAccessDesc access{};
-            access.location={cudaMemLocationTypeDevice,other};
-            access.flags=cudaMemAccessFlagsProtReadWrite;
-            check(cudaMemPoolSetAccess(pool,&access,1),"allow access to motion workspace");
-        }
     }
 
     MultiGpuIbmStats::WorkspaceMemory finish() {
@@ -303,6 +301,8 @@ struct Part {
     std::uint64_t peerMoved=0,reused=0,relocated=0,assembled=0;
     std::shared_ptr<Primary> primary;
     closure::Requests requests;
+
+    PeerBuffers* exchange() const {return workspace ? &workspace->exchange : nullptr;}
 
     const gpu::DeviceArray<HaloLeaf3D>& outgoing(unsigned peer) const {
         return to.size()==1 ? border : to.at(peer).send;
@@ -383,14 +383,13 @@ struct MultiGpuIbm3D::State {
 
     // Each phase joins all workers before an input buffer is recycled.
     template<class F>
-    void run(double& seconds,F fn) {
-        const auto start=Clock::now();
+    void run(F fn) {
         auto worker=[&](unsigned r) {
             check(cudaSetDevice(devices[r]),"bind IBM partition");
             auto& p=*parts[r];
             if (history && !p.workspace) {
                 p.workspace=std::make_shared<Workspace>();
-                p.workspace->create(devices[r],devices,history->options.forceStaging);
+                p.workspace->create(devices[r]);
             }
             UseWorkspace scope(p.workspace ? p.workspace->pool : nullptr);
             try {
@@ -403,6 +402,12 @@ struct MultiGpuIbm3D::State {
             check(cudaStreamSynchronize(nullptr),"complete IBM phase");
         };
         workers->run(worker);
+    }
+
+    template<class F>
+    void run(double& seconds,F fn) {
+        const auto start=Clock::now();
+        run(fn);
         seconds+=std::chrono::duration<double>(Clock::now()-start).count();
     }
 };
@@ -641,7 +646,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 prior->prefix[i]-prior->prefix[prior->plan.first[src]];
             const bool peer=r!=src && peerCapable(devices[r],devices[src],forceStaging);
             auto copy=[&](auto* out,const auto* in) {
-                transfer(out+pos,devices[r],in+offset,devices[src],n*sizeof(*out),peer,staging);
+                transfer(out+pos,devices[r],in+offset,devices[src],n*sizeof(*out),peer,staging,p.exchange());
             };
             if (dirty[i]) {
                 copy(t.nextCodes_.data(),t.codes_.data());
@@ -730,8 +735,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 const auto bytes=packet.count*sizeof(MortonCode);
                 if (packet.stage.empty()) {
                     const auto* src=s.parts[packet.from]->requests.keys.data()+packet.first;
-                    check(cudaMemcpyPeerAsync(dst,devices[r],src,devices[packet.from],bytes,nullptr),
-                          "transfer split requests");
+                    peerTransfer(dst,devices[r],src,devices[packet.from],bytes,p.exchange());
                 } else check(cudaMemcpy(dst,packet.stage.data(),bytes,cudaMemcpyHostToDevice),
                              "load split requests");
                 dst+=packet.count;
@@ -822,8 +826,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     auto* dest=p.ghosts.data()+first;
                     const auto bytes=send.size()*sizeof(HaloLeaf3D);
                     if (channel.peerCopy) {
-                        check(cudaMemcpyPeerAsync(dest,devices[r],send.data(),devices[peer],bytes,nullptr),
-                              "copy partition halo");
+                        peerTransfer(dest,devices[r],send.data(),devices[peer],bytes,p.exchange());
                     } else {
                         check(cudaMemcpy(dest,channel.staging.data(),bytes,cudaMemcpyHostToDevice),
                               "load staged boundary leaves");
@@ -914,7 +917,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     if (peer) p.peerMoved+=slice.count;
                     auto copy=[&](auto* out,const auto* data) {
                         transfer(out+pos,devices[r],data+slice.first,devices[src],
-                                 slice.count*sizeof(*out),peer,staging);
+                                 slice.count*sizeof(*out),peer,staging,p.exchange());
                     };
                     copy(t.nextCodes_.data(),in.codes);
                     copy(t.nextLevels_.data(),in.levels);
@@ -1028,9 +1031,13 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
 
 void MultiGpuIbm3D::comparePrevious(const MultiGpuIbm3D& old,WindowChanges3D& changes) {
     auto& h=*state_->history;
-    const auto run=[&](auto task) {state_->workers->run(std::move(task));};
+    // A receiver can still be reading the old rank's pool. Join its
+    // device stream (also on failure) before either layout is released.
+    const auto run=[&](auto task) {state_->run([&](unsigned r,Part&) {task(r);});};
+    std::vector<partition::PeerBuffers*> buffers;
+    for (auto& p:state_->parts) buffers.push_back(p->exchange());
     partition::compareWindow(old,*this,h.plan.codes,old.state_->history->published,h.published,
-                             h.options.forceStaging,run,changes);
+                             h.options.forceStaging,buffers,run,changes);
 }
 
 void MultiGpuIbm3D::updateGeometry(const mesh::Geometry& wall) {

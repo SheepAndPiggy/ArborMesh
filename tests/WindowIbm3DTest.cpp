@@ -540,20 +540,23 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     anisotropic.step(devices,wall,true);
     anisotropic.step(devices,combine(bend,far),true);
 
-    Test migration;
-    migration.sparse=true;
-    migration.domain={{-5,-5,-5},{5,5,5}};
-    migration.window={{1,1,1},{9,9,9}};
-    migration.seeds={{-4.9,-4.8,-4.6}};
-    migration.policy.predict=migration.policy.rebalance=migration.policy.forceStaging=true;
     auto translate=[&](double z) {
         auto moved=small;
         for (auto& p:moved.positions) p.z+=z;
         return moved;
     };
-    migration.step(devices,translate(-1.07),true);
-    migration.step(devices,translate(1.05),true);
-    check(devices.size()==1 || migration.changes.comparisonBytes,"no migration in report");
+    for (bool staged:{true,false}) {
+        Test migration;
+        migration.sparse=true;
+        migration.domain={{-5,-5,-5},{5,5,5}};
+        migration.window={{1,1,1},{9,9,9}};
+        migration.seeds={{-4.9,-4.8,-4.6}};
+        migration.policy.predict=migration.policy.rebalance=true;
+        migration.policy.forceStaging=staged;
+        migration.step(devices,translate(-1.07),true);
+        migration.step(devices,translate(1.05),true);
+        check(devices.size()==1 || migration.changes.comparisonBytes,"no migration in report");
+    }
 }
 
 } // namespace

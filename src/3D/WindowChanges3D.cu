@@ -81,7 +81,8 @@ OcTreeDeviceView slice(PartitionView3D v,RootRange3D start,RootRange3D last) {
 
 void compareWindow(const MultiGpuIbm3D& before,const MultiGpuIbm3D& after,
                    std::span<const MortonCode> codes,RootIndex& prior,RootIndex& current,
-                   bool staged,const ForRanks& run,WindowChanges3D& changes) {
+                   bool staged,std::span<PeerBuffers* const> buffers,const ForRanks& run,
+                   WindowChanges3D& changes) {
     auto& rows=changes.roots;
     rows.resize(codes.size());
     locateRanges(before,codes,prior,run);
@@ -112,7 +113,7 @@ void compareWindow(const MultiGpuIbm3D& before,const MultiGpuIbm3D& after,
                 auto copy=[&](auto& buffer,auto& input) {
                     const auto bytes=old.count*sizeof(*input);
                     buffer.resizeDiscard(old.count);
-                    transfer(buffer.data(),to,input,from,bytes,peer,staging);
+                    transfer(buffer.data(),to,input,from,bytes,peer,staging,buffers[r]);
                     traffic[r].bytes+=bytes;
                     input=buffer.data();
                 };

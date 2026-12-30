@@ -4,6 +4,8 @@
 
 namespace octree::partition {
 
+class PeerBuffers;
+
 struct RootIndex {
     std::vector<unsigned> cuts; // after migration
     std::vector<RootRange3D> ranges; // only when a report is requested
@@ -13,6 +15,7 @@ struct RootIndex {
 // can differ. The caller holds both layouts alive until this returns.
 void compareWindow(const MultiGpuIbm3D& before,const MultiGpuIbm3D& after,
                    std::span<const MortonCode> codes,RootIndex& old,RootIndex& current,
-                   bool staged,const ForRanks& run,WindowChanges3D& changes);
+                   bool staged,std::span<PeerBuffers* const> buffers,const ForRanks& run,
+                   WindowChanges3D& changes);
 
 } // namespace octree::partition

@@ -3,6 +3,7 @@
 #include "FacePatches3D.hpp"
 #include "BackgroundQuality.hpp"
 #include "RootSpacing.hpp"
+#include "../src/3D/PartitionTransfer.hpp"
 #include <cmath>
 #include <iostream>
 #include <set>
@@ -15,6 +16,29 @@
 namespace {
 using namespace octree;
 void require(bool ok,const char* reason) {if (!ok) throw std::runtime_error(reason);}
+
+void peerPackets(int from) {
+    if (!partition::peerCapable(0,from,false)) return;
+    std::vector<unsigned char> bytes((2u<<20)+19);
+    for (unsigned i=0;i<bytes.size();++i) bytes[i]=static_cast<unsigned char>(i*37+(i>>20));
+    gpu::check(cudaSetDevice(from),"bind sender");
+    gpu::DeviceArray<unsigned char> source;
+    source.upload(bytes);
+    gpu::check(cudaStreamSynchronize(nullptr),"finish packet input");
+    gpu::check(cudaSetDevice(0),"bind receiver");
+    {
+        partition::PeerBuffers scratch;
+        gpu::DeviceArray<unsigned char> target(bytes.size());
+        // Odd alignment, two full packets plus a tail, then immediate reuse.
+        scratch.copy(target.data()+1,0,source.data()+1,from,bytes.size()-1);
+        scratch.copy(target.data(),0,source.data(),from,1);
+        require(target.download()==bytes,"corrupt chunked peer copy");
+    }
+    gpu::check(cudaSetDevice(from),"release packet input");
+    source.reset();
+    gpu::check(cudaSetDevice(0),"restore test device");
+    std::cout<<"chunked peer transfer passed\n";
+}
 
 mesh::Geometry box(double dz) {
     mesh::Geometry g;
@@ -343,6 +367,7 @@ int main(int argc,char** argv) {
             std::cout<<"scale comparison passed\n";
             return 0;
         }
+        peerPackets(devices.back());
         for (unsigned axes=0;axes<8;++axes) {
             verify(devices,PeriodicAxes(axes),false,0.,false);
             verify(devices,PeriodicAxes(axes),true,-.41,false);
