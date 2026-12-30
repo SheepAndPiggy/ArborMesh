@@ -41,7 +41,7 @@ void locateRanges(const MultiGpuIbm3D& mesh,std::span<const MortonCode> roots,
     index.ranges=std::move(ranges);
 }
 
-struct Counts {unsigned born,lost,labels,topologyFaces,labelFaces;};
+struct Counts {unsigned unmatched,labels,topologyFaces,labelFaces;};
 
 __device__ unsigned touched(const GridGeometry& g,MortonCode code,Level level) {
     unsigned u[3],bits=0;
@@ -54,23 +54,24 @@ __device__ unsigned touched(const GridGeometry& g,MortonCode code,Level level) {
     return bits;
 }
 
-__global__ void markChanges(OcTreeDeviceView src,OcTreeDeviceView dst,bool forward,
+__global__ void markChanges(OcTreeDeviceView src,OcTreeDeviceView dst,
                             const MortonCode* roots,unsigned n,Counts* counts) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=src.count) return;
     const auto key=src.codes[i];
     const auto j=i<dst.count && dst.codes[i]==key ? i : findLeaf(dst.codes,dst.count,key);
     const bool same=dst.codes[j]==key && dst.levels[j]==src.levels[i];
-    if (same && (!forward || (src.flags[i]==dst.flags[j] && src.zones[i]==dst.zones[j]))) return;
+    if (same && src.flags[i]==dst.flags[j] && src.zones[i]==dst.zones[j]) return;
     auto& row=counts[findLeaf(roots,n,key)];
     const unsigned sides=touched(src.grid,key,src.levels[i]);
-    if (!same) {
-        atomicAdd(forward ? &row.lost : &row.born,1u);
-        if (sides) atomicOr(&row.topologyFaces,sides);
-    } else {
-        atomicAdd(&row.labels,1u);
-        if (sides) atomicOr(&row.labelFaces,sides);
-    }
+    auto* counter=same ? &row.labels : &row.unmatched;
+#if __CUDA_ARCH__ >= 700
+    const unsigned group=__match_any_sync(__activemask(),reinterpret_cast<std::uintptr_t>(counter));
+    if (int(threadIdx.x&31)==__ffs(group)-1) atomicAdd(counter,unsigned(__popc(group)));
+#else
+    atomicAdd(counter,1u);
+#endif
+    if (sides) atomicOr(same ? &row.labelFaces : &row.topologyFaces,sides);
 }
 
 OcTreeDeviceView slice(PartitionView3D v,RootRange3D start,RootRange3D last) {
@@ -126,17 +127,24 @@ void compareWindow(const MultiGpuIbm3D& before,const MultiGpuIbm3D& after,
             keys.upload(codes.data()+i,end-i);
             gpu::DeviceArray<Counts> marks(end-i);
             marks.fillBytes(0);
-            markChanges<<<blocks(old.count),threads>>>(old,now,true,keys.data(),end-i,marks.data());
-            check(cudaGetLastError(),"mark old root changes");
-            markChanges<<<blocks(now.count),threads>>>(now,old,false,keys.data(),end-i,marks.data());
-            check(cudaGetLastError(),"mark new root changes");
+            // Both layouts tile the same complete roots. After excluding
+            // common (code,level) pairs, the unmatched cells cover the
+            // same volume and touch the same root faces on either side.
+            const bool forward=old.count<=now.count;
+            const auto src=forward ? old : now;
+            const auto dst=forward ? now : old;
+            markChanges<<<blocks(src.count),threads>>>(src,dst,keys.data(),end-i,marks.data());
+            check(cudaGetLastError(),"mark root changes");
             traffic[r].leaves+=std::uint64_t(old.count)+now.count;
             const auto result=marks.download();
             for (unsigned k=i;k<end;++k) {
                 const auto& m=result[k-i];
                 auto& row=rows[k];
-                row.added=m.born;
-                row.removed=m.lost;
+                const auto kept=(forward ? row.before : row.after).count-m.unmatched;
+                if (kept>row.before.count || kept>row.after.count || m.labels>kept)
+                    throw std::logic_error("invalid common leaf count");
+                row.added=row.after.count-kept;
+                row.removed=row.before.count-kept;
                 row.relabeled=m.labels;
                 row.topologyFaces=m.topologyFaces;
                 row.labelFaces=m.labelFaces;

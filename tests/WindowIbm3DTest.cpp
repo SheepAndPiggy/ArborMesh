@@ -514,6 +514,28 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
     tiny.step(devices,wall,true,false,true,false);
     tiny.step(devices,inCell,true);
     check(!tiny.changes.roots.empty(),"report did not resume after an untracked frame");
+
+    // Reflect a small box within one root. Counts alone cannot certify
+    // reuse. Then contract and expand to reverse the smaller input.
+    Test symmetric;
+    symmetric.window={{1,1,1},{7,7,7}};
+    auto place=[&](double x,double scale) {
+        auto box=small;
+        for (auto& p:box.positions) p={x+scale*p.x,.5+scale*p.y,.5+scale*p.z};
+        return box;
+    };
+    symmetric.step(devices,place(.3,.4),true);
+    symmetric.step(devices,place(.7,.4),true);
+    const auto& diff=symmetric.changes.roots;
+    check(std::any_of(diff.begin(),diff.end(),[](const auto& row) {
+        return row.before.count==row.after.count && row.added && row.added==row.removed;
+    }),"equal counts hid changed Morton keys");
+    const auto size=symmetric.previous.codes.size();
+    symmetric.step(devices,place(.7,.1),true);
+    check(symmetric.previous.codes.size()<size,"missing contraction");
+    symmetric.step(devices,place(.7,.4),true);
+    check(symmetric.previous.codes.size()==size,"missing expansion");
+
     t.step(devices,wall,true,true);
     auto invalid=wall;
     invalid.triangles.front().v0=12;
