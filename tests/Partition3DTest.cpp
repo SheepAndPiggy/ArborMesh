@@ -1,5 +1,6 @@
 #include "../src/3D/PartitionOps.hpp"
 #include "../src/3D/SplitClosure.hpp"
+#include "../src/3D/WindowSeam.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -55,6 +56,60 @@ struct DSU {
         parent[std::max(a,b)]=std::min(a,b);
     }
 };
+
+// The central root is the active region. Its six faces are conforming
+// while all twelve edge neighbors can independently be a level coarser.
+void windowInterface() {
+    GridGeometry g;
+    g.unitLevel=4;
+    for (int a=0;a<3;++a) {
+        g.rootCount[a]=3;
+        g.unitCount[a]=24;
+    }
+    const RootWindow3D w{{1,1,1},{2,2,2}};
+    auto inside=divide(g,1,&w),outside=divide(g,1,&w,true);
+    WindowSeam seam;
+    seam.outside=outside.ranges;
+    seam.frozen.resize(1);
+    auto& shell=seam.frozen[0].leaves;
+    for (auto code:outside.codes) {
+        unsigned x,y,z;
+        morton::decode(code,x,y,z);
+        const bool face=(x==8)+(y==8)+(z==8)==2;
+        if (!face) shell.push_back({code,unsigned(shell.size()),1,0,mesh::FLUID_ZONE});
+        else for (unsigned j=0;j<8;++j)
+            shell.push_back({childCode(g,code,1,j),unsigned(shell.size()),2,0,mesh::FLUID_ZONE});
+    }
+    std::vector<Border> edge(1);
+    for (unsigned j=0;j<8;++j) {
+        edge[0].leaves.push_back({childCode(g,inside.codes[0],1,j),j,2,0,0});
+        edge[0].labels.push_back(13);
+    }
+    auto join=[&] {
+        std::vector<Border> ranks(1);
+        auto blocked=seam.connect(g,inside.ranges,edge,ranks);
+        const auto result=stitch(g,inside.ranges,ranks);
+        WindowSeam::verify(blocked,result);
+        return result[0].fluidLabels;
+    };
+    auto invalid=[&] {
+        try {join();}
+        catch (const WindowInvalidated&) {return true;}
+        return false;
+    };
+    check(join()==std::vector<unsigned>{13} && seam.rows[0][0].size()==24,"open window contact");
+    edge[0].leaves.front().flags=LeafSurface;
+    check(invalid(),"missing CUT edge split was accepted");
+    edge[0].leaves.front().flags=0;
+    for (auto& leaf:shell) leaf.zone=mesh::GEOM_ZONE;
+    check(join().empty(),"unseeded exterior supplied fluid");
+    for (auto& leaf:shell) if (leaf.level==2) {
+        unsigned x,y,z;
+        morton::decode(leaf.code,x,y,z);
+        if (x==4 && y==8 && z==8) leaf.zone=mesh::FLUID_ZONE;
+    }
+    check(invalid(),"new connection to unseeded exterior was missed");
+}
 
 std::vector<Forest> bottomUp(const GridGeometry& g,const Roots& roots,const std::vector<Forest>& trees,
                              Level limit) {
@@ -382,6 +437,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
 int main() {
     try {
         unsigned cases=0;
+        windowInterface();
         for (unsigned axes=0;axes<8;++axes) for (Level limit:{8,9,19}) deep(axes,limit);
         std::cout<<"24 deep closure comparisons passed\n";
         const RootWindow3D window{{1,1,1},{3,3,3}};

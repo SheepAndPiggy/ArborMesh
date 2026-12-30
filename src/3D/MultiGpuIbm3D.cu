@@ -5,6 +5,7 @@
 #include "PartitionOps.hpp"
 #include "PartitionTransfer.hpp"
 #include "WindowChanges3D.cuh"
+#include "WindowSeam.hpp"
 #include "SplitClosure.hpp"
 #include "FieldRefinement.cuh"
 #include <thrust/scan.h>
@@ -102,10 +103,27 @@ __global__ void fieldLimits(feature::SizeFieldView field,const unsigned* input,
 }
 // Keep the geometric predicate in its own kernel. Only word counts go
 // through a scan. Each warp writes one mask even in the final partial word.
+__device__ bool touchesWindow(OcTreeDeviceView t,Region region,unsigned i) {
+    unsigned u[3],lo[3],hi[3];
+    morton::decode(t.codes[i],u[0],u[1],u[2]);
+    morton::decode(region.lo,lo[0],lo[1],lo[2]);
+    morton::decode(region.hi,hi[0],hi[1],hi[2]);
+    const auto h=cellUnits(t.grid,t.levels[i]);
+    bool touches=false;
+    for (int a=0;a<3;++a) {
+        if (u[a]>hi[a]+1 || u[a]+h<lo[a]) return false;
+        touches|=region.exterior ? u[a]+h==lo[a] || u[a]==hi[a]+1 :
+                                 u[a]==lo[a] || u[a]+h==hi[a]+1;
+    }
+    return touches;
+}
+
+template<bool window>
 __global__ void selectBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,
                                unsigned n,unsigned* masks,unsigned* counts) {
     const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
-    const bool selected=k<n && exportLeaf(t,range,input ? input[k].local : k,!input);
+    const bool selected=k<n && (window ? touchesWindow(t,range.region,k) :
+        exportLeaf(t,range,input ? input[k].local : k,!input));
     const auto mask=__ballot_sync(0xffffffffu,selected);
     if (!(k&31) && k<n) {
         masks[k/32]=mask;
@@ -122,16 +140,18 @@ __global__ void scatterBoundary(OcTreeDeviceView t,const HaloLeaf3D* input,unsig
     if (!(mask&bit)) return;
     const auto i=(word ? prefix[word-1] : 0)+__popc(mask&(bit-1));
     if (input) out[i]=input[k];
-    else out[i]={t.codes[k],k,t.levels[k],std::uint8_t(t.flags[k]&LeafSurface),0};
+    else out[i]={t.codes[k],k,t.levels[k],std::uint8_t(t.flags[k]&LeafSurface),
+                 std::uint8_t(t.zones ? t.zones[k] : 0)};
 }
 
+template<bool window=false>
 void compactBoundary(OcTreeDeviceView t,Range range,const HaloLeaf3D* input,unsigned n,
                      gpu::DeviceArray<unsigned>& scratch,gpu::DeviceArray<HaloLeaf3D>& out) {
     const auto words=(n-1)/32+1;
     scratch.resizeDiscard(2ull*words);
     auto* masks=scratch.data();
     auto* prefix=masks+words;
-    selectBoundary<<<blocks(n),threads>>>(t,range,input,n,masks,prefix);
+    selectBoundary<window><<<blocks(n),threads>>>(t,range,input,n,masks,prefix);
     check(cudaGetLastError(),"select partition boundary");
     thrust::inclusive_scan(thrust::device,prefix,prefix+words,prefix);
     unsigned count;
@@ -184,11 +204,16 @@ __global__ void gatherLabels(const unsigned* labels,const HaloLeaf3D* border,uns
     if (k<n) out[k]=labels[border[k].local];
 }
 
-__global__ void gatherShell(OcTreeDeviceView t,Range rank,HaloLeaf3D* shell,unsigned n) {
+__global__ void gatherShell(OcTreeDeviceView t,Range rank,HaloLeaf3D* shell,unsigned n,unsigned* counts) {
     const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
     if (k>=n) return;
     const auto i=locate(t,rank,shell[k].code);
     if (i>=t.count || t.codes[i]!=shell[k].code) return;
+    if (counts) {
+        shell[k].local=i;
+        counts[k]=locate(t,rank,lastDescendant(t.grid,t.codes[i],kBaseLevel))-i+1;
+        return;
+    }
     const auto level=t.levels[i];
     // One L1 leaf or exactly eight L2 siblings. An invalid row stays
     // at level zero so the caller cannot reuse an unverified boundary.
@@ -948,6 +973,28 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     for (unsigned r=0;r<ranks;++r) s.offsets[r+1]=s.offsets[r]+s.parts[r]->tree.leafCount();
     stats.classifiedLeaves=s.offsets.back();
     std::vector<partition::Border> borders(ranks);
+    auto* seam=region ? region->seam : nullptr;
+    std::vector<partition::Border> edge;
+    if (seam) {
+        if (region->exterior) {
+            seam->outside=plan.ranges;
+            seam->frozen.resize(ranks);
+            region->rootCounts.resize(ranks);
+        } else edge.resize(ranks);
+    }
+    auto capture=[&](unsigned r,Part& p,partition::Border& b,const unsigned* labels) {
+        const auto t=p.tree.deviceView();
+        compactBoundary<true>(t,plan.ranges[r],nullptr,t.count,p.bits,p.border);
+        if (labels && !p.border.empty()) {
+            gpu::DeviceArray<unsigned> gathered(p.border.size());
+            gatherLabels<<<blocks(p.border.size()),threads>>>(labels,p.border.data(),p.border.size(),gathered.data());
+            check(cudaGetLastError(),"gather window labels");
+            b.labels=gathered.download();
+        }
+        b.leaves=p.border.download();
+        p.border.reset();
+        p.bits.reset();
+    };
     s.run(stats.adjacency,[&](unsigned r,Part& p) {
         p.to.clear();
         p.sizing.reset();
@@ -973,6 +1020,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             b.leaves=p.border.download();
             p.border.reset();
         }
+        if (!edge.empty()) capture(r,p,edge[r],labels);
         for (auto seed:points[r]) {
             const auto i=p.tree.locateSeed(seed);
             std::uint8_t flags;
@@ -989,8 +1037,11 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         }
     });
     const auto reconcile=Clock::now();
+    partition::WindowSeam::Blocked blocked;
+    if (!edge.empty()) blocked=seam->connect(g,plan.ranges,edge,borders);
     const auto result=partition::stitch(g,plan.ranges,borders,
                                         [&](auto task){s.workers->run(std::move(task));});
+    if (!edge.empty()) partition::WindowSeam::verify(blocked,result);
     for (unsigned r=0;r<ranks;++r) {
         stats.hostInterfaceBytes+=borders[r].leaves.size()*(sizeof(HaloLeaf3D)+sizeof(unsigned))+
             result[r].ghosts.size()*sizeof(HaloLeaf3D)+s.offsets.size()*sizeof(std::uint64_t)+
@@ -998,7 +1049,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     }
     stats.merge=std::chrono::duration<double>(Clock::now()-reconcile).count();
     stats.classification+=stats.merge;
-    if (region && region->window) partition::selectShell(g,plan,*region);
+    if (region && region->window && (!seam || region->exterior)) partition::selectShell(g,plan,*region);
     s.run(stats.classification,[&](unsigned r,Part& p) {
         p.ghosts.upload(result[r].ghosts);
         p.offsets.upload(s.offsets);
@@ -1012,18 +1063,33 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         check(cudaGetLastError(),"classify partition");
         t.zonesValid_=true;
         t.labels_.reset();
-        if (region && region->window && !region->shell[r].empty()) {
+        if (seam && region->exterior) capture(r,p,seam->frozen[r],nullptr);
+        if (region && !region->shell.empty() && !region->shell[r].empty()) {
             auto& rows=region->shell[r];
             p.border.upload(rows);
-            gatherShell<<<blocks(rows.size()),threads>>>(t.deviceView(),plan.ranges[r],p.border.data(),rows.size());
+            if (seam) {
+                p.bits.resizeDiscard(rows.size());
+                p.bits.fillBytes(0);
+            }
+            gatherShell<<<blocks(rows.size()),threads>>>(t.deviceView(),plan.ranges[r],p.border.data(),rows.size(),
+                                                         seam ? p.bits.data() : nullptr);
             check(cudaGetLastError(),"inspect window guard layer");
             rows=p.border.download();
+            if (seam) {
+                region->rootCounts[r]=p.bits.download();
+                p.bits.reset();
+            }
             p.border.reset();
         }
         if (p.workspace) stats.workspace[r]=p.workspace->finish();
     });
     if (region) for (const auto& rows:region->shell)
         stats.hostInterfaceBytes+=2*rows.size()*sizeof(HaloLeaf3D);
+    if (seam) for (unsigned r=0;r<ranks;++r) {
+        const auto& b=region->exterior ? seam->frozen[r] : edge[r];
+        stats.hostInterfaceBytes+=b.leaves.size()*sizeof(HaloLeaf3D)+b.labels.size()*sizeof(unsigned);
+        if (region->exterior) stats.hostInterfaceBytes+=region->rootCounts[r].size()*sizeof(unsigned);
+    }
     if (!s.history) s.workers.reset();
     else if (region && region->window) s.history->published.cuts=std::move(plan.first);
     stats.total=std::chrono::duration<double>(Clock::now()-start).count();

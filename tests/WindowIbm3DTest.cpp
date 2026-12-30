@@ -124,7 +124,7 @@ void checkReport(const WindowChanges3D& report,const GridGeometry& grid,const me
     check(pos==report.roots.size(),"spurious modified roots");
 }
 
-void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHostData& data,bool allFaces,
+unsigned compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHostData& data,bool allFaces,
              SpanMap& spans) {
     const unsigned n=mesh.region(0).rankCount();
     const auto count=data.codes.size();
@@ -167,7 +167,7 @@ void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHos
 
     using Key=std::tuple<unsigned,unsigned,unsigned,unsigned,bool>;
     std::set<Key> actual;
-    unsigned seam=0,hanging=0;
+    unsigned seam=0,hanging=0,cutPairs=0;
     for (unsigned p=0;p<ranks.size();++p) {
         const auto w=p/n,r=p%n;
         const auto& a=ranks[p];
@@ -197,6 +197,7 @@ void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHos
             if (f.owner) {
                 check(actual.emplace(a.global.at(f.local),b.global.at(f.remote),f.direction,f.quadrant,false).second,
                       "duplicate window face");
+                cutPairs+=((data.flags[a.global[f.local]]|data.flags[b.global[f.remote]])&LeafSurface)!=0;
                 ++seam;
                 hanging+=f.quadrant<4;
             }
@@ -218,7 +219,8 @@ void compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTreeHos
         }
         check(actual.empty(),"extra interface");
     }
-    std::cout<<" seam="<<seam<<" hanging="<<hanging<<" checked_faces="<<allFaces;
+    std::cout<<" seam="<<seam<<" hanging="<<hanging<<" cut_pairs="<<cutPairs<<" checked_faces="<<allFaces;
+    return cutPairs;
 }
 
 mesh::Geometry combine(mesh::Geometry wall,const mesh::Geometry& other) {
@@ -269,6 +271,7 @@ struct Test {
     mesh::Geometry priorWall;
     WindowChanges3D changes;
     bool sparse=false;
+    unsigned cutPairs=0;
 
     void step(const std::vector<int>& devices,const mesh::Geometry& wall,bool local,bool hold=false,
               bool faces=true,bool report=true) {
@@ -325,7 +328,7 @@ struct Test {
         tree.classifyZonesFromSeeds(seeds);
         auto current=tree.download();
         SpanMap nextSpans;
-        compare(*mesh,tree,current,faces,nextSpans);
+        cutPairs=compare(*mesh,tree,current,faces,nextSpans);
         if (report && stats.frame>1) {
             check(changes.from+1==stats.frame && changes.to==stats.frame &&
                   changes.full==(!local && !hold),"invalid report generation");
@@ -349,6 +352,94 @@ struct Test {
         priorWall=wall;
     }
 };
+
+void tail(const std::vector<int>& devices,const std::filesystem::path& dir,int length,Level level) {
+    const auto folder=dir/std::to_string(length);
+    const auto body=mesh::SurfaceMesh((folder/"body.vtu").string()).geometry();
+    const mesh::Geometry* bodies[]={&body};
+    motion_io::VertexSequence motion(folder/"motion.txt",bodies);
+    Test t;
+    t.domain={{-double(length)-4,-4,-4},{6,4,4}};
+    t.seeds={{3.4,3.4,-3.4}};
+    t.level=level;
+    t.policy.predict=true;
+    MotionBounds3D bounds;
+    auto posed=body;
+    for (unsigned i=0;i<=8;++i) {
+        posed.positions=motion.read(i,0,body);
+        bounds.include(body,posed);
+    }
+    t.window=bounds.select(OcTreeData::describeGrid(t.domain,t.spacing,false,t.axes),level,t.policy);
+    for (unsigned i=0;i<=8;++i) {
+        posed.positions=motion.read(i,0,body);
+        t.sparse=i%2;
+        t.step(devices,posed,true,false,level<=7 || i==2);
+        check(t.cutPairs>0,"tail fixture did not cross the window");
+        if (i) check(t.changes.movedTriangles.size()>0 && t.mesh->stats().classifiedLeaves<t.previous.codes.size(),
+                     "no incremental work on a connected body");
+    }
+    if (level>7) return;
+    // Moving the far end of the body must invalidate the frozen exterior.
+    posed.positions[0].z+=.02;
+    t.step(devices,posed,false);
+    if (length==4) {
+        // The same crossing is not certified for intermediate size-field CUTs.
+        Test sized;
+        sized.domain=t.domain;
+        sized.seeds=t.seeds;
+        sized.level=level;
+        sized.window=t.window;
+        sized.policy.sizing.emplace();
+        sized.policy.sizing->gradation=2.5;
+        sized.policy.sizing->stableContacts=true;
+        sized.step(devices,body,false);
+        posed.positions=motion.read(1,0,body);
+        sized.step(devices,posed,false);
+    }
+}
+
+// The wall crosses the window. Only the small lid moves. Opening it
+// connects the right-hand exterior to the seed on the left.
+void gate(const std::vector<int>& devices) {
+    Test t;
+    t.domain={{-4,-4,-4},{4,4,4}};
+    t.level=4;
+    t.axes=PeriodicAxes::Y|PeriodicAxes::Z;
+    t.sparse=true;
+    mesh::Geometry wall;
+    auto panel=[&](double a,double b,double c,double d) {
+        const auto k=unsigned(wall.positions.size());
+        wall.positions.insert(wall.positions.end(),{{.17,a,c},{.17,b,c},{.17,b,d},{.17,a,d}});
+        wall.triangles.push_back({k,k+1,k+2});
+        wall.triangles.push_back({k,k+2,k+3});
+    };
+    panel(-3.999,-.5,-3.999,3.999);
+    panel(.5,3.999,-3.999,3.999);
+    panel(-.5,.5,-3.999,-.5);
+    panel(-.5,.5,.5,3.999);
+    const auto hinge=wall.positions.size();
+    panel(-.5,.5,-.5,.5);
+    auto rightZone=[&] {
+        const auto grid=t.mesh->region(0).view(0).grid;
+        for (std::size_t i=0;i<t.previous.codes.size();++i) {
+            const auto box=cellBox(grid,t.previous.codes[i],t.previous.levels[i]);
+            if (box.lo[0]>=3.) return t.previous.zones[i];
+        }
+        throw std::logic_error("missing far-side probe");
+    };
+    t.step(devices,wall,true);
+    check(t.cutPairs && rightZone()==mesh::GEOM_ZONE,"closed lid leaked through the wall");
+    auto open=wall;
+    for (auto i=hinge;i<open.positions.size();++i) {
+        auto& p=open.positions[i];
+        p.x+=.5-p.y;
+        p.y=.5;
+    }
+    t.step(devices,open,false);
+    check(rightZone()==mesh::FLUID_ZONE && t.changes.full,"stale exterior after opening");
+    t.step(devices,wall,false);
+    check(rightZone()==mesh::GEOM_ZONE,"stale exterior after closing");
+}
 
 void run(const std::vector<int>& devices,const std::filesystem::path& dir,const std::string& scale,
          Level level,bool featureSize) {
@@ -374,6 +465,7 @@ void run(const std::vector<int>& devices,const std::filesystem::path& dir,const 
                      (featureSize ? far.triangles.size() : 0),"unexpected LBVH input");
     }
     if (level) return;
+    gate(devices);
     auto wall=combine(small,far);
     Test reversed;
     reversed.sparse=true;
@@ -570,8 +662,9 @@ int main(int argc,char** argv) {
             std::cout<<"CPU trajectory bounds passed\n";
             return 0;
         }
-        check(argc>=2 && argc<=5 && (argc!=5 || std::string_view(argv[4])=="--feature-size"),
-              "usage: window_ibm_test input-directory [scale [level [--feature-size]]]");
+        const bool connected=argc==5 && std::string_view(argv[4])=="--tail";
+        check(argc>=2 && argc<=5 && (argc!=5 || connected || std::string_view(argv[4])=="--feature-size"),
+              "usage: window_ibm_test input-directory [scale [level [--feature-size|--tail]]]");
         int n;
         gpu::check(cudaGetDeviceCount(&n),"enumerate devices");
         check(n>0,"select idle GPUs with CUDA_VISIBLE_DEVICES");
@@ -579,7 +672,8 @@ int main(int argc,char** argv) {
         std::iota(devices.rbegin(),devices.rend(),0);
         const auto level=argc>=4 ? std::stoi(argv[3]) : 9;
         check(level>=5 && level<=12,"test level must be in [5,12]");
-        run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0,argc==5);
+        if (connected) tail(devices,argv[1],std::stoi(argv[2]),level);
+        else run(devices,argv[1],argc>=3 ? argv[2] : "1m",argc>=3 ? level : 0,argc==5);
         std::cout<<"window checks passed on "<<n<<" devices\n";
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

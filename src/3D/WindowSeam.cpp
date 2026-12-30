@@ -1,0 +1,96 @@
+#include "WindowSeam.hpp"
+#include "OctreeNeighbors.cuh"
+#include <algorithm>
+
+namespace octree::partition {
+namespace {
+struct Side {
+    std::span<const Range> ranges;
+    std::span<const Border> border;
+
+    std::pair<unsigned,unsigned> find(const GridGeometry& g,MortonCode p) const {
+        const auto r=owner(ranges,p);
+        const auto& leaves=border[r].leaves;
+        auto it=std::upper_bound(leaves.begin(),leaves.end(),p,
+            [](MortonCode key,const HaloLeaf3D& x){return key<x.code;});
+        if (it==leaves.begin()) throw WindowInvalidated{};
+        --it;
+        if (p>lastDescendant(g,it->code,it->level)) throw WindowInvalidated{};
+        return {r,unsigned(it-leaves.begin())};
+    }
+};
+
+void checkEdges(const GridGeometry& g,const Side& from,const Side& other) {
+    for (const auto& rank:from.border) for (const auto& x:rank.leaves) {
+        if (!(x.flags&LeafSurface) || x.level==kBaseLevel) continue;
+        unsigned u[3];
+        morton::decode(x.code,u[0],u[1],u[2]);
+        for (unsigned a=0;a<3;++a) {
+            const auto p=edgeProbe(g,u,cellUnits(g,x.level),a);
+            if (p==UINT64_MAX || from.ranges.front().region.contains(p)) continue;
+            const auto [r,i]=other.find(g,p);
+            const auto& y=other.border[r].leaves[i];
+            if (y.level<x.level && !(y.flags&LeafSurface)) throw WindowInvalidated{};
+        }
+    }
+}
+} // namespace
+
+WindowSeam::Blocked WindowSeam::connect(const GridGeometry& g,std::span<const Range> inside,
+                                       std::span<const Border> edge,std::span<Border> ranks) {
+    const Side outer{outside,frozen},inner{inside,edge};
+    checkEdges(g,outer,inner);
+    checkEdges(g,inner,outer);
+    rows.assign(ranks.size(),{});
+    Blocked blocked(ranks.size());
+    const auto mask=unitsPerRoot(g)-1;
+    for (unsigned r=0;r<edge.size();++r) {
+        auto& local=rows[r][1];
+        for (unsigned i=0;i<edge[r].leaves.size();++i) {
+            const auto& x=edge[r].leaves[i];
+            const auto h=cellUnits(g,x.level);
+            unsigned u[3];
+            morton::decode(x.code,u[0],u[1],u[2]);
+            for (unsigned d=0;d<6;++d) {
+                if ((u[d/2]+(d&1 ? h : 0))&mask) continue;
+                const auto p=probe(g,u,h,d);
+                if (p==UINT64_MAX || inside[r].region.contains(p)) continue;
+                const auto [peer,j]=outer.find(g,p);
+                const int delta=int(frozen[peer].leaves[j].level)-x.level;
+                if (delta< -1 || delta>1) throw WindowInvalidated{};
+                const unsigned count=delta>0 ? 4 : 1;
+                const bool owned=delta>0 || (!delta && (d&1));
+                auto& remote=rows[peer][0];
+                if (local.size()>UINT32_MAX-count || remote.size()>UINT32_MAX-count)
+                    throw std::length_error("too many window faces");
+                for (unsigned q=0;q<count;++q) {
+                    const auto k=q ? outer.find(g,probe(g,u,h,d,q)).second : j;
+                    const auto& y=frozen[peer].leaves[k];
+                    if (int(y.level)-x.level!=delta ||
+                        (delta<0 && (x.flags&LeafSurface) && !(y.flags&LeafSurface)) ||
+                        (delta>0 && (y.flags&LeafSurface) && !(x.flags&LeafSurface)))
+                        throw WindowInvalidated{};
+                    const auto part=std::uint8_t(!delta ? 4 : delta>0 ? q : faceQuadrant(u,h,d/2));
+                    const auto a=unsigned(local.size()),b=unsigned(remote.size());
+                    local.push_back({x.local,peer,y.local,b,std::uint8_t(d),part,owned});
+                    remote.push_back({y.local,r,x.local,a,std::uint8_t(d^1),part,!owned});
+                    if ((x.flags|y.flags)&LeafSurface) continue;
+                    auto& labels=y.zone==mesh::FLUID_ZONE ? ranks[r].seeds : blocked[r];
+                    labels.push_back(edge[r].labels[i]);
+                }
+            }
+        }
+    }
+    return blocked;
+}
+
+void WindowSeam::verify(const Blocked& blocked,std::span<const Stitch> result) {
+    // If a newly reachable component opens into a frozen unseeded
+    // component, a path can change exterior labels. Rebuild globally.
+    for (unsigned r=0;r<blocked.size();++r) {
+        const auto& fluid=result[r].fluidLabels;
+        for (auto label:blocked[r])
+            if (std::binary_search(fluid.begin(),fluid.end(),label)) throw WindowInvalidated{};
+    }
+}
+} // namespace octree::partition

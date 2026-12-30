@@ -1,6 +1,7 @@
 #include "WindowIbm3D.hpp"
 #include "OctreeNeighbors.cuh"
 #include "PartitionOps.hpp"
+#include "WindowSeam.hpp"
 #include <algorithm>
 #include <chrono>
 #include <map>
@@ -19,20 +20,23 @@ struct LocalSurface {
     std::vector<unsigned> inputFaces;
     std::vector<mesh::Triangle> triangles;
 
-    void select(const mesh::Geometry& wall,const surface::BoxD& box) {
+    bool select(const mesh::Geometry& wall,const surface::BoxD& box) {
+        bool crossing=false;
         std::vector<unsigned> remap(wall.positions.size(),UINT32_MAX);
         std::vector<unsigned> kept;
         for (std::size_t i=0;i<wall.triangles.size();++i) {
             const auto t=wall.triangles[i];
-            const auto a=wall.positions[t.v0],b=wall.positions[t.v1],c=wall.positions[t.v2];
+            const auto a=wall.positions.at(t.v0),b=wall.positions.at(t.v1),c=wall.positions.at(t.v2);
             auto outside=[&](double x,double y,double z,int d) {
                 return std::max({x,y,z})<box.lo[d] || std::min({x,y,z})>box.hi[d];
             };
             if (outside(a.x,b.x,c.x,0) || outside(a.y,b.y,c.y,1) || outside(a.z,b.z,c.z,2)) continue;
+            for (auto p:{a,b,c}) crossing|=p.x<=box.lo[0] || p.x>=box.hi[0] ||
+                p.y<=box.lo[1] || p.y>=box.hi[1] || p.z<=box.lo[2] || p.z>=box.hi[2];
             kept.push_back(unsigned(i));
             remap[t.v0]=remap[t.v1]=remap[t.v2]=0;
         }
-        if (kept.empty() || kept.size()==wall.triangles.size()) return;
+        if (kept.empty() || kept.size()==wall.triangles.size()) return crossing;
         inputFaces=std::move(kept);
         for (std::size_t i=0;i<remap.size();++i) if (!remap[i]) {
             remap[i]=unsigned(vertices.size());
@@ -43,6 +47,7 @@ struct LocalSurface {
             const auto t=wall.triangles[i];
             triangles.push_back({remap[t.v0],remap[t.v1],remap[t.v2]});
         }
+        return crossing;
     }
 
     mesh::Geometry extract(const mesh::Geometry& wall) const {
@@ -84,7 +89,7 @@ struct Links {
     }
 };
 
-struct Address {unsigned rank,local; Level level;};
+struct Address {unsigned rank,local,count;};
 using Shell=std::map<MortonCode,Address>;
 
 // Cover both closed positions of each changed triangle. Separate boxes
@@ -137,7 +142,7 @@ void adjacentRoots(const GridGeometry& g,const Shell& shell,std::vector<RootChan
             if (it!=rows.end() && it->code==key) neighbor=&*it;
             else {
                 const auto& a=shell.at(key);
-                const RootRange3D span{a.rank,a.local,a.level==kBaseLevel ? 1u : 8u};
+                const RootRange3D span{a.rank,a.local,a.count};
                 neighbor=&outer.try_emplace(key,RootChange3D{key,0,span,span}).first->second;
             }
             const auto reverse=1u<<(d^1);
@@ -162,7 +167,7 @@ bool certify(const Subdomain& part,int& zone,Shell* save=nullptr) {
         if (!leaf.level || leaf.level>kBaseLevel+1 || leaf.flags&LeafSurface) return false;
         if (zone<0) zone=leaf.zone;
         if (zone!=leaf.zone) return false;
-        if (save) save->emplace(leaf.code,Address{r,leaf.local,leaf.level});
+        if (save) save->emplace(leaf.code,Address{r,leaf.local,leaf.level==kBaseLevel ? 1u : 8u});
     }
     return zone>=0;
 }
@@ -173,10 +178,10 @@ unsigned incidentChild(Level level,unsigned direction,unsigned q) {
     return ((direction&1)<<axis) | ((q&1)<<(axis==0 ? 1:0)) | ((q>>1)<<(axis==2 ? 1:2));
 }
 
-std::uint64_t link(const GridGeometry& g,const Shell& outer,const Subdomain& inner,Links& links) {
+partition::WindowRows simpleFaces(const GridGeometry& g,const Shell& outer,const Subdomain& inner) {
     const auto h=unitsPerRoot(g);
     const auto& box=*inner.window;
-    std::vector<std::array<std::vector<WindowFace3D>,2>> rows(links.ranks.size());
+    partition::WindowRows rows(inner.shell.size());
     for (unsigned r=0;r<inner.shell.size();++r) for (const auto& leaf:inner.shell[r]) {
         unsigned u[3];
         morton::decode(leaf.code,u[0],u[1],u[2]);
@@ -184,7 +189,8 @@ std::uint64_t link(const GridGeometry& g,const Shell& outer,const Subdomain& inn
             const auto axis=d/2;
             const auto edge=d&1 ? box.end[axis]-1 : box.begin[axis];
             if (u[axis]!=edge*h) continue;
-            const auto [peer,remote,level]=outer.at(partition::probe(g,u,h,d)&~lastDescendant(g,0,kBaseLevel));
+            const auto [peer,remote,size]=outer.at(partition::probe(g,u,h,d)&~lastDescendant(g,0,kBaseLevel));
+            const Level level=size==1 ? kBaseLevel : kBaseLevel+1;
             auto& a=rows[r][1];
             auto& b=rows[peer][0];
             const unsigned count=std::max(level,leaf.level)==kBaseLevel ? 1 : 4;
@@ -201,6 +207,10 @@ std::uint64_t link(const GridGeometry& g,const Shell& outer,const Subdomain& inn
             }
         }
     }
+    return rows;
+}
+
+std::uint64_t uploadLinks(const partition::WindowRows& rows,Links& links) {
     DeviceGuard restore;
     std::uint64_t bytes=0;
     for (unsigned r=0;r<rows.size();++r) {
@@ -293,6 +303,7 @@ struct WindowIbm3D::State {
     LocalSurface subset;
     Mesh background,active;
     Shell shell;
+    std::optional<partition::WindowSeam> seam;
     int zone=-1;
     std::vector<const double4*> fieldLimits;
     surface::BoxD interior{};
@@ -345,11 +356,18 @@ struct WindowIbm3D::State {
             if (contained) return false;
         }
         Subdomain outer{&window,true,{}};
-        auto frozen=build(wall,outer);
-        if (!certify(outer,zone,&shell)) return false;
         // A size constraint can originate outside the spatial window.
         // Keep its complete input, including remote medial contacts.
-        if (!options.sizing) subset.select(wall,interior);
+        if (!options.sizing && subset.select(wall,interior)) outer.seam=&seam.emplace();
+        auto frozen=build(wall,outer);
+        if (seam) {
+            for (unsigned r=0;r<outer.shell.size();++r) for (unsigned i=0;i<outer.shell[r].size();++i) {
+                const auto& cell=outer.shell[r][i];
+                const auto count=outer.rootCounts[r][i];
+                if (!count) return false;
+                shell.emplace(cell.code,Address{r,cell.local,count});
+            }
+        } else if (!certify(outer,zone,&shell)) return false;
         fieldLimits=std::move(outer.limits);
         if (zone==mesh::FLUID_ZONE) {
             const auto center=[&](int a) {return worldCoordinate(grid,a,window.begin[a]*h+h/2);};
@@ -369,13 +387,14 @@ struct WindowIbm3D::State {
     bool advance(const mesh::Geometry& wall,bool first,WindowChanges3D* changes,
                  const mesh::Geometry* localPrevious=nullptr) {
         Subdomain inner{&window,false,{},fieldLimits,interior};
+        if (seam) inner.seam=&*seam;
         Mesh next;
         try {
             if (localPrevious || subset.triangles.empty()) next=build(wall,inner,active.get());
             else next=build(subset.extract(wall),inner,active.get());
         }
         catch (const partition::WindowInvalidated&) {return false;}
-        if (!next->stats().layoutHeld && !certify(inner,zone)) return false;
+        if (!seam && !next->stats().layoutHeld && !certify(inner,zone)) return false;
         if (changes) {
             const auto begin=Clock::now();
             DeviceGuard restore;
@@ -396,7 +415,7 @@ struct WindowIbm3D::State {
         }
         auto pairs=std::make_unique<Links>(devices);
         const auto start=Clock::now();
-        const auto bytes=link(grid,shell,inner,*pairs);
+        const auto bytes=seam ? uploadLinks(seam->rows,*pairs) : uploadLinks(simpleFaces(grid,shell,inner),*pairs);
         stats=next->stats();
         stats.adjacency+=std::chrono::duration<double>(Clock::now()-start).count();
         stats.hostInterfaceBytes+=bytes;
@@ -448,6 +467,7 @@ struct WindowIbm3D::State {
                 active.reset();
                 links.reset();
                 shell.clear();
+                seam.reset();
                 fieldLimits.clear();
                 subset={};
             }

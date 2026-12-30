@@ -40,6 +40,7 @@ Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=
 unsigned owner(std::span<const Range> ranges,MortonCode key);
 
 struct WindowInvalidated {};
+struct WindowSeam;
 struct Subdomain {
     const RootWindow3D* window=nullptr;
     bool exterior=false;
@@ -48,6 +49,8 @@ struct Subdomain {
     // Device pointers into the retained exterior, one per physical rank.
     std::vector<const double4*> limits{};
     surface::BoxD interior{};
+    WindowSeam* seam=nullptr;
+    std::vector<std::vector<unsigned>> rootCounts{};
 };
 void selectShell(const GridGeometry& grid,const Roots& plan,Subdomain& part);
 
