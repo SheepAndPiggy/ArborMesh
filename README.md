@@ -161,7 +161,7 @@ python3 examples/pitch2d.py pitch --steps 32
   --check-background --out pitch/adaptive-sizes
 ```
 
-用 ParaView 打开 `pitch/adaptive-sizes/motion.pvd`，按 `target_size` 显示每帧的单元中心目标边长，按 `level` 查看实际加密。去掉 `--adaptive-motion` 可保持背景编号，固定背景可能需要更多显存。使用 OverSet 时将 `--geometry pitch/wall.xy` 改为 `--overset-block pitch/layers.xy`。目标尺寸取自真实壁面，近壁块跟随刚体运动。每次重跑请更换输出目录。启用自适应运动和尺寸场后，可在 `steps.csv` 查看 `sizing_roots`，它表示本帧参与尺寸加密的根单元数。姿态不变并沿用上帧时为 0。
+用 ParaView 打开 `pitch/adaptive-sizes/motion.pvd`，按 `target_size` 显示每帧的单元中心目标边长，按 `level` 查看实际加密。去掉 `--adaptive-motion` 可保持背景编号，固定背景可能需要更多显存。使用 OverSet 时将 `--geometry pitch/wall.xy` 改为 `--overset-block pitch/layers.xy`。目标尺寸取自真实壁面，近壁块跟随刚体运动。每次重跑请更换输出目录。启用自适应运动和尺寸场后，可在 `steps.csv` 查看 `sizing_roots`，它表示本帧参与尺寸加密的根单元数。姿态不变并沿用上帧时为 0。`bounded` 统计由参考尺寸样点直接确定的非切割单元中心数量，`certified` 统计沿用上帧判定的数量。
 
 可追加 `--export-every 4` 减少写出帧。运动模式的尺寸结果随 VTU 保存，单文件 `--size-field-csv`、中轴输出及局部加密区域只用于静态命令。多条轮廓共用同一刚体姿态。
 

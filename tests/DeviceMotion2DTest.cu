@@ -48,6 +48,51 @@ void checkMetrics() {
     check(errors.download()[0]==0,"cached segment size differs from direct evaluation");
 }
 
+__global__ void checkSamples(SizeFieldView field,motion::Sizing::Samples samples,unsigned* counts) {
+    const unsigned x=threadIdx.x,y=blockIdx.x;
+    const Vec2 point{(int(x)-32)/64.,(int(y)-64)/64.};
+    const auto direct=fieldAt(field,point);
+    constexpr double factor=1+8*DBL_EPSILON;
+    for (int k=0;k<10;++k) {
+        const auto edge=k<7 ? ldexp(field.hMax,-k) :
+            fmin(field.hMax,direct*factor*(1+(k-8)*DBL_EPSILON));
+        double h;
+        if (!samples.decide(point,field.gradient,edge,h)) {
+            atomicAdd(counts+2,1u);
+            continue;
+        }
+        h=fmin(field.hMax,h);
+        const bool split=edge>direct*factor;
+        // An optimistic margin could be wrong several updates later,
+        // even with the correct split at the current pose.
+        if (split!=(edge>h*factor) || (split ? h<direct : h>direct)) atomicAdd(counts+3,1u);
+        atomicAdd(counts+unsigned(split),1u);
+    }
+}
+
+void sampleDecisions(const Geometry& wall) {
+    MotionGrid cfg{{{-4,-4},{4,4}},{.25,.25},{-3,3},8,{{-2,-2},{2,2}},2};
+    quadtree::QuadTreeData roots(cfg.domain,cfg.root);
+    cfg.sizing=SizeFieldOptions{};
+    const Pose2D poses[]={{{0,0},0,{}},{{.25,0},.36,{-.03,.12}},
+                          {{-.65,.15},-.87,{.13,-.11}},{{1.1,.25},.22,{.02,.16}}};
+    for (double growth:{1.1,1.5,2.5}) {
+        cfg.sizing->gradation=growth;
+        motion::Sizing s(cfg,roots.deviceView(),wall);
+        gpu::DeviceArray<unsigned> counts(4);
+        counts.fillBytes(0);
+        for (auto pose:poses) {
+            s.update(pose);
+            s.begin(pose);
+            checkSamples<<<128,128>>>(s.view,s.samples,counts.data());
+            gpu::check(cudaGetLastError(),"test moving size bounds");
+        }
+        const auto c=counts.download();
+        check(c[0] && c[1] && c[2] && !c[3],"invalid or untested reference bounds");
+        std::cout<<"growth="<<growth<<" keep="<<c[0]<<" split="<<c[1]<<" exact="<<c[2]<<'\n';
+    }
+}
+
 // Exercise the public view in a consumer kernel, before any host snapshot.
 __global__ void probe(DeviceMesh2D v,DeviceQuad2D* geometry,unsigned* errors) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -340,6 +385,7 @@ int main(int argc,char** argv) {
         sizingFallback();
         enclosedSeed();
         checkMetrics();
+        sampleDecisions(wall);
         std::cout<<"Device geometry, links and sparse downloads verified\n";
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';

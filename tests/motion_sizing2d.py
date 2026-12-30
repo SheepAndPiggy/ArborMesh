@@ -84,8 +84,9 @@ def check(root,name,rings,over=False,wide=False):
         stats=list(csv.DictReader(f))
     assert int(stats[1]['splits'])==int(stats[1]['merges'])==0
     assert stats[1]['retained']==stats[1]['leaves']
-    assert all(int(stats[1][name])==0 for name in ('size_queries','certified','outside'))
+    assert all(int(stats[1][name])==0 for name in ('size_queries','certified','outside','bounded'))
     assert int(stats[0]['size_queries'])>0 and int(stats[0]['certified'])==0
+    assert int(stats[0]['bounded'])>0
     assert (dst/'frame_0.vtu').read_bytes()==(dst/'frame_4.vtu').read_bytes()
     if name=='circle':
         assert max(map(int,read(dst/'frame_0.vtu')['level']))<5

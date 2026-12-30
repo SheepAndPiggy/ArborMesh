@@ -134,6 +134,7 @@ __global__ void scatter(DeviceView tree, const std::uint32_t* split, const std::
 
 using Decision=mesh2d::motion::Sizing::Decision;
 using Metric=mesh2d::motion::Sizing::Metric;
+using Samples=mesh2d::motion::Sizing::Samples;
 
 // For a split, any witness strictly below the threshold is an upper
 // bound on the field. For a keep, clipping from above gives a valid
@@ -162,7 +163,7 @@ __device__ double sizeBound(mesh2d::SizeFieldView field,const Metric* metrics,me
 __global__ void movingFront(DeviceView tree,mesh2d::SurfaceView surface,mesh2d::SizeFieldView field,
                             Level limit,const unsigned* fresh,unsigned n,std::uint8_t* flags,
                             unsigned* split,const Decision* prior,unsigned count,Decision* saved,
-                            double change,mesh2d::SizeWork2D* work,const Metric* metrics) {
+                            double change,mesh2d::SizeWork2D* work,const Metric* metrics,Samples samples) {
     const unsigned j=blockIdx.x*blockDim.x+threadIdx.x;
     if (j>=n) return;
     const unsigned i=fresh ? fresh[j] : j;
@@ -185,8 +186,12 @@ __global__ void movingFront(DeviceView tree,mesh2d::SurfaceView surface,mesh2d::
         // point. Always test current CUTs, stopping at the first witness.
         atomicAdd(&work->queries,1ull);
         double h=mesh2d::fieldInBox(field,box);
-        for (int k=0;k<4 && !(edge>h*factor);++k)
-            h=fmin(h,sizeBound(field,metrics,{k&1 ? box.hi.x : box.lo.x,k&2 ? box.hi.y : box.lo.y},edge));
+        for (int k=0;k<4 && !(edge>h*factor);++k) {
+            const mesh2d::Vec2 q{k&1 ? box.hi.x : box.lo.x,k&2 ? box.hi.y : box.lo.y};
+            double target;
+            if (!samples.decide(q,field.gradient,edge,target)) target=sizeBound(field,metrics,q,edge);
+            h=fmin(h,target);
+        }
         split[i]=edge>h*factor;
         return;
     }
@@ -210,8 +215,14 @@ __global__ void movingFront(DeviceView tree,mesh2d::SurfaceView surface,mesh2d::
         atomicAdd(&work->reused,1ull);
         return;
     }
-    atomicAdd(&work->queries,1ull);
-    const double target=sizeBound(field,metrics,point,edge);
+    double target;
+    if (samples.decide(point,field.gradient,edge,target)) {
+        target=fmin(target,field.hMax);
+        atomicAdd(&work->bounded,1ull);
+    } else {
+        atomicAdd(&work->queries,1ull);
+        target=sizeBound(field,metrics,point,edge);
+    }
     saved[j].margin=target-edge/factor;
     split[i]=edge>target*factor;
 }
@@ -358,7 +369,7 @@ void QuadTreeData::refineMoving(mesh2d::motion::Sizing& s,Level level,bool top) 
         if (prior) outputBuffer(s.scratch,active,true);
         movingFront<<<blocks(active),block>>>(deviceView(),surface,s.view,level,pass ? s.fresh.data() : nullptr,
             active,flags_.data(),split_.data(),prior ? prior->data() : nullptr,prior ? prior->size() : 0,
-            prior ? s.scratch.data() : nullptr,s.change,s.work.data(),s.metrics.data());
+            prior ? s.scratch.data() : nullptr,s.change,s.work.data(),s.metrics.data(),s.samples);
         gpu::check(cudaGetLastError(),"2D moving size front");
         if (prior) prior->swap(s.scratch);
         markBalance<<<blocks(n),block>>>(deviceView(),split_.data(),!s.outside.empty());

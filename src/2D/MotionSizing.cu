@@ -28,6 +28,14 @@ __global__ void prepareMetrics(SizeFieldView field,motion::Sizing::Metric* out) 
     if (i>=unsigned(field.surface.count)) return;
     out[i]=motion::Sizing::Metric::make(field.sizedSegments[i],field.gradient);
 }
+__global__ void sampleReference(SizeFieldView field,motion::Sizing::Samples grid,double* out) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=grid.side*grid.side) return;
+    // Keep headroom above the bulk value. Otherwise no sample could
+    // prove that the unclamped field stays above the root threshold.
+    field.hMax*=2.;
+    out[i]=fieldAt(field,grid.center(i%grid.side,i/grid.side));
+}
 __global__ void checkSeed(quadtree::DeviceView tree,quadtree::MortonCode key,unsigned* result) {
     *result=tree.flags[quadtree::findLeaf(tree,key)]&quadtree::LeafSurface;
 }
@@ -126,6 +134,26 @@ void motion::Sizing::selectWindow(const MotionGrid& cfg,quadtree::GridGeometry g
 }
 
 void motion::Sizing::begin(const Pose2D& pose) {
+    const auto radius=view.hMax/view.gradient;
+    if (table.empty() && std::isfinite(radius) && view.hMin<view.hMax &&
+        view.hMax<=std::numeric_limits<double>::max()/2) {
+        samples.origin=referenceBox_.lo-Vec2{radius,radius};
+        samples.step=(referenceBox_.hi+Vec2{radius,radius}-samples.origin)*(1./samples.side);
+        if (samples.step.x>0 && samples.step.y>0 && std::isfinite(length(samples.step))) {
+            gpu::DeviceArray<double> values(samples.side*samples.side);
+            sampleReference<<<(values.size()-1)/threads+1,threads>>>(field_.view(),samples,values.data());
+            gpu::check(cudaGetLastError(),"build reference size samples");
+            table.swap(values);
+            samples.values=table.data();
+        }
+    }
+    samples.pivot=pose.pivot;
+    samples.translation=pose.translation;
+    samples.cosine=std::cos(pose.radians);
+    samples.sine=std::sin(pose.radians);
+    const auto scale=view.hMax+radius+length(referenceBox_.lo)+length(referenceBox_.hi)+
+                     length(pose.pivot)+length(pose.translation);
+    samples.pad=8192*std::numeric_limits<double>::epsilon()*scale*(1+view.gradient);
     metrics.resizeDiscard(view.surface.count);
     prepareMetrics<<<(metrics.size()-1)/threads+1,threads>>>(view,metrics.data());
     gpu::check(cudaGetLastError(),"prepare moving segment metrics");

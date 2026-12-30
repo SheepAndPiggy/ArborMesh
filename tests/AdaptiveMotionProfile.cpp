@@ -56,7 +56,7 @@ int main(int argc,char** argv) {
     if (hold) std::fill(path.begin(),path.end(),path.front());
     std::cout<<"run,frame,setup,ms,n,output,links,reused,cache,search";
     if (sizing && !fixed) std::cout<<",size_queries,certified,outside";
-    if (sizing && !fixed && roots) std::cout<<",sizing_roots";
+    if (sizing && !fixed && roots) std::cout<<",sizing_roots,bounded";
     std::cout<<'\n';
     auto measure=[&]<class Grid>() {
         for (int r=-1;r<repeats;++r) {
@@ -85,7 +85,7 @@ int main(int argc,char** argv) {
                 if constexpr (std::is_same_v<Grid,AdaptiveMotion2D>) if (sizing) {
                     const auto work=grid.sizeWork();
                     std::cout<<','<<work.queries<<','<<work.reused<<','<<work.outside;
-                    if (roots) std::cout<<','<<work.roots;
+                    if (roots) std::cout<<','<<work.roots<<','<<work.bounded;
                 }
                 std::cout<<'\n';
             }

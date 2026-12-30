@@ -1,5 +1,6 @@
 #pragma once
 #include "AdaptiveMotion2D.hpp"
+#include <cfloat>
 
 namespace mesh2d::motion {
 
@@ -47,6 +48,33 @@ public:
         }
     };
     gpu::DeviceArray<Metric> metrics;
+    struct Samples {
+        static constexpr unsigned side=128;
+        Vec2 origin,step,pivot,translation;
+        double cosine,sine,pad;
+        const double* values=nullptr;
+        MESH2D_HD Vec2 center(unsigned x,unsigned y) const {
+            return {origin.x+(x+.5)*step.x,origin.y+(y+.5)*step.y};
+        }
+        // Rigid motion preserves each material segment's size function.
+        // Its minimum with the distance cones obeys the same gradient
+        // bound. A certified margin must use the nearer interval end.
+        MESH2D_HD bool decide(Vec2 p,double gradient,double edge,double& result) const {
+            if (!values) return false;
+            const auto d=p-pivot-translation;
+            const auto q=pivot+Vec2{cosine*d.x+sine*d.y,cosine*d.y-sine*d.x};
+            const auto x=(q.x-origin.x)/step.x,y=(q.y-origin.y)/step.y;
+            if (!(x>=0 && x<side && y>=0 && y<side)) return false;
+            const auto h=values[unsigned(y)*side+unsigned(x)];
+            const auto slack=gradient*length(q-center(unsigned(x),unsigned(y)))+pad;
+            constexpr double factor=1+8*DBL_EPSILON;
+            if (edge>(h+slack)*factor) result=h+slack;
+            else if (edge<(h-slack)*factor) result=h-slack;
+            else return false;
+            return true;
+        }
+    } samples{};
+    gpu::DeviceArray<double> table;
     struct Decision {
         quadtree::MortonCode key;
         double margin;
