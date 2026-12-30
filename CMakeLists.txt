@@ -228,6 +228,7 @@ if(BUILD_TESTING)
         cut_faces3d_test:tests/CutFaces3DTest.cu
         periodic3d_test:tests/Periodic3DTest.cu
         periodic2d_test:tests/Periodic2DTest.cu
+        layer_front2d_test:tests/LayerFront2DTest.cpp
         leaf_map3d_test:tests/LeafMap3DTest.cu
         segment_hit3d_test:tests/SegmentHit3DTest.cu
         refinement3d_test:tests/Refinement3DTest.cu

@@ -109,6 +109,9 @@ void motionCases() {
         MotionGrid cfg{{{0,0},{3,2}},{1,.5},{2.7,1.8},5,{{.001,.001},{2.99,1.99}},layers,A::All};
         AdaptiveMotion2D moving(cfg,shape);
         FixedMotion2D fixed(cfg,shape);
+        cfg.sizing=SizeFieldOptions{};
+        cfg.sizing->gradation=1.5;
+        AdaptiveMotion2D sized(cfg,shape);
         for (auto delta:{Vec2{},Vec2{2.8,1.725},Vec2{1.2,.5},Vec2{}}) {
             Pose2D pose{{},0,delta};
             auto current=shape;
@@ -128,6 +131,19 @@ void motionCases() {
             const auto f=fixed.updateDevice(pose);
             fixed.download();
             verify(f.leaves,fixed.layout(),f);
+            SizeField field(wall,std::ldexp(1.,1-cfg.level),1.,*cfg.sizing);
+            QuadTreeData fresh(cfg.domain,cfg.root,cfg.periodic);
+            fresh.refineToSizeField(wall,field,cfg.level);
+            fresh.refineCutLayers(wall,layers);
+            fresh.classifyZones(cfg.seed);
+            const auto expected=fresh.download();
+            const auto sv=sized.updateDevice(pose);
+            sized.download();
+            const auto& actual=sized.layout();
+            check(expected.codes==actual.codes && expected.levels==actual.levels &&
+                  expected.flags==actual.flags && expected.zones==actual.zones,
+                  "sized layers differ from periodic rebuild");
+            verify(sv.leaves,actual,sv);
         }
     }
 }

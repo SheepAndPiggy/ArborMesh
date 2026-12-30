@@ -4,6 +4,7 @@
 #include "VolumeMesh.hpp"
 #include "SurfaceQueries2D.cuh"
 #include "MotionSizing.hpp"
+#include "LayerFront.cuh"
 #include <cub/device/device_scan.cuh>
 #include <thrust/count.h>
 #include <cfloat>
@@ -88,16 +89,7 @@ __global__ void markRefinement(DeviceView tree, Level target, mesh2d::SizeFieldV
     }
     split[i] = refine;
 }
-// A clipped set of complete roots can have Morton gaps. A predecessor
-// in a different root does not cover a probe into such a gap.
-__device__ bool localNeighbor(DeviceView tree,unsigned x,unsigned y,unsigned h,
-                              int dx,int dy,unsigned& j,bool partial) {
-    if (!partial) return neighbor(tree,x,y,h,dx,dy,j);
-    // The selected rectangle is strictly inside the physical domain.
-    const auto key=encode(dx<0 ? x-1 : dx>0 ? x+h : x,dy<0 ? y-1 : dy>0 ? y+h : y);
-    j=findLeaf(tree,key);
-    return j<tree.count && key<=lastDescendant(tree.grid,tree.codes[j],tree.levels[j]);
-}
+using layers::localNeighbor;
 __global__ void markBalance(DeviceView tree, std::uint32_t* split,bool partial=false) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
@@ -265,6 +257,13 @@ __global__ void propagateCutLevels(DeviceView tree,const unsigned* targets,unsig
 __global__ void markCutLevels(DeviceView tree, const unsigned* targets, std::uint32_t* split) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < tree.count) split[i] = tree.levels[i] < targets[i];
+}
+__global__ void markLayerFront(DeviceView t,const unsigned* fresh,unsigned count,
+                               bool partial,bool second,unsigned* split) {
+    const unsigned width=second ? 16 : 4;
+    const unsigned k=blockIdx.x*(blockDim.x/width)+threadIdx.x/width;
+    if (k<count) layers::inspect(t,fresh[k],partial,second,threadIdx.x%width,
+                                 [&](unsigned j){atomicExch(split+j,1u);});
 }
 void validateLevel(GridGeometry grid, Level level) {
     if (level < kBaseLevel || level > grid.unitLevel) throw std::invalid_argument("2D level exceeds Morton lattice");
@@ -454,12 +453,20 @@ void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface,unsigned layers,
     gpu::DeviceArray<unsigned> targets, next;
     do {
         const auto n = codes_.size();
-        // Adaptive motion already has exact flags at the maximum depth.
-        // Only non-CUT leaves can split in that case, inheriting a zero flag.
+        // New children of a CUT may no longer intersect the surface.
         if (fresh) {
             if (!fresh->empty()) newCutFlags<<<blocks(fresh->size()),block>>>(
                 deviceView(),surface,flags_.data(),fresh->data(),fresh->size());
         } else if (surface.count) surfaceFlags<<<blocks(n), block>>>(deviceView(), surface, flags_.data());
+        if (fresh && !fresh->empty() && layers<=2 && fresh->size()*4<n) {
+            outputBuffer(split_,n,true);
+            split_.fillBytes(0);
+            const unsigned width=layers==2 ? 16 : 4;
+            markLayerFront<<<(fresh->size()-1)/(block/width)+1,block>>>(deviceView(),fresh->data(),fresh->size(),
+                                                                       partial,layers==2,split_.data());
+            gpu::check(cudaGetLastError(),"propagate local CUT layers");
+            continue;
+        }
         outputBuffer(targets,n,fresh);
         outputBuffer(next,n,fresh);
         initializeCutLevels<<<blocks(n), block>>>(deviceView(), targets.data());
