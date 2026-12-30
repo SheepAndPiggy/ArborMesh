@@ -1,4 +1,5 @@
 #include "../src/3D/PartitionOps.hpp"
+#include "../src/3D/FamilyLinks.hpp"
 #include "../src/3D/SplitClosure.hpp"
 #include "../src/3D/WindowSeam.hpp"
 #include <algorithm>
@@ -56,6 +57,86 @@ struct DSU {
         parent[std::max(a,b)]=std::min(a,b);
     }
 };
+
+// Reconstruct the device's three contacts per leaf. Compare *all*
+// components with the unit raster, including ones never reached by a seed.
+void checkFamilies(OcTreeDeviceView t,Range range,DSU& local,unsigned offset) {
+    DSU groups(t.count);
+    std::vector<unsigned> masks(t.count);
+    std::vector<MortonCode> keys(t.count,UINT64_MAX);
+    for (unsigned i=0;i<t.count;++i) if (t.levels[i]>kBaseLevel && !(t.flags[i]&LeafSurface)) {
+        const family::Child child(t.codes[i],3*(t.grid.unitLevel-t.levels[i]));
+        const auto slot=child.first(t,i,1);
+        const auto key=child.base|(MortonCode{1}<<child.shift);
+        check(slot<t.count && t.codes[slot]==key && (keys[slot]==UINT64_MAX || keys[slot]==key),
+              "invalid sibling mask slot");
+        keys[slot]=key;
+        masks[slot]|=1u<<child.octant;
+    }
+    for (unsigned i=0;i<t.count;++i) if (!(t.flags[i]&LeafSurface)) {
+        const auto l=t.levels[i];
+        if (l>kBaseLevel) {
+            const family::Child child(t.codes[i],3*(t.grid.unitLevel-l));
+            const auto q=family::leader(masks.at(child.first(t,i,1)),child.octant);
+            const auto parent=child.first(t,i,q);
+            check(parent<=i && t.levels[parent]==l && !(t.flags[parent]&LeafSurface),"invalid family leader");
+            groups.join(i,parent);
+        }
+        unsigned u[3];
+        morton::decode(t.codes[i],u[0],u[1],u[2]);
+        for (unsigned a=0;a<3;++a)
+            groups.join(i,family::contact(t,range,i,u,cellUnits(t.grid,l),l,a));
+    }
+    for (unsigned i=0;i<t.count;++i)
+        check(groups.get(i)+offset==local.get(i+offset),"compressed components differ from raster");
+}
+
+void siblingMasks() {
+    for (unsigned mask=0;mask<256;++mask) {
+        DSU connected(8);
+        for (unsigned i=0;i<8;++i) for (unsigned j=0;j<i;++j)
+            if (mask&(1u<<i) && mask&(1u<<j) && std::popcount(i^j)==1) connected.join(i,j);
+        for (unsigned i=0;i<8;++i) if (mask&(1u<<i))
+            check(family::leader(mask,i)==connected.get(i),"wrong open octant connectivity");
+    }
+
+    // Three choices per child: open, closed or split. A split child
+    // displaces subsequent siblings and can share its start with a leaf
+    // another level down. Compare against all faces in a 4x4x4 raster.
+    GridGeometry g;
+    g.unitLevel=3;
+    for (auto& n:g.unitCount) n=4;
+    for (unsigned config=0;config<6561;++config) {
+        Forest cells;
+        unsigned raster[64];
+        unsigned remaining=config;
+        for (unsigned q=0;q<8;++q,remaining/=3) {
+            const auto state=remaining%3;
+            const auto first=unsigned(cells.data.codes.size());
+            if (state<2) cells.emit(q*8,2,state!=0);
+            for (unsigned sub=0;sub<8;++sub) {
+                const auto key=q*8+sub;
+                if (state==2) cells.emit(key,3,((sub+q+config)%3)==0);
+                raster[key]=first+(state==2 ? sub : 0);
+            }
+        }
+        const auto t=cells.view(g);
+        DSU reference(t.count);
+        for (unsigned key=0;key<64;++key) {
+            const auto i=raster[key];
+            if (t.flags[i]) continue;
+            unsigned u[3];
+            morton::decode(key,u[0],u[1],u[2]);
+            for (int a=0;a<3;++a) if (u[a]<3) {
+                ++u[a];
+                const auto j=raster[morton::encode(u[0],u[1],u[2])];
+                --u[a];
+                if (!t.flags[j]) reference.join(i,j);
+            }
+        }
+        checkFamilies(t,{0,63},reference,0);
+    }
+}
 
 // The central root is the active region. Its six faces are conforming
 // while all twelve edge neighbors can independently be a level coarser.
@@ -425,6 +506,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
         std::vector<Forest> nextTrees(ranks);
         for (unsigned r=0;r<ranks;++r) {
             const auto t=trees[r].view(g);
+            checkFamilies(t,roots.ranges[r],local,offsets[r]);
             std::vector<unsigned> bits((t.count+31)/32);
             for (unsigned i=0;i<t.count;++i)
                 mark(t,roots.ranges[r],t.codes[i],t.levels[i],t.flags[i],bits.data());
@@ -547,6 +629,7 @@ int main() {
         unsigned cases=0;
         windowInterface();
         sharedShell();
+        siblingMasks();
         for (unsigned axes=0;axes<8;++axes) for (Level limit:{8,9,19}) deep(axes,limit);
         std::cout<<"24 deep closure comparisons passed\n";
         const RootWindow3D window[]={{{1,1,1},{3,3,3}}};

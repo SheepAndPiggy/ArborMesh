@@ -6,6 +6,7 @@
 #include "SizeField.hpp"
 #include "FieldRefinement.cuh"
 #include "WorkerScratch.cuh"
+#include "FamilyLinks.hpp"
 
 #include <thrust/binary_search.h>
 #include <thrust/copy.h>
@@ -478,21 +479,21 @@ __device__ void uniteSets(std::uint32_t* labels, std::uint32_t a, std::uint32_t 
 
 // Every face is visited from the finer side. The optional six-probe
 // cache amortizes Morton lookup across multiple OverSet barrier passes.
-template<bool verify, bool local = false>
+template<bool verify, bool local = false, unsigned degree = 6>
 __global__ void visitComponents(OcTreeDeviceView tree, const std::uint8_t* flags,
                                 const unsigned* cache, unsigned* labels, unsigned* mismatches,
                                 LocalGraph graph) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count || (flags[i] & LeafSurface)) return;
     unsigned ids[6];
-    if (!local && !cache) faceAnchors(tree,i,ids);
+    if (degree==6 && !local && !cache) faceAnchors(tree,i,ids);
     #pragma unroll
-    for (int face = 0; face < 6; ++face) {
+    for (unsigned face=0;face<degree;++face) {
         unsigned j;
         if (local) {
             j = graph.neighbor(i,face);
             if (j == i) continue;
-        } else if (cache) {
+        } else if (degree==3 || cache) {
             j = cache[std::size_t(face) * tree.count + i];
             if (j == i) continue;
         } else {
@@ -503,7 +504,7 @@ __global__ void visitComponents(OcTreeDeviceView tree, const std::uint8_t* flags
         if constexpr (verify) {
             if (labels[i] != labels[j]) atomicExch(mismatches, 1u);
         } else {
-            if (local && __ldcg(labels+i)==__ldcg(labels+j)) continue;
+            if ((local || degree==3) && __ldcg(labels+i)==__ldcg(labels+j)) continue;
             uniteSets(labels, i, j);
         }
     }
@@ -1002,39 +1003,28 @@ const std::uint32_t* OcTreeData::labelComponents(const std::uint8_t* barriers,
     return labelGraph(barriers,faceCache,nullptr);
 }
 
-const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
-                                           const std::uint32_t* faceCache, const LocalGraph* local) {
-    if (!leafCount() || !barriers) throw std::invalid_argument("missing leaves or barriers");
-    const auto n = local ? local->count : leafCount();
-    auto view = deviceView();
-    view.count = n;
-    const auto count = static_cast<std::uint32_t>(n);
-    // Keep the convergence flag next to the labels. Local graphs can
-    // still borrow the refinement front for their leaf-to-tree map.
-    labels_.resizeDiscard(n+1);
-    auto* mismatch=labels_.data()+n;
-    if (local) {
-        seedLocal<<<blocksFor(n), kBlockSize>>>(*local,barriers,labels_.data());
-        checkLaunch("initialize local face links");
-        flattenLabels<<<blocksFor(n), kBlockSize>>>(count,labels_.data());
-    } else initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
-    checkLaunch("initLabels");
+namespace {
+template<unsigned degree>
+void connectLabels(OcTreeDeviceView view,const std::uint8_t* barriers,const unsigned* faceCache,
+                   const LocalGraph* local,unsigned* labels) {
+    const auto n=view.count;
+    auto* mismatch=labels+n;
     // Union passes until no adjacent non-cut pair has different labels.
     // One pass normally suffices; the check makes the result independent of
     // how concurrent hooks interleave.
     for (int pass = 0;; ++pass) {
         if (local) visitComponents<false,true><<<blocksFor(n), kBlockSize>>>(
-            view, barriers, nullptr, labels_.data(), nullptr,*local);
-        else visitComponents<false><<<blocksFor(n), kBlockSize>>>(
-            view, barriers, faceCache, labels_.data(), nullptr,{});
+            view, barriers, nullptr, labels, nullptr,*local);
+        else visitComponents<false,false,degree><<<blocksFor(n), kBlockSize>>>(
+            view, barriers, faceCache, labels, nullptr,{});
         checkLaunch("uniteFaceNeighbors");
-        flattenLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+        flattenLabels<<<blocksFor(n), kBlockSize>>>(n, labels);
         checkLaunch("flattenLabels");
         gpu::check(cudaMemset(mismatch,0,sizeof(unsigned)),"clear component check");
         if (local) visitComponents<true,true><<<blocksFor(n), kBlockSize>>>(
-            view, barriers, nullptr, labels_.data(), mismatch,*local);
-        else visitComponents<true><<<blocksFor(n), kBlockSize>>>(
-            view, barriers, faceCache, labels_.data(), mismatch,{});
+            view, barriers, nullptr, labels, mismatch,*local);
+        else visitComponents<true,false,degree><<<blocksFor(n), kBlockSize>>>(
+            view, barriers, faceCache, labels, mismatch,{});
         checkLaunch("countSplitPairs");
         unsigned pending;
         gpu::check(cudaMemcpy(&pending,mismatch,sizeof(pending),cudaMemcpyDeviceToHost),"check components");
@@ -1045,7 +1035,30 @@ const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
             throw std::runtime_error("OcTreeData: zone union-find did not converge");
         }
     }
+}
+} // namespace
 
+void partition::family::connect(OcTreeDeviceView t,const unsigned* contacts,unsigned* labels) {
+    connectLabels<3>(t,t.flags,contacts,nullptr,labels);
+}
+
+const std::uint32_t* OcTreeData::labelGraph(const std::uint8_t* barriers,
+                                           const std::uint32_t* faceCache, const LocalGraph* local) {
+    if (!leafCount() || !barriers) throw std::invalid_argument("missing leaves or barriers");
+    const auto n = local ? local->count : leafCount();
+    auto view = deviceView();
+    view.count = n;
+    const auto count = static_cast<std::uint32_t>(n);
+    // Keep the convergence flag next to the labels. Local graphs can
+    // still borrow the refinement front for their leaf-to-tree map.
+    labels_.resizeDiscard(n+1);
+    if (local) {
+        seedLocal<<<blocksFor(n), kBlockSize>>>(*local,barriers,labels_.data());
+        checkLaunch("initialize local face links");
+        flattenLabels<<<blocksFor(n), kBlockSize>>>(count,labels_.data());
+    } else initLabels<<<blocksFor(n), kBlockSize>>>(count, labels_.data());
+    checkLaunch("initLabels");
+    connectLabels<6>(view,barriers,faceCache,local,labels_.data());
     return labels_.data();
 }
 

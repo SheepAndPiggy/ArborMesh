@@ -11,6 +11,7 @@
 #include "FieldRefinement.cuh"
 #include "MovingContacts.cuh"
 #include "WorkerScratch.cuh"
+#include "FamilyLinks.hpp"
 #include <thrust/scan.h>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
@@ -207,17 +208,45 @@ __global__ void unpack(unsigned n,const unsigned* bits,std::uint8_t* split,bool 
     if (i<n) split[i]=(merge && split[i]) || ((bits[i/32]>>(i%32))&1);
 }
 
-__global__ void indexLocal(OcTreeDeviceView t,Range range,unsigned* cache) {
+// Use the first row of contact storage until the sibling masks have
+// been consumed. All children of one split root stay on the same rank.
+__global__ void markSiblings(OcTreeDeviceView t,unsigned* masks,unsigned* labels) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=t.count) return;
+    labels[i]=i;
+    const auto level=t.levels[i];
+    if (level==kBaseLevel || (t.flags[i]&LeafSurface)) return;
+    const family::Child child(t.codes[i],3*(t.grid.unitLevel-level));
+    const auto slot=child.first(t,i,1);
+    labels[i]=slot;
+    atomicOr(masks+slot,1u<<child.octant);
+}
+
+__global__ void contractSiblings(OcTreeDeviceView t,const unsigned* masks,unsigned* labels) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=t.count || t.levels[i]==kBaseLevel || (t.flags[i]&LeafSurface)) return;
+    const family::Child child(t.codes[i],3*(t.grid.unitLevel-t.levels[i]));
+    const auto q=family::leader(masks[labels[i]],child.octant);
+    labels[i]=child.first(t,i,q);
+}
+
+__global__ void indexLocal(OcTreeDeviceView t,Range range,unsigned* cache,unsigned* labels) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=t.count || (t.flags[i]&LeafSurface)) return;
     unsigned u[3];
     morton::decode(t.codes[i],u[0],u[1],u[2]);
-    const auto h=cellUnits(t.grid,t.levels[i]);
-    for (int d=0;d<6;++d) {
-        const auto j=locate(t,range,probe(t.grid,u,h,d));
-        // External components are reconciled after both local label passes.
-        cache[std::size_t(d)*t.count+i]=j==UINT32_MAX ? i : j;
+    const auto level=t.levels[i];
+    const auto h=cellUnits(t.grid,level);
+    unsigned lower=i;
+    #pragma unroll
+    for (unsigned axis=0;axis<3;++axis) {
+        const auto j=family::contact(t,range,i,u,h,level,axis);
+        cache[std::size_t(axis)*t.count+i]=j;
+        lower=min(lower,j);
     }
+    // Only the representative may acquire another parent. Reassigning
+    // any other sibling could break an already contracted connection.
+    if (labels[i]==i) labels[i]=lower;
 }
 
 __global__ void gatherLabels(const unsigned* labels,const HaloLeaf3D* border,unsigned n,unsigned* out) {
@@ -1157,15 +1186,23 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         p.tree.clearFlags(LeafFresh|LeafPending);
         LocalPartition::finishSetup(p.tree);
         const auto t=p.tree.deviceView();
-        p.bits.resizeDiscard(6ull*t.count);
-        indexLocal<<<blocks(t.count),threads>>>(t,p.onDevice(plan.ranges[r]),p.bits.data());
+        p.bits.resizeDiscard(3ull*t.count);
+        p.tree.labels_.resizeDiscard(std::size_t(t.count)+1);
+        auto* labels=p.tree.labels_.data();
+        check(cudaMemsetAsync(p.bits.data(),0,t.count*sizeof(unsigned)),"reset sibling masks");
+        markSiblings<<<blocks(t.count),threads>>>(t,p.bits.data(),labels);
+        check(cudaGetLastError(),"mark open siblings");
+        contractSiblings<<<blocks(t.count),threads>>>(t,p.bits.data(),labels);
+        check(cudaGetLastError(),"contract open siblings");
+        indexLocal<<<blocks(t.count),threads>>>(t,p.onDevice(plan.ranges[r]),p.bits.data(),labels);
         check(cudaGetLastError(),"index partition faces");
     });
     s.run(stats.classification,[&](unsigned r,Part& p) {
         auto& b=borders[r];
         b.isolated=plan.peers[r].empty();
         const auto t=p.tree.deviceView();
-        const auto* labels=p.tree.labelComponents(t.flags,p.bits.data());
+        auto* labels=p.tree.labels_.data();
+        partition::family::connect(t,p.bits.data(),labels);
         p.bits.reset();
         if (!p.border.empty()) {
             gpu::DeviceArray<unsigned> gathered(p.border.size());
