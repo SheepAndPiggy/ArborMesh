@@ -73,7 +73,7 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
     log << std::setprecision(17) << "frame,time,update_ms,";
     if constexpr (adaptive) {
         log << "leaves,cells,splits,merges,retained,links,reused_links,cached_edges,searched_edges";
-        if (config.sizing) log << ",size_queries,certified,outside";
+        if (config.sizing) log << ",size_queries,certified,outside,sizing_roots";
         log << '\n';
     }
     else log << "changed,exposed,links\n";
@@ -120,7 +120,7 @@ void runMotion(mesh2d::MotionGrid config, const std::vector<TimedPose>& poses,
                 << stats.searchedEdges;
             if (config.sizing) {
                 const auto work=grid.sizeWork();
-                log<<','<<work.queries<<','<<work.reused<<','<<work.outside;
+                log<<','<<work.queries<<','<<work.reused<<','<<work.outside<<','<<work.roots;
             }
             log<<'\n';
         } else {

@@ -51,12 +51,15 @@ def square_sizes(data,pose):
         assert abs(target-ref)<2.e-13,(i,target,ref)
 
 
-def check(root,name,rings,over=False):
+def check(root,name,rings,over=False,wide=False):
     flag='--overset-block' if over else '--geometry'
     file=geometry(root/(name+'.xy'),rings,poses[0])
     args=['--domain','-2','-2','2','2','--root','.5','.25','--level','5',
           '--seed','-1.8','1.8','--feature-size','--gradation','1.5','--periodic','xy',
           '--check-background','--cut-layers','2']
+    if wide:
+        args[1:5]=['-12','-7.5','12.5','9.25']
+        args[11:13]=['-11.8','9.1']
     motion=[flag,file,*args,'--motion',root/'poses.txt']
     dst=root/(name+'-adaptive')
     run([*motion,'--adaptive-motion'],dst)
@@ -87,6 +90,10 @@ def check(root,name,rings,over=False):
     if name=='circle':
         assert max(map(int,read(dst/'frame_0.vtu')['level']))<5
         return
+    if wide:
+        assert not int(stats[1]['sizing_roots'])
+        assert all(0<int(stats[i]['sizing_roots'])<49*67 for i in (0,2,3,4))
+        return
     fixed=root/(name+'-fixed')
     run(motion,fixed)
     for i,pose in enumerate(poses):
@@ -107,6 +114,8 @@ with tempfile.TemporaryDirectory() as tmp:
     squares=[[(r*x,r*y) for x,y in [(-1,-1),(1,-1),(1,1),(-1,1)]] for r in (.35,.5,.85)]
     check(root,'ibm',squares[:1])
     check(root,'overset',squares,True)
+    check(root,'wide-ibm',squares[:1],wide=True)
+    check(root,'wide-overset',squares,over=True,wide=True)
     ring=[(.48*math.cos(i*math.pi/16),.48*math.sin(i*math.pi/16)) for i in range(32)]
     check(root,'circle',[ring])
 

@@ -38,9 +38,11 @@ void AdaptiveMotion2D::initialize() {
     if (!(bound < UINT32_MAX)) throw std::length_error("Motion raster exceeds index range");
     hitCapacity_ = static_cast<unsigned>(bound);
     deviceSegments_.upload(segments);
-    if (config_.sizing)
+    if (config_.sizing) {
         sizing_=std::make_shared<motion::Sizing>(config_,tree_.deviceView(),
             blocks_ ? blocks_->wall : reference_,blocks_ ? &reference_ : nullptr);
+        sizing_->selectWindow(config_,tree_.grid());
+    }
 }
 
 const OversetMesh& AdaptiveMotion2D::update(const Pose2D& pose) {

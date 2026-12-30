@@ -10,12 +10,12 @@
 int main(int argc,char** argv) {
     using namespace mesh2d;
     using Clock=std::chrono::steady_clock;
-    if (argc<4 || argc>9 || (std::string(argv[1])!="ibm" && std::string(argv[1])!="ov")) {
-        std::cerr<<"usage: profile ibm|ov level repeats [fixed] [device|stride=N] [trace] [sizing] [hold]\n";
+    if (argc<4 || argc>10 || (std::string(argv[1])!="ibm" && std::string(argv[1])!="ov")) {
+        std::cerr<<"usage: profile ibm|ov level repeats [fixed] [device|stride=N] [trace] [sizing] [hold] [roots=N]\n";
         return 1;
     }
     bool trace=false, device=false, fixed=false, sizing=false, hold=false;
-    unsigned stride=0;
+    unsigned stride=0,roots=0;
     for (int i=4;i<argc;++i) {
         const std::string arg=argv[i];
         if (arg=="trace") trace=true;
@@ -23,6 +23,11 @@ int main(int argc,char** argv) {
         else if (arg=="hold") hold=true;
         else if (arg=="fixed") fixed=true;
         else if (arg=="device") device=true;
+        else if (arg.starts_with("roots=")) {
+            const int n=std::stoi(arg.substr(6));
+            if (n<16 || n>65535 || n%2) return 1;
+            roots=n;
+        }
         else if (arg.starts_with("stride=")) {
             const int n=std::stoi(arg.substr(7));
             if (n<=0) return 1;
@@ -35,6 +40,11 @@ int main(int argc,char** argv) {
     if (level<1 || level>32 || repeats<1) return 1;
     MotionGrid cfg{{{-1.5,-1.5},{2.5,1.5}}, {.25,.25}, {-1,1},
                    static_cast<quadtree::Level>(level), {{-.15,-.34},{1.15,.34}}, 2};
+    // Expand both sides by whole roots without translating the near wall grid.
+    if (roots) {
+        const double half=.125*roots;
+        cfg.domain={{.5-half,-half},{.5+half,half}};
+    }
     if (sizing) cfg.sizing=SizeFieldOptions{};
     const auto wall=readGeometry("pitch/wall.xy");
     const OversetInput blocks({"pitch/layers.xy"});
@@ -46,6 +56,7 @@ int main(int argc,char** argv) {
     if (hold) std::fill(path.begin(),path.end(),path.front());
     std::cout<<"run,frame,setup,ms,n,output,links,reused,cache,search";
     if (sizing && !fixed) std::cout<<",size_queries,certified,outside";
+    if (sizing && !fixed && roots) std::cout<<",sizing_roots";
     std::cout<<'\n';
     auto measure=[&]<class Grid>() {
         for (int r=-1;r<repeats;++r) {
@@ -74,6 +85,7 @@ int main(int argc,char** argv) {
                 if constexpr (std::is_same_v<Grid,AdaptiveMotion2D>) if (sizing) {
                     const auto work=grid.sizeWork();
                     std::cout<<','<<work.queries<<','<<work.reused<<','<<work.outside;
+                    if (roots) std::cout<<','<<work.roots;
                 }
                 std::cout<<'\n';
             }

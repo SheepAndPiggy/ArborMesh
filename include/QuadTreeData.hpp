@@ -206,7 +206,7 @@ private:
     void refineMoving(mesh2d::motion::Sizing& sizing,Level level,bool top);
     bool splitMarked(gpu::DeviceArray<unsigned>* fresh=nullptr);
     void propagateLayers(mesh2d::SurfaceView surface, unsigned layers,
-                         gpu::DeviceArray<unsigned>* fresh=nullptr);
+                         gpu::DeviceArray<unsigned>* fresh=nullptr,bool partial=false);
     GridGeometry grid_;
     gpu::DeviceArray<MortonCode> codes_, nextCodes_;
     gpu::DeviceArray<Level> levels_, nextLevels_;

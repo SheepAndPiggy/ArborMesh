@@ -5,6 +5,7 @@
 namespace mesh2d {
 struct SizeWork2D {
     unsigned long long queries=0,reused=0,outside=0;
+    unsigned roots=0; // roots used for sizing, before restoring the dense background
 };
 struct AdaptiveStats {
     std::size_t splits = 0, merges = 0, retained = 0;

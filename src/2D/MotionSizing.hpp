@@ -35,6 +35,16 @@ public:
     gpu::DeviceArray<SizeWork2D> work;
     double change=0;
     bool valid=false;
+    struct Window {
+        unsigned lo[2],hi[2]; // half-open integer lattice bounds
+        MESH2D_HD bool operator()(quadtree::MortonCode code) const {
+            unsigned x,y;
+            quadtree::decode(code,x,y);
+            return lo[0]<=x && x<hi[0] && lo[1]<=y && y<hi[1];
+        }
+    } window{};
+    gpu::DeviceArray<quadtree::MortonCode> outside;
+    void selectWindow(const MotionGrid& config,quadtree::GridGeometry grid);
     void begin(const Pose2D& pose);
     Sizing(const MotionGrid& config,quadtree::DeviceView roots,const Geometry& wall,
            const Geometry* top=nullptr);

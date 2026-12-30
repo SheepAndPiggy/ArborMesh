@@ -4,6 +4,7 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <string_view>
 #include <type_traits>
 
 namespace {
@@ -72,8 +73,10 @@ template<class T> std::vector<T> copy(const T* ptr,std::size_t n) {
 }
 
 template<class Grid,class Body>
-void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& poses) {
-    Grid grid(cfg,input), eager(cfg,input);
+void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& poses,bool cropped=false) {
+    auto full=cfg;
+    if (cropped) full.envelope.hi.x=cfg.domain.max.x-.01;
+    Grid grid(cfg,input), eager(full,input);
     gpu::DeviceArray<unsigned> errors(1);
     gpu::DeviceArray<DeviceQuad2D> geometry;
     auto invalid=[&] {
@@ -85,6 +88,13 @@ void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& p
         const auto& ref=eager.update(poses[i]);
         const auto v=grid.updateDevice(poses[i]);
         check(v.hasSizing()==bool(cfg.sizing),"unexpected motion size field");
+        if constexpr (std::is_same_v<Grid,AdaptiveMotion2D>) {
+            if (cropped && !v.unchanged) {
+                const auto roots=v.leaves.grid.rootCount[0]*v.leaves.grid.rootCount[1];
+                check(grid.sizeWork().roots && grid.sizeWork().roots<roots && eager.sizeWork().roots==roots,
+                      "expected local and complete size fronts");
+            }
+        }
         if (cfg.sizing && i<=2) check(v.unchanged==(i!=0),"held frame not reused");
         check(v.cellCount()==ref.mesh.quads.size() && v.linkCount==ref.links.size(),"device counts");
         check(grid.deviceView().leaves.codes==v.leaves.codes,"view changed");
@@ -140,10 +150,84 @@ void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& p
     invalid();
     check(grid.update(poses.front()).mesh.quads==eager.update(poses.front()).mesh.quads,"failed recovery");
 }
+
+__global__ void compareComplete(DeviceMesh2D a,DeviceMesh2D b,unsigned* errors) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    const auto n=a.leaves.count;
+    if (i<n) {
+        if (a.leaves.codes[i]!=b.leaves.codes[i] || a.leaves.levels[i]!=b.leaves.levels[i] ||
+            a.leaves.flags[i]!=b.leaves.flags[i] || a.zones[i]!=b.zones[i] ||
+            a.previous[i]!=b.previous[i]) atomicOr(errors,1u);
+        for (unsigned d=0;d<4;++d) {
+            const auto j=std::size_t(d)*n+i;
+            if (a.neighbors[j]!=b.neighbors[j]) atomicOr(errors,2u);
+        }
+        if (a.cellId(i)!=b.cellId(i) || (a.owners && a.owners[i]!=b.owners[i])) atomicOr(errors,4u);
+    }
+    if (i<a.backgroundCount && a.leafId(i)!=b.leafId(i)) atomicOr(errors,8u);
+    if (i<a.linkCount) {
+        const auto x=a.links[i],y=b.links[i];
+        if (x.receiver!=y.receiver || x.donor!=y.donor || x.block!=y.block || x.edge!=y.edge ||
+            x.begin!=y.begin || x.end!=y.end || x.u!=y.u || x.v!=y.v) atomicOr(errors,16u);
+    }
+}
+
+// Opt-in capacity test. Both meshes stay on one device. Expanding the
+// control envelope to the boundary selects full refinement at every step.
+template<class Body>
+void compareScale(MotionGrid cfg,const Body& input,const std::vector<Pose2D>& poses,unsigned side) {
+    if (side<64 || side>65535 || side%2) throw std::invalid_argument("invalid size comparison grid");
+    const double half=.125*side;
+    cfg.domain={{.5-half,-half},{.5+half,half}};
+    cfg.periodic=quadtree::PeriodicAxes::All;
+    cfg.sizing=SizeFieldOptions{};
+    AdaptiveMotion2D local(cfg,input);
+    cfg.envelope.hi.x=cfg.domain.max.x-.01;
+    AdaptiveMotion2D full(cfg,input);
+    gpu::DeviceArray<unsigned> errors(1);
+    const std::size_t samples[]={0,1,poses.size()/4,3*poses.size()/4,0};
+    for (auto k:samples) {
+        const auto& pose=poses[k];
+        const auto a=local.updateDevice(pose),b=full.updateDevice(pose);
+        check(a.leaves.count==b.leaves.count && a.backgroundCount==b.backgroundCount &&
+              a.nearCount==b.nearCount && a.linkCount==b.linkCount,"large layout counts differ");
+        check(a.unchanged==b.unchanged && (a.unchanged ||
+              (local.sizeWork().roots<side*side && full.sizeWork().roots==side*side)),"expected two sizing paths");
+        errors.fillBytes(0);
+        const auto n=std::max(a.leaves.count,a.linkCount);
+        compareComplete<<<(n-1)/256+1,256>>>(a,b,errors.data());
+        gpu::check(cudaGetLastError(),"compare full and local moving grids");
+        const auto bits=errors.download()[0];
+        if (bits) throw std::runtime_error("moving grids differ, mask "+std::to_string(bits));
+        std::cout<<"step="<<k<<" leaves="<<a.leaves.count<<" links="<<a.linkCount<<" matched\n";
+    }
+}
+
+void sizingFallback() {
+    // The diagonal strip fits when posed, but its conservative rotated
+    // BVH box reaches far beyond the narrow physical envelope.
+    Geometry strip{{{{-3,-3.1},{3,2.9},{3,3.1},{-3,-2.9}}}};
+    MotionGrid cfg{{{-10,-10},{10,10}},{.25,.25},{-8,8},5,{{-4.5,-.5},{4.5,.5}},2};
+    cfg.sizing=SizeFieldOptions{};
+    cfg.sizing->gradation=1.5;
+    AdaptiveMotion2D local(cfg,strip);
+    cfg.envelope.hi.x=9.9;
+    AdaptiveMotion2D full(cfg,strip);
+    for (double dy:{0.,.125,0.}) {
+        const Pose2D pose{{0,0},-std::numbers::pi/4,{0,dy}};
+        local.update(pose);
+        full.update(pose);
+        check(local.sizeWork().roots==6400 && local.layout().codes==full.layout().codes &&
+              local.layout().levels==full.layout().levels && local.layout().flags==full.layout().flags &&
+              local.layout().zones==full.layout().zones && local.previousIds()==full.previousIds(),
+              "failed to restore the complete sizing grid");
+    }
+}
 }
 int main(int argc,char** argv) {
     try {
-        if (argc!=2 && argc!=3) throw std::invalid_argument("expected pitch directory");
+        const bool scale=argc==5 && std::string_view(argv[3])=="--scale";
+        if (argc!=2 && argc!=3 && !scale) throw std::invalid_argument("expected pitch directory [level [--scale N]]");
         std::filesystem::path dir=argv[1];
         auto wall=readGeometry((dir/"wall.xy").string());
         OversetInput body({(dir/"layers.xy").string()});
@@ -153,7 +237,13 @@ int main(int argc,char** argv) {
         while (file>>t>>angle>>x>>y) poses.push_back({{.25,0},angle*(std::numbers::pi/180),{x,y}});
         check(poses.size()>4,"trajectory missing");
         MotionGrid cfg{{{-1.5,-1.5},{2.5,1.5}}, {.25,.25}, {-1,1}, 6, {{-.15,-.34},{1.15,.34}},2};
-        if (argc==3) cfg.level=std::stoi(argv[2]);
+        if (argc>=3) cfg.level=std::stoi(argv[2]);
+        if (scale) {
+            const unsigned side=std::stoi(argv[4]);
+            compareScale(cfg,wall,poses,side);
+            compareScale(cfg,body,poses,side);
+            return 0;
+        }
         verify<AdaptiveMotion2D>(cfg,wall,poses);
         verify<AdaptiveMotion2D>(cfg,body,poses);
         verify<FixedMotion2D>(cfg,wall,poses);
@@ -176,6 +266,17 @@ int main(int argc,char** argv) {
         verify<AdaptiveMotion2D>(cfg,body,poses);
         verify<FixedMotion2D>(cfg,wall,poses);
         verify<FixedMotion2D>(cfg,body,poses);
+        // Unequal root lengths, non-power-of-two counts, periodic faces
+        // and a real seed outside the moving window.
+        cfg.domain={{-6.375,-4.75},{8.875,6.375}};
+        cfg.root={.25,.125};
+        cfg.seed={-6.,-4.};
+        cfg.periodic=quadtree::PeriodicAxes::All;
+        cfg.layers=3;
+        poses.resize(6);
+        verify<AdaptiveMotion2D>(cfg,wall,poses,true);
+        verify<AdaptiveMotion2D>(cfg,body,poses,true);
+        sizingFallback();
         std::cout<<"Device geometry, links and sparse downloads verified\n";
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';

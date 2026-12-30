@@ -2,15 +2,52 @@
 #include "AdaptiveMotion2D.hpp"
 #include "MotionPose.cuh"
 #include "SurfaceQueries2D.cuh"
+#include <cuda/std/tuple>
 #include <thrust/execution_policy.h>
+#if __has_include(<cuda/iterator>)
+#include <cuda/iterator>
+#else
+#include <thrust/iterator/constant_iterator.h>
+#endif
+#include <thrust/iterator/zip_iterator.h>
+#include <thrust/merge.h>
+#include <thrust/partition.h>
 #include <thrust/sequence.h>
 #include <limits>
 
 namespace mesh2d {
 namespace {
+#if __has_include(<cuda/iterator>)
+using cuda::make_constant_iterator;
+#else
+using thrust::make_constant_iterator;
+#endif
 constexpr unsigned threads=128;
 __global__ void checkSeed(quadtree::DeviceView tree,quadtree::MortonCode key,unsigned* result) {
     *result=tree.flags[quadtree::findLeaf(tree,key)]&quadtree::LeafSurface;
+}
+
+__global__ void checkWindow(quadtree::DeviceView t,motion::Sizing::Window w,SizeFieldView field,
+                            SurfaceView boundary,unsigned* invalid) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=t.count) return;
+    if (!i) {
+        const auto g=t.grid;
+        const auto lo=Vec2{g.coordinate(0,w.lo[0]),g.coordinate(1,w.lo[1])};
+        const auto hi=Vec2{g.coordinate(0,w.hi[0]),g.coordinate(1,w.hi[1])};
+        const auto wall=field.surface.boxes[0],top=boundary.boxes[0];
+        const auto radius=field.hMax/field.gradient+1.e-12*(length(lo)+length(hi)+field.hMax);
+        if (!(wall.lo.x>lo.x+radius && wall.lo.y>lo.y+radius &&
+              wall.hi.x<hi.x-radius && wall.hi.y<hi.y-radius &&
+              top.lo.x>lo.x && top.lo.y>lo.y && top.hi.x<hi.x && top.hi.y<hi.y))
+            atomicExch(invalid,1u);
+    }
+    if (t.levels[i]==quadtree::kBaseLevel && !t.flags[i]) return;
+    unsigned x,y;
+    quadtree::decode(t.codes[i],x,y);
+    const auto h=quadtree::cellUnits(t.grid,quadtree::kBaseLevel);
+    if (x<w.lo[0]+h || x>=w.hi[0]-h || y<w.lo[1]+h || y>=w.hi[1]-h)
+        atomicExch(invalid,1u);
 }
 __global__ void transformGeometry(SurfaceView ref,DevicePose pose,Segment* out,Box* boxes) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
@@ -58,6 +95,29 @@ motion::Sizing::Sizing(const MotionGrid& cfg,quadtree::DeviceView base,const Geo
     roots.resizeDiscard(base.count);
     gpu::check(cudaMemcpy(roots.data(),base.codes,base.count*sizeof(*base.codes),
                           cudaMemcpyDeviceToDevice),"keep motion roots");
+}
+
+void motion::Sizing::selectWindow(const MotionGrid& cfg,quadtree::GridGeometry grid) {
+    const auto field=field_.view();
+    const auto radius=field.hMax/field.gradient;
+    const auto h=quadtree::cellUnits(grid,quadtree::kBaseLevel);
+    std::size_t count=1;
+    for (int a=0;a<2;++a) {
+        const auto root=a ? grid.rootSize.y : grid.rootSize.x;
+        const auto margin=std::max(radius,(1.+cfg.layers)*root)+2.*root;
+        const auto lo=(a ? cfg.envelope.lo.y : cfg.envelope.lo.x)-margin;
+        const auto hi=(a ? cfg.envelope.hi.y : cfg.envelope.hi.x)+margin;
+        if (!(lo>grid.coordinate(a,h) && hi<grid.coordinate(a,grid.unitCount[a]-h))) return;
+        window.lo[a]=grid.unitIndex(a,lo)/h*h;
+        window.hi[a]=(grid.unitIndex(a,hi)/h+1)*h;
+        count*=(window.hi[a]-window.lo[a])/h;
+    }
+    if (count>roots.size()/2) return;
+    gpu::DeviceArray<quadtree::MortonCode> active(count);
+    outside.resizeDiscard(roots.size()-count);
+    thrust::stable_partition_copy(thrust::device,roots.data(),roots.data()+roots.size(),
+                                  active.data(),outside.data(),window);
+    roots.swap(active);
 }
 
 void motion::Sizing::begin(const Pose2D& pose) {
@@ -121,17 +181,53 @@ void motion::Sizing::reserveIdentity(unsigned count) {
 void AdaptiveMotion2D::fitSizing(const Pose2D& pose) {
     sizing_->update(pose);
     sizing_->begin(pose);
-    const auto n=sizing_->roots.size();
-    tree_.codes_.resizeDiscard(n);
-    tree_.levels_.resizeDiscard(n);
-    tree_.flags_.resizeDiscard(n);
-    gpu::check(cudaMemcpyAsync(tree_.codes_.data(),sizing_->roots.data(),n*sizeof(Code),
-                               cudaMemcpyDeviceToDevice),"reset adaptive size roots");
-    tree_.levels_.fillBytes(quadtree::kBaseLevel);
-    tree_.refineMoving(*sizing_,config_.level,false);
-    if (blocks_) tree_.refineMoving(*sizing_,config_.level,true);
-    tree_.propagateLayers(sizing_->interface,config_.layers,&sizing_->fresh);
     counters_.resizeDiscard(1);
+    auto& s=*sizing_;
+    for (;;) {
+        const auto n=s.roots.size();
+        tree_.codes_.resizeDiscard(n);
+        tree_.levels_.resizeDiscard(n);
+        tree_.flags_.resizeDiscard(n);
+        gpu::check(cudaMemcpyAsync(tree_.codes_.data(),s.roots.data(),n*sizeof(Code),
+                                   cudaMemcpyDeviceToDevice),"reset adaptive size roots");
+        tree_.levels_.fillBytes(quadtree::kBaseLevel);
+        tree_.refineMoving(s,config_.level,false);
+        if (blocks_) tree_.refineMoving(s,config_.level,true);
+        tree_.propagateLayers(s.interface,config_.layers,&s.fresh,!s.outside.empty());
+        if (s.outside.empty()) break;
+        // The outer root layer must still be uncut and unsplit. Refinement
+        // is monotone within a frame, so it never emitted an outward demand.
+        counters_.fillBytes(0);
+        const auto local=tree_.deviceView();
+        checkWindow<<<(local.count-1)/threads+1,threads>>>(local,s.window,s.view,s.interface,counters_.data());
+        gpu::check(cudaGetLastError(),"check adaptive size window");
+        const auto* outside=s.outside.data();
+        if (counters_.download()[0]) {
+            gpu::DeviceArray<Code> all(n+s.outside.size());
+            thrust::merge(thrust::device,s.roots.data(),s.roots.data()+n,outside,outside+s.outside.size(),all.data());
+            s.roots.swap(all);
+            s.outside.reset();
+            s.history.clear();
+            s.work.fillBytes(0);
+            continue;
+        }
+        const auto total=local.count+s.outside.size();
+        if (total>UINT32_MAX) throw std::length_error("2D moving leaf index overflow");
+        tree_.nextCodes_.resizeDiscard(total);
+        tree_.nextLevels_.resizeDiscard(total);
+        tree_.nextFlags_.resizeDiscard(total);
+        auto zip=[](auto& level,auto& flags) {
+            return thrust::make_zip_iterator(level.data(),flags.data());
+        };
+        thrust::merge_by_key(thrust::device,local.codes,local.codes+local.count,outside,outside+s.outside.size(),
+            zip(tree_.levels_,tree_.flags_),
+            make_constant_iterator(cuda::std::make_tuple(quadtree::kBaseLevel,std::uint8_t{0})),
+            tree_.nextCodes_.data(),zip(tree_.nextLevels_,tree_.nextFlags_));
+        tree_.codes_.swap(tree_.nextCodes_);
+        tree_.levels_.swap(tree_.nextLevels_);
+        tree_.flags_.swap(tree_.nextFlags_);
+        break;
+    }
     const auto t=tree_.deviceView();
     checkSeed<<<1,1>>>(t,t.grid.pointKey(config_.seed),counters_.data());
     gpu::check(cudaGetLastError(),"check sized motion seed");
@@ -145,6 +241,7 @@ SizeWork2D AdaptiveMotion2D::sizeWork() const {
     SizeWork2D result;
     gpu::check(cudaMemcpy(&result,sizing_->work.data(),sizeof(result),cudaMemcpyDeviceToHost),
                "read size work");
+    result.roots=sizing_->roots.size();
     return result;
 }
 } // namespace mesh2d

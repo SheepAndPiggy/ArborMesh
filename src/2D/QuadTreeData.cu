@@ -88,7 +88,17 @@ __global__ void markRefinement(DeviceView tree, Level target, mesh2d::SizeFieldV
     }
     split[i] = refine;
 }
-__global__ void markBalance(DeviceView tree, std::uint32_t* split) {
+// A clipped set of complete roots can have Morton gaps. A predecessor
+// in a different root does not cover a probe into such a gap.
+__device__ bool localNeighbor(DeviceView tree,unsigned x,unsigned y,unsigned h,
+                              int dx,int dy,unsigned& j,bool partial) {
+    if (!partial) return neighbor(tree,x,y,h,dx,dy,j);
+    // The selected rectangle is strictly inside the physical domain.
+    const auto key=encode(dx<0 ? x-1 : dx>0 ? x+h : x,dy<0 ? y-1 : dy>0 ? y+h : y);
+    j=findLeaf(tree,key);
+    return j<tree.count && key<=lastDescendant(tree.grid,tree.codes[j],tree.levels[j]);
+}
+__global__ void markBalance(DeviceView tree, std::uint32_t* split,bool partial=false) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
     unsigned x, y;
@@ -97,7 +107,7 @@ __global__ void markBalance(DeviceView tree, std::uint32_t* split) {
     for (int dx = -1; dx <= 1; ++dx) for (int dy = -1; dy <= 1; ++dy) {
         if (dx == 0 && dy == 0) continue;
         unsigned j;
-        if (!neighbor(tree, x, y, size, dx, dy, j)) continue;
+        if (!localNeighbor(tree,x,y,size,dx,dy,j,partial)) continue;
         const bool face = dx == 0 || dy == 0;
         if (face && tree.levels[i] > tree.levels[j] + 1) atomicExch(split + j, 1u);
         if ((tree.flags[i] & LeafSurface) && !(tree.flags[j] & LeafSurface) && tree.levels[j] < tree.levels[i]) {
@@ -225,7 +235,7 @@ __global__ void initializeCutLevels(DeviceView tree, unsigned* targets) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < tree.count) targets[i] = tree.flags[i] & LeafSurface ? tree.levels[i] : 0;
 }
-__global__ void propagateCutLevels(DeviceView tree, const unsigned* targets, unsigned* next) {
+__global__ void propagateCutLevels(DeviceView tree,const unsigned* targets,unsigned* next,bool partial) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= tree.count) return;
     unsigned x, y;
@@ -233,7 +243,7 @@ __global__ void propagateCutLevels(DeviceView tree, const unsigned* targets, uns
     const unsigned size = cellUnits(tree.grid, tree.levels[i]);
     for (int axis = 0; axis < 2; ++axis) for (int side : {-1, 1}) {
         unsigned j;
-        if (!neighbor(tree, x, y, size, axis == 0 ? side : 0, axis == 1 ? side : 0, j)) continue;
+        if (!localNeighbor(tree,x,y,size,axis==0 ? side : 0,axis==1 ? side : 0,j,partial)) continue;
         // Fine leaves visit every portion of a coarse face. Propagate both
         // ways to cover coarse-to-fine adjacency without a neighbor list.
         atomicMax(next + i, targets[j]);
@@ -350,7 +360,7 @@ void QuadTreeData::refineMoving(mesh2d::motion::Sizing& s,Level level,bool top) 
             prior ? s.scratch.data() : nullptr,s.change,s.work.data());
         gpu::check(cudaGetLastError(),"2D moving size front");
         if (prior) prior->swap(s.scratch);
-        markBalance<<<blocks(n),block>>>(deviceView(),split_.data());
+        markBalance<<<blocks(n),block>>>(deviceView(),split_.data(),!s.outside.empty());
         gpu::check(cudaGetLastError(),"2D motion size balance");
         ++pass;
         if (!splitMarked(&s.fresh)) break;
@@ -421,7 +431,7 @@ void QuadTreeData::refineCutLayers(const mesh2d::SurfaceData& surface, unsigned 
     propagateLayers(surface.view(),layers);
 }
 void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface,unsigned layers,
-                                   gpu::DeviceArray<unsigned>* fresh) {
+                                   gpu::DeviceArray<unsigned>* fresh,bool partial) {
     if (layers == 0) return;
     if (fresh) {
         if (!surfaceFlagsValid_) throw std::logic_error("motion layer needs accurate CUT flags");
@@ -444,12 +454,12 @@ void QuadTreeData::propagateLayers(mesh2d::SurfaceView surface,unsigned layers,
         for (std::size_t layer = 0; layer < std::min<std::size_t>(layers, n); ++layer) {
             gpu::check(cudaMemcpy(next.data(), targets.data(), n * sizeof(unsigned), cudaMemcpyDeviceToDevice),
                        "copy CUT layer targets");
-            propagateCutLevels<<<blocks(n), block>>>(deviceView(), targets.data(), next.data());
+            propagateCutLevels<<<blocks(n),block>>>(deviceView(),targets.data(),next.data(),partial);
             targets.swap(next);
         }
         outputBuffer(split_,n,fresh);
         markCutLevels<<<blocks(n), block>>>(deviceView(), targets.data(), split_.data());
-        markBalance<<<blocks(n), block>>>(deviceView(), split_.data());
+        markBalance<<<blocks(n),block>>>(deviceView(),split_.data(),partial);
         gpu::check(cudaGetLastError(), "CUT level layer refinement");
     } while (splitMarked(fresh));
     surfaceFlagsValid_ = true;
