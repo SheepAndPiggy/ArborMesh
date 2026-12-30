@@ -12,7 +12,7 @@
 namespace {
 using namespace octree;
 using namespace octree::partition;
-unsigned fans=0,wrapped=0,remoteSplits=0,migrations=0;
+unsigned fans=0,wrapped=0,remoteSplits=0,migrations=0,missingQuadrants=0;
 void check(bool ok,const char* message) {if (!ok) throw std::runtime_error(message);}
 
 struct Forest {
@@ -382,6 +382,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
                       t.count,unsigned(m.ghosts.size()),unsigned(m.faces.size()),r,
                       offsets[r],ranks==2 ? offsets[1-r] : UINT64_MAX,offsets.data(),ranks};
         }
+        bool testedGap=false;
         for (auto v:views) {
             std::set<std::uint64_t> unique;
             for (unsigned i=0;i<v.faceCount;++i) {
@@ -418,6 +419,21 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
                         bit*=2;
                     }
                     check(q==a.quadrant,"quadrant");
+                    if (!testedGap && q==2) {
+                        // Keep valid, sorted neighbors on both sides of a
+                        // hole in the middle of a four-way hanging face.
+                        auto broken=border;
+                        auto& side=broken.at(a.peer);
+                        const auto it=std::lower_bound(side.leaves.begin(),side.leaves.end(),b.local,
+                            [](const HaloLeaf3D& leaf,unsigned k){return leaf.local<k;});
+                        check(it!=side.leaves.end() && it->local==b.local,"missing fixture leaf");
+                        side.labels.erase(side.labels.begin()+(it-side.leaves.begin()));
+                        side.leaves.erase(it);
+                        try {stitch(g,roots.ranges,broken);}
+                        catch (const std::invalid_argument&) {testedGap=true;}
+                        check(testedGap,"accepted incomplete hanging face");
+                        ++missingQuadrants;
+                    }
                 }
             }
             check(unique.size()==v.ghostCount,"duplicate or unused ghosts");
@@ -457,6 +473,6 @@ int main() {
         }
         std::cout<<cases<<" CPU comparisons, hanging patches "<<fans<<", periodic "<<wrapped
                  <<", remote splits "<<remoteSplits<<", changed layouts "<<migrations<<'\n';
-        check(fans && wrapped && remoteSplits && migrations,"missing interface coverage");
+        check(fans && wrapped && remoteSplits && migrations && missingQuadrants,"missing interface coverage");
     } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
 }

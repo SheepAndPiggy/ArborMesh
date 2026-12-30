@@ -305,8 +305,15 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
         }
     }
     const auto mask=unitsPerRoot(grid)-1;
+    const auto rootMask=~lastDescendant(grid,0,kBaseLevel);
     // Each worker writes its own directed rows and reads immutable borders.
     const auto match=[&](unsigned r) {
+        // On a fixed root face the shared normal bits are constant up
+        // to the shallower leaf. Tangential Morton order survives the
+        // step across the face, including a periodic wrap. Restart at
+        // each new root, where that ordering need no longer hold.
+        struct Cursor {MortonCode root=UINT64_MAX;unsigned peer=0,pos=0;};
+        Cursor cursors[6];
         const auto& a=border[r];
         auto& rows=result[r].faces;
         rows.reserve(a.leaves.size());
@@ -320,16 +327,26 @@ std::vector<Stitch> stitch(const GridGeometry& grid,std::span<const Range> range
                 if ((u[d/2]+(d&1 ? h:0))&mask) continue;
                 const auto p=probe(grid,u,h,d);
                 if (!matches(ranges[r],p,true)) continue;
-                const auto peer=owner(ranges,p);
+                auto& cursor=cursors[d];
+                const auto root=p&rootMask;
+                if (cursor.root!=root) {
+                    cursor.root=root;
+                    cursor.peer=owner(ranges,p);
+                    const auto& leaves=border[cursor.peer].leaves;
+                    auto it=std::upper_bound(leaves.begin(),leaves.end(),p,
+                        [](MortonCode key,const HaloLeaf3D& leaf) {return key<leaf.code;});
+                    if (it==leaves.begin()) throw std::invalid_argument("missing partition ghost");
+                    cursor.pos=unsigned(it-leaves.begin()-1);
+                }
+                const auto peer=cursor.peer;
                 const auto& b=border[peer];
                 auto lookup=[&](MortonCode key) {
-                    auto it=std::upper_bound(b.leaves.begin(),b.leaves.end(),key,
-                        [](MortonCode key,const HaloLeaf3D& x) {return key<x.code;});
-                    if (it==b.leaves.begin()) throw std::invalid_argument("missing partition ghost");
-                    --it;
-                    if (key>lastDescendant(grid,it->code,it->level))
+                    auto& k=cursor.pos;
+                    while (k+1<b.leaves.size() && b.leaves[k+1].code<=key) ++k;
+                    const auto& leaf=b.leaves[k];
+                    if (key<leaf.code || key>lastDescendant(grid,leaf.code,leaf.level))
                         throw std::invalid_argument("incomplete partition ghost");
-                    return unsigned(it-b.leaves.begin());
+                    return k;
                 };
                 const auto j=lookup(p);
                 const int delta=int(b.leaves[j].level)-x.level;
