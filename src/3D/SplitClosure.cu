@@ -130,20 +130,20 @@ void Requests::build(OcTreeDeviceView tree,unsigned roots,Level limit,std::span<
     }
 }
 
-std::span<const MortonCode> Requests::merge(unsigned rank) {
+std::span<const MortonCode> Requests::merge(unsigned rank,std::span<MortonCode> received) {
     const unsigned n=first[rank+1]-first[rank];
     const auto* local=n ? keys.data()+first[rank] : nullptr;
-    const auto* incoming=imports.data();
-    if (imports.empty()) return {local,n};
-    auto* end=imports.data()+imports.size();
-    if (n) end=thrust::remove_if(thrust::device,imports.data(),end,Present{local,n});
+    if (received.empty()) return {local,n};
+    auto* incoming=received.data();
+    auto* end=incoming+received.size();
+    if (n) end=thrust::remove_if(thrust::device,incoming,end,Present{local,n});
     if (end==incoming) return {local,n};
-    thrust::sort(thrust::device,imports.data(),end);
-    end=thrust::unique(thrust::device,imports.data(),end);
+    thrust::sort(thrust::device,incoming,end);
+    end=thrust::unique(thrust::device,incoming,end);
     const auto added=std::size_t(end-incoming);
     if (!n) return {incoming,added};
     gpu::DeviceArray<MortonCode> combined(n+added);
-    thrust::merge(thrust::device,local,local+n,imports.data(),end,combined.data());
+    thrust::merge(thrust::device,local,local+n,incoming,end,combined.data());
     keys.swap(combined);
     return {keys.data(),keys.size()};
 }

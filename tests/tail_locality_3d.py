@@ -106,6 +106,19 @@ def summarize(directory, cycles):
         summary['restricted_contacts'] = (
             format(statistics.median(int(r['restricted_contacts']) for r in timed), '.10g')
             if all('restricted_contacts' in r for r in timed) else '')
+        summary['balance_exchange_s'] = format(statistics.median(
+            float(r['balance_s'])+float(r['exchange_s']) for r in timed), '.10g')
+        for field in ('balance_peer_bytes','balance_host_bytes','posted_peer_bytes',
+                      'migration_peer_bytes','migration_staged_bytes'):
+            summary[field] = (format(statistics.median(int(r[field]) for r in timed), '.10g')
+                              if all(field in r for r in timed) else '')
+        for r in frames:
+            if 'posted_peer_bytes' in r:
+                peer, host = int(r['balance_peer_bytes']), int(r['balance_host_bytes'])
+                migrated = int(r['migration_peer_bytes'])+int(r['migration_staged_bytes'])
+                if (not 0<=int(r['posted_peer_bytes'])<=peer or peer+host!=int(r['halo_bytes'])
+                        or migrated!=10*int(r['migrated'])):
+                    raise ValueError(f'inconsistent transfer accounting in {path}')
         summary['p95_s'] = sorted(float(r['update_s']) for r in timed)[math.ceil(.95*len(timed))-1]
         summary['rss_kib'] = frames[-1]['rss_kib']
         summary['peak_bytes'] = '|'.join(peak[i] for i in sorted(peak))

@@ -375,7 +375,11 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" balance_s="<<s.balance<<" exchange_s="<<s.exchange
                  <<" migration_s="<<s.repartition<<" classify_s="<<s.classification
                  <<" update_s="<<update<<" write_s="<<write
-                 <<" restricted_contacts="<<s.restrictedContacts;
+                 <<" restricted_contacts="<<s.restrictedContacts
+                 <<" balance_peer_bytes="<<s.peerBytes<<" balance_host_bytes="<<s.stagedBytes
+                 <<" posted_peer_bytes="<<s.postedPeerBytes
+                 <<" migration_peer_bytes="<<s.migrationPeerBytes
+                 <<" migration_staged_bytes="<<s.migrationStagedBytes;
         if (o.changes) {
             std::uint64_t added=0,removed=0,relabeled=0,outside=0,moved=0;
             for (const auto& row:changes.roots) {

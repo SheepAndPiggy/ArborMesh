@@ -250,6 +250,7 @@ __global__ void assignZones(OcTreeDeviceView t,const unsigned* labels,const unsi
 
 struct Channel {
     bool peerCopy=false;
+    const void* posted=nullptr;
     gpu::DeviceArray<HaloLeaf3D> send;
     std::vector<HaloLeaf3D> staging;
 };
@@ -330,11 +331,13 @@ struct Part {
     gpu::DeviceArray<unsigned> contactFaces;
     std::map<unsigned,Channel> to;
     gpu::DeviceArray<HaloLeaf3D> border,ghosts;
+    std::span<const HaloLeaf3D> incoming;
     gpu::DeviceArray<unsigned> bits;
     gpu::DeviceArray<InterfaceFace3D> faces;
     gpu::DeviceArray<std::uint64_t> offsets;
     std::size_t splits=0;
     std::uint64_t peerMoved=0,reused=0,relocated=0,assembled=0;
+    std::uint64_t postedBytes=0;
     std::shared_ptr<Primary> primary;
     closure::Requests requests;
 
@@ -742,8 +745,29 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
 
     auto direct=[&] {
         if (!closure::supported(g,level)) return false;
-        s.run(stats.balance,[&](unsigned r,Part& p) {
-            p.requests.build(p.tree.deviceView(),plan.first[r+1]-plan.first[r],level,plan.ranges);
+        struct Packet {
+            unsigned from,to,first,count;
+            std::vector<MortonCode> stage;
+            const void* posted=nullptr;
+        };
+        // A split request can turn a corner and reach a non-neighbor.
+        // Prepare outgoing packets in the producer's existing phase.
+        std::vector<std::vector<Packet>> packets(ranks);
+        s.run(stats.balance,[&](unsigned src,Part& p) {
+            auto& req=p.requests;
+            req.build(p.tree.deviceView(),plan.first[src+1]-plan.first[src],level,plan.ranges);
+            if (!req.ready) return;
+            std::size_t used=0;
+            for (unsigned dst=0;dst<ranks;++dst) {
+                const auto n=req.first[dst+1]-req.first[dst];
+                if (src==dst || !n) continue;
+                auto& packet=packets[src].emplace_back(Packet{src,dst,req.first[dst],n,{}});
+                if (!peerCapable(devices[dst],devices[src],forceStaging)) packet.stage.resize(n);
+                else if (p.workspace) {
+                    packet.posted=p.exchange()->post(devices[src],req.keys.data()+packet.first,
+                                                     sizeof(MortonCode)*n,used);
+                }
+            }
         });
         for (const auto& p:s.parts) {
             stats.balanceVisits+=p->requests.visits;
@@ -751,47 +775,42 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 s.run(stats.balance,[](unsigned,Part& a){a.requests={};});
                 return false;
             }
+            stats.waves=std::max(stats.waves,p->requests.rounds);
         }
-        struct Packet {
-            unsigned from,to,first,count;
-            std::vector<MortonCode> stage;
-        };
-        // A requirement may turn a corner on its way to a coarser level.
-        // Its final owner need not be a face or edge peer of the source.
-        std::vector<Packet> packets;
         std::vector<std::size_t> counts(ranks);
-        for (unsigned src=0;src<ranks;++src) {
-            const auto& req=s.parts[src]->requests;
-            stats.waves=std::max(stats.waves,req.rounds);
-            for (unsigned dst=0;dst<ranks;++dst) {
-                const auto n=req.first[dst+1]-req.first[dst];
-                if (src==dst || !n) continue;
-                auto& packet=packets.emplace_back(Packet{src,dst,req.first[dst],n,{}});
-                counts[dst]+=n;
-                const auto bytes=sizeof(MortonCode)*n;
-                stats.waveBytes+=bytes;
-                if (peerCapable(devices[dst],devices[src],forceStaging)) stats.peerBytes+=bytes;
-                else {
-                    stats.stagedBytes+=bytes;
-                    packet.stage.resize(n);
-                }
-            }
+        std::vector<std::uint8_t> prepared(ranks,1);
+        std::vector<std::span<MortonCode>> received(ranks);
+        for (const auto& list:packets) for (const auto& packet:list) {
+            const auto bytes=sizeof(MortonCode)*packet.count;
+            counts[packet.to]+=packet.count;
+            stats.waveBytes+=bytes;
+            if (packet.posted) stats.postedPeerBytes+=bytes;
+            else prepared[packet.to]=0;
+            if (packet.stage.empty()) stats.peerBytes+=bytes;
+            else stats.stagedBytes+=bytes;
         }
         stats.peerCopy=stats.peerBytes!=0;
         if (stats.stagedBytes) s.run(stats.exchange,[&](unsigned r,Part& p) {
-            for (auto& packet:packets) if (packet.from==r && !packet.stage.empty()) {
+            for (auto& packet:packets[r]) if (!packet.stage.empty()) {
                 check(cudaMemcpy(packet.stage.data(),p.requests.keys.data()+packet.first,
                                  packet.count*sizeof(MortonCode),cudaMemcpyDeviceToHost),"stage split requests");
             }
         });
-        if (!packets.empty()) s.run(stats.exchange,[&](unsigned r,Part& p) {
-            p.requests.imports.resizeDiscard(counts[r]);
-            auto* dst=p.requests.imports.data();
-            for (const auto& packet:packets) if (packet.to==r) {
+        if (stats.waveBytes) s.run(stats.exchange,[&](unsigned r,Part& p) {
+            if (!counts[r]) return;
+            auto* inbox=prepared[r] ? static_cast<MortonCode*>(
+                p.exchange()->receiveBuffer(devices[r],counts[r]*sizeof(MortonCode))) : nullptr;
+            if (!inbox) p.requests.imports.resizeDiscard(counts[r]);
+            auto* dst=inbox ? inbox : p.requests.imports.data();
+            received[r]={dst,counts[r]};
+            for (const auto& list:packets) for (const auto& packet:list) if (packet.to==r) {
                 const auto bytes=packet.count*sizeof(MortonCode);
-                if (packet.stage.empty()) {
+                if (inbox) {
+                    check(cudaMemcpyPeerAsync(dst,devices[r],packet.posted,devices[packet.from],bytes,nullptr),
+                          "receive prepared split requests");
+                } else if (packet.stage.empty()) {
                     const auto* src=s.parts[packet.from]->requests.keys.data()+packet.first;
-                    peerTransfer(dst,devices[r],src,devices[packet.from],bytes,p.exchange());
+                    peerTransfer(dst,devices[r],src,devices[packet.from],bytes,p.exchange(),packet.posted);
                 } else check(cudaMemcpy(dst,packet.stage.data(),bytes,cudaMemcpyHostToDevice),
                              "load split requests");
                 dst+=packet.count;
@@ -799,7 +818,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         });
         s.run(stats.balance,[&](unsigned r,Part& p) {
             auto& t=p.tree;
-            const auto split=p.requests.merge(r);
+            const auto split=p.requests.merge(r,received[r]);
             const unsigned begin=plan.first[r],n=plan.first[r+1]-begin;
             const auto count=n+7ull*split.size();
             if (count<t.leafCount()) throw std::logic_error("primary split node missing");
@@ -852,7 +871,16 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     check(cudaGetLastError(),"classify partition size front");
                 }
             });
-            s.run(stats.balance,exportBoundary);
+            s.run(stats.balance,[&](unsigned r,Part& p) {
+                exportBoundary(r,p);
+                if (!p.workspace) return;
+                std::size_t used=0;
+                for (auto& [peer,channel]:p.to) if (channel.peerCopy) {
+                    const auto& send=p.outgoing(peer);
+                    channel.posted=p.exchange()->post(devices[r],send.data(),send.size()*sizeof(HaloLeaf3D),used);
+                }
+                p.postedBytes+=used;
+            });
             ++stats.waves;
             for (const auto& p:s.parts) stats.balanceVisits+=p->tree.leafCount();
             for (auto& p:s.parts) for (const auto& [peer,channel]:p->to) {
@@ -874,19 +902,34 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             });
             s.run(stats.exchange,[&](unsigned r,Part& p) {
                 std::size_t total=0;
-                for (auto peer:plan.peers[r]) total+=s.parts[peer]->outgoing(r).size();
+                bool prepared=bool(p.workspace);
+                for (auto peer:plan.peers[r]) {
+                    const auto& src=*s.parts[peer];
+                    const auto count=src.outgoing(r).size();
+                    total+=count;
+                    if (count && !src.to.at(r).posted) prepared=false;
+                }
                 if (total>UINT32_MAX) throw std::length_error("too many received boundary leaves");
-                p.ghosts.resizeDiscard(total);
+                // An overflow transfer borrows the same receive buffer.
+                // Use it in place only for a complete, prepared wave.
+                auto* inbox=prepared ? static_cast<HaloLeaf3D*>(
+                    p.exchange()->receiveBuffer(devices[r],total*sizeof(HaloLeaf3D))) : nullptr;
+                if (!inbox) p.ghosts.resizeDiscard(total);
+                auto* base=inbox ? inbox : p.ghosts.data();
+                p.incoming={base,total};
                 unsigned first=0;
                 for (auto peer:plan.peers[r]) {
                     const auto& src=*s.parts[peer];
                     const auto& send=src.outgoing(r);
                     if (send.empty()) continue;
                     const auto& channel=src.to.at(r);
-                    auto* dest=p.ghosts.data()+first;
+                    auto* dest=base+first;
                     const auto bytes=send.size()*sizeof(HaloLeaf3D);
-                    if (channel.peerCopy) {
-                        peerTransfer(dest,devices[r],send.data(),devices[peer],bytes,p.exchange());
+                    if (inbox) {
+                        check(cudaMemcpyPeerAsync(dest,devices[r],channel.posted,devices[peer],bytes,nullptr),
+                              "receive prepared boundary leaves");
+                    } else if (channel.peerCopy) {
+                        peerTransfer(dest,devices[r],send.data(),devices[peer],bytes,p.exchange(),channel.posted);
                     } else {
                         check(cudaMemcpy(dest,channel.staging.data(),bytes,cudaMemcpyHostToDevice),
                               "load staged boundary leaves");
@@ -898,9 +941,10 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 const auto t=p.tree.deviceView();
                 p.bits.resizeDiscard((t.count-1)/32+1);
                 p.bits.fillBytes(0);
-                const unsigned n=p.ghosts.size();
-                markSplits<<<blocks(std::max(t.count,n)),threads>>>(t,plan.ranges[r],p.ghosts.data(),n,p.bits.data());
+                const unsigned n=p.incoming.size();
+                markSplits<<<blocks(std::max(t.count,n)),threads>>>(t,plan.ranges[r],p.incoming.data(),n,p.bits.data());
                 check(cudaGetLastError(),"mark local and cross-partition splits");
+                p.incoming={};
                 auto& split=p.tree.split_;
                 split.resizeDiscard(t.count);
                 unpack<<<blocks(t.count),threads>>>(t.count,p.bits.data(),split.data(),useField);
@@ -1016,6 +1060,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     for (std::size_t i=0;i<seeds.size();++i)
         points[partition::owner(plan.ranges,seedKeys[i])].push_back(seeds[i]);
     if (options.sizing ? stats.migratedLeaves!=0 : !direct()) close(false);
+    for (const auto& p:s.parts) stats.postedPeerBytes+=p->postedBytes;
 
     for (unsigned r=0;r<ranks;++r) s.offsets[r+1]=s.offsets[r]+s.parts[r]->tree.leafCount();
     stats.classifiedLeaves=s.offsets.back();

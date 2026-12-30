@@ -18,6 +18,7 @@ class PeerBuffers {
     static constexpr std::size_t capacity=1u<<20;
     struct Block {
         void* data=nullptr;
+        void* outbound=nullptr;
         cudaEvent_t done=nullptr;
     };
     std::map<int,Block> blocks_;
@@ -41,13 +42,36 @@ public:
             cudaSetDevice(device);
             if (b.done) cudaEventDestroy(b.done);
             if (b.data) cudaFree(b.data);
+            if (b.outbound) cudaFree(b.outbound);
         }
         if (restore) cudaSetDevice(saved);
     }
 
-    void copy(void* dst,int to,const void* src,int from,std::size_t bytes) {
+    // One arena per sender. A completed producer phase makes every
+    // returned span visible until the receiver phase has joined.
+    const void* post(int device,const void* source,std::size_t bytes,std::size_t& used) {
+        if (!bytes || used>=capacity || bytes>capacity-used) return nullptr;
+        auto& storage=blocks_[device].outbound;
+        if (!storage) gpu::check(cudaMalloc(&storage,capacity),"allocate outbound peer buffer");
+        auto* dst=static_cast<unsigned char*>(storage)+used;
+        gpu::check(cudaMemcpyAsync(dst,source,bytes,cudaMemcpyDeviceToDevice),"prepare peer packet");
+        used+=bytes;
+        return dst;
+    }
+
+    void* receiveBuffer(int device,std::size_t bytes) {
+        return bytes && bytes<=capacity ? get(device).data : nullptr;
+    }
+
+    void copy(void* dst,int to,const void* src,int from,std::size_t bytes,const void* posted=nullptr) {
         using gpu::check;
         auto& rx=get(to);
+        if (posted) {
+            if (bytes>capacity) throw std::logic_error("peer packet exceeds prepared buffer");
+            check(cudaMemcpyPeerAsync(rx.data,to,posted,from,bytes,nullptr),"receive prepared peer packet");
+            check(cudaMemcpyAsync(dst,rx.data,bytes,cudaMemcpyDeviceToDevice),"unpack prepared peer packet");
+            return;
+        }
         try {
             for (std::size_t i=0;i<bytes;i+=capacity) {
                 const auto n=std::min(capacity,bytes-i);
@@ -76,8 +100,8 @@ public:
 };
 
 inline void peerTransfer(void* dst,int to,const void* src,int from,std::size_t bytes,
-                         PeerBuffers* buffers) {
-    if (buffers) buffers->copy(dst,to,src,from,bytes);
+                         PeerBuffers* buffers,const void* posted=nullptr) {
+    if (buffers) buffers->copy(dst,to,src,from,bytes,posted);
     else gpu::check(cudaMemcpyPeerAsync(dst,to,src,from,bytes,nullptr),"transfer partition data");
 }
 

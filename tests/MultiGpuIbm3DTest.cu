@@ -60,11 +60,25 @@ void peerPackets(int from) {
     gpu::check(cudaSetDevice(from),"bind sender");
     gpu::DeviceArray<unsigned char> source;
     source.upload(bytes);
+    partition::PeerBuffers sender;
+    constexpr unsigned limit=1u<<20;
+    std::size_t used=0;
+    const auto* a=sender.post(from,source.data(),3,used);
+    const auto* skipped=sender.post(from,source.data()+3,limit-2,used);
+    const auto* b=sender.post(from,source.data()+3,limit-3,used);
+    require(a && b && !skipped && used==limit && !sender.post(from,source.data(),1,used),
+            "invalid peer packet capacity accounting");
     gpu::check(cudaStreamSynchronize(nullptr),"finish packet input");
     gpu::check(cudaSetDevice(0),"bind receiver");
     {
         partition::PeerBuffers scratch;
         gpu::DeviceArray<unsigned char> target(bytes.size());
+        // Reverse the two segments and interleave a multi-chunk transfer.
+        scratch.copy(target.data()+3,0,source.data()+3,from,limit-3,b);
+        scratch.copy(target.data()+limit,0,source.data()+limit,from,bytes.size()-limit);
+        scratch.copy(target.data(),0,source.data(),from,3,a);
+        require(target.download()==bytes,"corrupt prepared peer packets");
+        target.fillBytes(0);
         // Odd alignment, two full packets plus a tail, then immediate reuse.
         scratch.copy(target.data()+1,0,source.data()+1,from,bytes.size()-1);
         scratch.copy(target.data(),0,source.data(),from,1);
@@ -247,6 +261,50 @@ void profile(const std::vector<int>& devices,unsigned level) {
     }
 }
 
+void wideHalo(const std::vector<int>& devices) {
+    const Domain box{{-1,-1,-1},{1,1,1}};
+    const mesh::Vec3d spacing{1,1,1};
+    const std::vector<mesh::Vec3d> seeds{{-.97,-.97,-.75}};
+    const auto axes=PeriodicAxes::X|PeriodicAxes::Y;
+    MultiGpuIbmOptions policy;
+    policy.trackMotion=true;
+    policy.sizing.emplace();
+    policy.sizing->stableContacts=true;
+    policy.sizing->gradation=2.5;
+    mesh::Geometry plate;
+    for (double z:{-.001,.001}) {
+        const auto k=unsigned(plate.positions.size());
+        plate.positions.insert(plate.positions.end(),{{-.9,-.9,z},{.9,-.9,z},{.9,.9,z},{-.9,.9,z}});
+        plate.triangles.push_back({k,k+1,k+2});
+        plate.triangles.push_back({k,k+2,k+3});
+    }
+    std::unique_ptr<MultiGpuIbm3D> mesh;
+    for (int frame=0;frame<2;++frame) {
+        gpu::check(cudaSetDevice(0),"select plate reference device");
+        if (frame) {
+            for (auto& p:plate.positions) p.x+=.015625;
+            mesh->updateGeometry(plate);
+        } else mesh=std::make_unique<MultiGpuIbm3D>(devices,box,spacing,plate,9,seeds,axes,policy);
+        surface::SurfaceData geometry(plate);
+        feature::SizeField field(geometry,1./256,1.,*policy.sizing);
+        OcTreeData tree(box,spacing,axes);
+        tree.refineToSizeField(geometry,field,9);
+        tree.classifyZonesFromSeeds(seeds);
+        mesh3d::FacePatches3D table;
+        const auto v=table.build(tree.deviceView());
+        const auto pairs=compare(*mesh,tree.download(),read(v.patches,v.count),tree.grid(),devices);
+        gpu::check(cudaSetDevice(0),"restore plate reference device");
+        const auto& stats=mesh->stats();
+        require(stats.waveBytes==stats.peerBytes+stats.stagedBytes && stats.postedPeerBytes<=stats.peerBytes,
+                "incorrect plate byte totals");
+        if (!stats.stagedBytes && (devices.size()==2 || devices.size()==4))
+            require(stats.postedPeerBytes && stats.postedPeerBytes<stats.peerBytes,"no mixed peer traffic");
+        std::cout<<"plate frame="<<frame<<" leaves="<<tree.leafCount()<<" pairs="<<pairs
+                 <<" prepared="<<stats.postedPeerBytes<<" chunked="<<stats.peerBytes-stats.postedPeerBytes
+                 <<" staged="<<stats.stagedBytes<<std::endl;
+    }
+}
+
 void moving(const std::vector<int>& devices,bool sized) {
     const Domain domain{{-4,-2,-2},{4,2,2}};
     const mesh::Vec3d spacing{1,1,1};
@@ -279,6 +337,9 @@ void moving(const std::vector<int>& devices,bool sized) {
         if (step) mesh.updateGeometry(current);
         const auto& stats=mesh.stats();
         require(stats.frame==step+1 && stats.held==(step==2),"frame sequence");
+        require(stats.waveBytes==stats.peerBytes+stats.stagedBytes &&
+                stats.postedPeerBytes==stats.peerBytes && (!policy.forceStaging || !stats.peerBytes),
+                "incorrect small packet accounting");
         if (step) {
             require(stats.changedRoots<stats.rootCount && stats.reusedLeaves,"no root reuse");
             if (!sized) require(stats.reusedLeaves>stats.rootCount,"stationary object rebuilt");
@@ -388,6 +449,10 @@ int main(int argc,char** argv) {
         require(n>=2,"set CUDA_VISIBLE_DEVICES to at least two free GPUs");
         std::vector<int> devices(n);
         std::iota(devices.begin(),devices.end(),0);
+        if (argc==2 && std::string_view(argv[1])=="--wide-halo") {
+            wideHalo(devices);
+            return 0;
+        }
         if (argc==3 && std::string_view(argv[1])=="--motion-benchmark") {
             const auto level=std::stoi(argv[2]);
             require(level>=5 && level<=10,"expected level from 5 to 10");
@@ -395,7 +460,7 @@ int main(int argc,char** argv) {
             return 0;
         }
         if (argc!=1) {
-            require(argc==4 && std::string_view(argv[1])=="--scale","usage: --scale level half-extent");
+            require(argc==4 && std::string_view(argv[1])=="--scale","usage: --scale level half-extent | --wide-halo");
             const auto level=std::stoi(argv[2]);
             const auto half=std::stod(argv[3]);
             require(level>=5 && level<=12 && (half==1.5 || half==2.),"invalid scale case");

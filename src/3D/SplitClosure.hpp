@@ -141,7 +141,7 @@ struct Requests {
     bool ready=false;
 
     void build(OcTreeDeviceView tree,unsigned roots,Level limit,std::span<const Range> ranks);
-    std::span<const MortonCode> merge(unsigned rank);
+    std::span<const MortonCode> merge(unsigned rank,std::span<MortonCode> received);
 };
 void emit(Layout layout,Output out);
 
