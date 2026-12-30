@@ -511,6 +511,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         const auto& old=prior->movingFaces;
         std::set_difference(old.begin(),old.end(),moved.begin(),moved.end(),std::back_inserter(stopped));
     }
+    const bool sameMovingSet=trackContacts && prior && stopped.empty() &&
+                             prior->movingFaces.size()==moved.size();
     if (options.trackMotion) {
         stats.workspace.resize(ranks);
         s.history=std::make_unique<FrameHistory>();
@@ -540,7 +542,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             const auto minimum=std::ldexp(h,1-int(level));
             if (trackContacts) {
                 feature::motion::ContactUpdate update{prior ? &previous->parts[r]->contactFaces : nullptr,
-                                                      s.history->movingFaces,p.contactFaces,stopped};
+                                                      s.history->movingFaces,p.contactFaces,stopped,sameMovingSet};
                 p.sizing.emplace(update.build(p.geometry,minimum,h,*options.sizing));
                 if (!r) stats.restrictedContacts=update.restricted;
             } else p.sizing.emplace(p.geometry,minimum,h,*options.sizing);

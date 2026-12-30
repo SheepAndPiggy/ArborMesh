@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -194,6 +195,48 @@ void testSharedEdgeOwnership() {
         const auto& ball=balls[2*i];
         if (ball.contact<0 || order.at(ball.contact)!=2)
             throw std::runtime_error("ordering changed the nearest contact");
+    }
+}
+
+void testPlaneBounds(double z,double next) {
+    for (int axis=0;axis<3;++axis) {
+        mesh::Geometry wall;
+        auto panel=[&](double height,double x) {
+            auto point=[&](double a,double b) {
+                if (axis==0) return mesh::Vec3d{height,x+a,b};
+                if (axis==1) return mesh::Vec3d{b,height,x+a};
+                return mesh::Vec3d{x+a,b,height};
+            };
+            const auto k=unsigned(wall.positions.size());
+            wall.positions.insert(wall.positions.end(),{point(-1,-1),point(1,-1),point(0,2)});
+            wall.triangles.push_back({k,k+1,k+2});
+        };
+        constexpr unsigned count=192;
+        for (unsigned j=0;j<count;++j) panel(z,3*j);
+        panel(next,0.);
+        panel(z+.1,3.);
+        const surface::SurfaceData data(wall);
+        feature::SizeFieldOptions settings;
+        settings.stableContacts=true;
+        const feature::SizeField field(data,.001,1.,settings);
+        const auto n=data.triangleCount();
+        gpu::DeviceArray<feature::MedialBall> reference(2*n);
+        gpu::DeviceArray<feature::FaceAdjacency> adjacency(n);
+        feature::computeFaceAdjacency(data.view(),adjacency.data());
+        feature::computeMedialAxis(data.view(),std::numeric_limits<double>::infinity(),reference.data(),
+                                   adjacency.data(),45.,data.sortedTriangleIds().data());
+        const auto expected=reference.download(),actual=field.medialBalls().download();
+        const auto ids=data.sortedTriangleIds().download();
+        for (unsigned i=0;i<2*n;++i) {
+            const auto a=actual[i],b=expected[i];
+            if (a.contact!=b.contact || a.radius!=b.radius || a.contactDistance!=b.contactDistance ||
+                a.classification!=b.classification || a.contactAngleDegrees!=b.contactAngleDegrees ||
+                !std::equal(a.center,a.center+3,b.center))
+                throw std::runtime_error("planar contact changed under hierarchy pruning");
+            if (!ids[i/2] && !(i&1) &&
+                (a.contact<0 || ids[a.contact]!=count || a.radius!=(next-z)*.5))
+                throw std::runtime_error("missed a one-ulp plane separation");
+        }
     }
 }
 
@@ -414,6 +457,10 @@ int main() {
         testMedialSizeAtBothContacts();
         testOffNormalContactSize();
         testSharedEdgeOwnership();
+        for (const double z:{.3225,-.3225,1.e8+.25,1.e-40})
+            testPlaneBounds(z,std::nextafter(z,std::numeric_limits<double>::infinity()));
+        // The two directed float bounds can have opposite signs at zero.
+        testPlaneBounds(-1.e-50,0.);
         testMovingContacts();
         mesh::Geometry geom;
         geom.positions = {{0, 0, 0}, {2, 0, 0}, {0, 2, 0}};

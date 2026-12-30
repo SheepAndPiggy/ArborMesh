@@ -3,7 +3,6 @@
 #include "SurfaceCurvature.hpp"
 
 #include <cmath>
-#include <limits>
 #include <stdexcept>
 
 namespace feature {
@@ -105,17 +104,15 @@ SizeField::SizeField(surface::LbvhView surface,double hMin,double hMax,
     computeCurvature(bvh_, options.sharpAngleDegrees, options.pointsPerCircle, hMin, hMax,
                      curvatureH_.data(), sharpEdges_.data(), adjacency.data());
     gpu::DeviceArray<int> parent(2*n-1), arrivals(n - 1);
-    arrivals.fillBytes(0);
     const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
     initLeaves<<<blocks, threads>>>(bvh_.triangleCount, hMax, gapH_.data(), parent.data(), bvh_.left,
                                     bvh_.right);
     gpu::check(cudaGetLastError(), "initialize size-field tree");
     // A short chord can belong to an arbitrarily large tangent ball. A
     // radius cap derived from hMax would discard valid gap constraints.
-    if (update) update->compute(bvh_,adjacency.data(),options.sharpAngleDegrees,tieOrder_,parent.data(),
-                                balls_.data());
-    else computeMedialAxis(bvh_, std::numeric_limits<double>::infinity(), balls_.data(),
-                           adjacency.data(), options.sharpAngleDegrees, tieOrder_);
+    motion::fieldContacts(bvh_,adjacency.data(),options.sharpAngleDegrees,tieOrder_,parent.data(),
+                          arrivals.data(),balls_.data(),update);
+    arrivals.fillBytes(0);
     applyMedialContacts<<<blocks, threads>>>(balls_.data(), bvh_.triangleCount, hMin, hMax,
                                              options.layersPerGap, gapH_.data());
     gpu::check(cudaGetLastError(), "apply medial contacts");

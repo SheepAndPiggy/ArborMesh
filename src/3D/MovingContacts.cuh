@@ -13,13 +13,16 @@ struct ContactUpdate {
     std::span<const unsigned> moved;
     gpu::DeviceArray<unsigned>& next;
     std::span<const unsigned> stopped{}; // moved on the previous step, fixed on this one
+    bool sameMovingSet=false;
     unsigned restricted=0;
 
     SizeField build(const surface::SurfaceData& wall,double minimum,double maximum,
                     const SizeFieldOptions& options);
-    void compute(surface::LbvhView wall,const FaceAdjacency* adjacency,double sharpAngle,
-                 const unsigned* inputIds,const int* parents,MedialBall* balls);
 };
+
+void fieldContacts(surface::LbvhView wall,const FaceAdjacency* adjacency,double sharpAngle,
+                   const unsigned* inputIds,const int* parents,int* scratch,MedialBall* balls,
+                   ContactUpdate* update);
 
 // A rigid transform preserves the intrinsic first contact. Several incident
 // triangles may share it. Never freeze a single rounded winner at an edge.

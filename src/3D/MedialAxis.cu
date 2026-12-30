@@ -226,10 +226,51 @@ __device__ bool separated(const TriangleD& tri, const Frame& frame, double r) {
 
 enum SearchSet : unsigned { Stationary=0, Moving=1, Stopped=2 };
 
+__device__ unsigned flatAxis(const TriangleD& t) {
+    for (unsigned a=0;a<3;++a)
+        if (t.v[0][a]==t.v[1][a] && t.v[0][a]==t.v[2][a]) return a;
+    return 3;
+}
+
+__device__ unsigned planeSlot(unsigned n,unsigned axis,float bound) {
+    const auto bits=bound==0.f ? 0u : __float_as_uint(bound);
+    const auto width=(n-1)/3;
+    return axis*width+__umulhi((bits^(bits>>16))*0x9e3779b9u,width);
+}
+
+// A slot holds one representative vertex, or a permanent conflict.
+// Different exact coordinates sharing a rounded bound (or merely a
+// hash collision) always disable the shortcut for the entire slot.
+__global__ void indexPlanes(surface::LbvhView bvh,unsigned* tags) {
+    const unsigned face=blockIdx.x*blockDim.x+threadIdx.x;
+    if (face>=unsigned(bvh.triangleCount)) return;
+    for (unsigned axis=0;axis<3;++axis) for (unsigned k=0;k<3;++k) {
+        const auto x=bvh.triangles[face].v[k][axis];
+        const float bounds[]={__double2float_rd(x),__double2float_ru(x)};
+        for (const float f:bounds) {
+            auto* slot=tags+planeSlot(bvh.triangleCount,axis,f);
+            const auto old=atomicCAS(slot,0u,3*face+k+1);
+            if (old && old!=UINT32_MAX && bvh.triangles[(old-1)/3].v[(old-1)%3][axis]!=x)
+                atomicExch(slot,UINT32_MAX);
+        }
+    }
+}
+
 template<bool moving = false, bool buildingCache = false, bool incremental = false>
 __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, Winner best,
                          int root=0, int omit=-1, unsigned* visits=nullptr,const unsigned* changed=nullptr,
-                         SearchSet subset=Stationary) {
+                         SearchSet subset=Stationary,const unsigned* planes=nullptr) {
+    auto axis=planes ? flatAxis(bvh.triangles[anchor]) : 3u;
+    bool positive=false;
+    float boundary=0.f;
+    if (axis<3) {
+        const double normal[]={frame.n.x,frame.n.y,frame.n.z};
+        positive=normal[axis]>0;
+        const auto x=bvh.triangles[anchor].v[0][axis];
+        boundary=positive ? __double2float_ru(x) : __double2float_rd(x);
+        const auto tag=planes[planeSlot(bvh.triangleCount,axis,boundary)];
+        if (!tag || tag==UINT32_MAX) axis=3;
+    }
     int stack[surface::kLbvhStackSize];
     int top = 0;
     stack[top++] = root;
@@ -246,6 +287,12 @@ __device__ Winner search(surface::LbvhView bvh, int anchor, const Frame& frame, 
             if (subset==Stationary) {
                 if (node>=bvh.triangleCount-1 && (changed[node]&Moving)) continue;
             } else if (!(changed[node]&subset)) continue;
+        }
+        // A vertex strictly beyond the anchor but inside this bound
+        // would have the same outward rounding and caused a conflict.
+        if (axis<3) {
+            const auto& box=bvh.boxes[node];
+            if ((positive ? box.hi[axis] : box.lo[axis])==boundary) continue;
         }
         if (moving && (node==omit || outsideBall(bvh.boxes[node],frame,best.radius))) continue;
         if (!seeded) {
@@ -498,6 +545,7 @@ struct History {
     const unsigned* changed=nullptr;
     unsigned* next=nullptr;
     bool stopped=false;
+    const unsigned* planes=nullptr;
 };
 
 template<bool incremental>
@@ -522,7 +570,7 @@ __global__ void medialKernel(surface::LbvhView bvh,double cap,MedialBall* balls,
             // face won the last frame. Newly stationary faces must join
             // the comparison before the new stationary winner is saved.
             auto subset=[&](SearchSet set) {
-                return search<false,false,true>(bvh,face,frame,best,0,-1,nullptr,history.changed,set);
+                return search<false,false,true>(bvh,face,frame,best,0,-1,nullptr,history.changed,set,history.planes);
             };
             if (old==UINT32_MAX || !(history.changed[base+history.inverse[old]]&Moving)) {
                 if (old!=UINT32_MAX) best.consider(bvh,history.inverse[old],frame);
@@ -534,7 +582,7 @@ __global__ void medialKernel(surface::LbvhView bvh,double cap,MedialBall* balls,
             return;
         }
     }
-    best=search(bvh,face,frame,best);
+    best=search(bvh,face,frame,best,0,-1,nullptr,nullptr,Stationary,history.planes);
     // Keep the actual zero-radius witness too. finish() intentionally
     // presents both a zero clearance and no candidate as invalid balls.
     if constexpr (incremental) history.next[slot]=best.face<0 ? UINT32_MAX : order[best.face];
@@ -870,21 +918,36 @@ void computeMedialAxis(surface::LbvhView bvh, double radiusCap, MedialBall* ball
     gpu::check(cudaGetLastError(), "classify medial contacts");
 }
 
-void motion::ContactUpdate::compute(surface::LbvhView wall,const FaceAdjacency* adjacency,
-                                    double angle,const unsigned* order,const int* parents,MedialBall* balls) {
+void motion::fieldContacts(surface::LbvhView wall,const FaceAdjacency* adjacency,double angle,
+                           const unsigned* order,const int* parents,int* scratch,MedialBall* balls,
+                           ContactUpdate* update) {
     constexpr unsigned block=128;
     const unsigned n=wall.triangleCount;
-    if (previous && (previous==&next || previous->size()!=2ull*n+1))
-        throw std::invalid_argument("changed contact history layout");
-    for (auto id:moved) if (id>=n) throw std::invalid_argument("invalid moving contact face");
-    for (auto id:stopped) if (id>=n) throw std::invalid_argument("invalid stopped contact face");
-    next.resizeDiscard(2ull*n+1);
-    gpu::check(cudaMemset(next.data()+2ull*n,0,sizeof(unsigned)),"reset contact counter");
     gpu::check(cudaMemset(balls,0,2ull*n*sizeof(MedialBall)),"initialize updated contact records");
     History history;
-    history.next=next.data();
+    // With identical motion sets only the moving anchors search the
+    // full tree. Avoid indexing every vertex for just one block of work.
+    const bool few=update && update->sameMovingSet && update->moved.size()<=block;
+    if (n>block && !few) {
+        // Borrow the internal-node counters until the size refit. The
+        // curvature builder bounds the face count by INT_MAX/3.
+        auto* tags=reinterpret_cast<unsigned*>(scratch);
+        gpu::check(cudaMemset(tags,0,(n-1)*sizeof(unsigned)),"clear support coordinates");
+        indexPlanes<<<(n+block-1)/block,block>>>(wall,tags);
+        gpu::check(cudaGetLastError(),"index exact support coordinates");
+        history.planes=tags;
+    }
     gpu::DeviceArray<unsigned> inverse,changed,ids;
-    if (previous && moved.size()<n) {
+    if (update) {
+        if (update->previous && (update->previous==&update->next || update->previous->size()!=2ull*n+1))
+            throw std::invalid_argument("changed contact history layout");
+        for (auto id:update->moved) if (id>=n) throw std::invalid_argument("invalid moving contact face");
+        for (auto id:update->stopped) if (id>=n) throw std::invalid_argument("invalid stopped contact face");
+        update->next.resizeDiscard(2ull*n+1);
+        history.next=update->next.data();
+        gpu::check(cudaMemset(history.next+2ull*n,0,sizeof(unsigned)),"reset contact counter");
+    }
+    if (update && update->previous && update->moved.size()<n) {
         inverse.resizeDiscard(n);
         changed.resizeDiscard(2ull*n-1);
         changed.fillBytes(0);
@@ -897,12 +960,17 @@ void motion::ContactUpdate::compute(surface::LbvhView wall,const FaceAdjacency* 
                                                              faces.size(),changed.data(),group);
             gpu::check(cudaGetLastError(),"mark moving contact paths");
         };
-        mark(moved,Moving);
-        mark(stopped,Stopped);
-        history={previous->data(),inverse.data(),changed.data(),next.data(),!stopped.empty()};
+        mark(update->moved,Moving);
+        mark(update->stopped,Stopped);
+        history.previous=update->previous->data();
+        history.inverse=inverse.data();
+        history.changed=changed.data();
+        history.stopped=!update->stopped.empty();
     }
     const dim3 grid((n+block-1)/block,2);
-    medialKernel<true><<<grid,block>>>(wall,std::numeric_limits<double>::infinity(),balls,order,history);
+    constexpr auto cap=std::numeric_limits<double>::infinity();
+    if (update) medialKernel<true><<<grid,block>>>(wall,cap,balls,order,history);
+    else medialKernel<false><<<grid,block>>>(wall,cap,balls,order,history);
     gpu::check(cudaGetLastError(),"update medial samples");
     classifyKernel<<<(2*n+block-1)/block,block>>>(wall,adjacency,angle,balls);
     gpu::check(cudaGetLastError(),"reclassify updated contacts");
