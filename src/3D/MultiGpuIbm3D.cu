@@ -276,7 +276,6 @@ struct Primary {
 };
 
 struct Workspace {
-    PeerBuffers exchange;
     cudaMemPool_t pool=nullptr;
     std::uint64_t high=0;
     ~Workspace() {if (pool) cudaMemPoolDestroy(pool);}
@@ -295,7 +294,7 @@ struct Workspace {
               "retain motion workspace across phases");
     }
 
-    MultiGpuIbmStats::WorkspaceMemory finish() {
+    MultiGpuIbmStats::WorkspaceMemory finish(const PeerBuffers& exchange) {
         MultiGpuIbmStats::WorkspaceMemory info;
         info.mapped=exchange.mappedBytes();
         if (!pool) return info;
@@ -324,6 +323,7 @@ struct UseWorkspace {
 
 struct Part {
     std::shared_ptr<Workspace> workspace;
+    std::shared_ptr<PeerBuffers> transport;
     std::unique_ptr<ExteriorZones> exterior;
     OcTreeData tree;
     surface::SurfaceData geometry;
@@ -342,7 +342,8 @@ struct Part {
     std::shared_ptr<Primary> primary;
     closure::Requests requests;
 
-    PeerBuffers* exchange() const {return workspace ? &workspace->exchange : nullptr;}
+    PeerBuffers* exchange() const {return transport.get();}
+    PeerSlice slot(unsigned rank) const {return transport ? transport->slice(rank) : PeerSlice{};}
 
     const gpu::DeviceArray<HaloLeaf3D>& outgoing(unsigned peer) const {
         return to.size()==1 ? border : to.at(peer).send;
@@ -532,12 +533,24 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     s.workers=prior ? previous->workers : std::make_shared<Workers>(ranks);
     for (unsigned r=0;r<ranks;++r) {
         s.parts[r]=std::make_shared<Part>();
-        if (prior) s.parts[r]->workspace=previous->parts[r]->workspace;
+        if (prior) {
+            s.parts[r]->workspace=previous->parts[r]->workspace;
+            s.parts[r]->transport=previous->parts[r]->transport;
+        } else if (region && region->initial) {
+            s.parts[r]->transport=std::move(region->initial->state_->parts[r]->transport);
+        }
     }
     stats.roots=std::chrono::duration<double>(Clock::now()-start).count();
     const bool localField=region && region->window && options.sizing;
     if (localField && region->exterior) region->limits.resize(ranks);
     s.run(stats.geometry,[&](unsigned r,Part& p) {
+        // A window transfers these buffers from its first exterior to
+        // the moving region. Avoid mapping/unmapping for a one-off tree.
+        if (!p.transport && (s.history || (region && region->exterior))) {
+            p.transport=std::make_shared<PeerBuffers>();
+            if (!forceStaging) p.transport->configure(devices[r],devices);
+        }
+        if (p.transport) p.exchange()->takeRangeBytes(); // discard any rejected frame
         // IBM needs intersections and unsigned size constraints. Curvature
         // and medial samples build their frames from the triangles directly.
         p.geometry.build(surface,{},false);
@@ -672,7 +685,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         s.history->prefix=prior->prefix;
         s.history->published.cuts=prior->published.cuts;
         s.offsets=previous->offsets;
-        s.run(stats.refine,[&](unsigned r,Part& p){stats.workspace[r]=p.workspace->finish();});
+        s.run(stats.refine,[&](unsigned r,Part& p){stats.workspace[r]=p.workspace->finish(*p.transport);});
         s.release();
         s.workers=previous->workers;
         s.parts=previous->parts;
@@ -706,7 +719,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 prior->prefix[i]-prior->prefix[prior->plan.first[src]];
             const bool peer=r!=src && peerCapable(devices[r],devices[src],forceStaging);
             auto copy=[&](auto* out,const auto* in) {
-                transfer(out+pos,devices[r],in+offset,devices[src],n*sizeof(*out),peer,staging,p.exchange());
+                transfer(out+pos,devices[r],in+offset,devices[src],n*sizeof(*out),peer,staging,
+                         p.exchange(),s.parts[src]->slot(r));
             };
             if (dirty[i]) {
                 copy(t.nextCodes_.data(),t.codes_.data());
@@ -764,9 +778,9 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                 if (src==dst || !n) continue;
                 auto& packet=packets[src].emplace_back(Packet{src,dst,req.first[dst],n,{}});
                 if (!peerCapable(devices[dst],devices[src],forceStaging)) packet.stage.resize(n);
-                else if (p.workspace) {
+                else if (p.transport) {
                     packet.posted=p.exchange()->post(devices[src],req.keys.data()+packet.first,
-                                                     sizeof(MortonCode)*n,used,devices);
+                                                     sizeof(MortonCode)*n,used);
                 }
             }
         });
@@ -811,7 +825,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     packet.posted.receive(dst,devices[r],devices[packet.from],bytes);
                 } else if (packet.stage.empty()) {
                     const auto* src=s.parts[packet.from]->requests.keys.data()+packet.first;
-                    peerTransfer(dst,devices[r],src,devices[packet.from],bytes,p.exchange(),packet.posted);
+                    peerTransfer(dst,devices[r],src,devices[packet.from],bytes,p.exchange(),packet.posted,
+                                 s.parts[packet.from]->slot(r));
                 } else check(cudaMemcpy(dst,packet.stage.data(),bytes,cudaMemcpyHostToDevice),
                              "load split requests");
                 dst+=packet.count;
@@ -874,12 +889,12 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             });
             s.run(stats.balance,[&](unsigned r,Part& p) {
                 exportBoundary(r,p);
-                if (!p.workspace) return;
+                if (!p.transport) return;
                 std::size_t used=0;
                 for (auto& [peer,channel]:p.to) if (channel.peerCopy) {
                     const auto& send=p.outgoing(peer);
                     channel.posted=p.exchange()->post(devices[r],send.data(),send.size()*sizeof(HaloLeaf3D),
-                                                      used,devices);
+                                                      used);
                 }
                 p.postedBytes+=used;
             });
@@ -905,7 +920,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             });
             s.run(stats.exchange,[&](unsigned r,Part& p) {
                 std::size_t total=0;
-                bool prepared=bool(p.workspace);
+                bool prepared=bool(p.transport);
                 for (auto peer:plan.peers[r]) {
                     const auto& src=*s.parts[peer];
                     const auto count=src.outgoing(r).size();
@@ -931,7 +946,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     if (inbox) {
                         channel.posted.receive(dest,devices[r],devices[peer],bytes);
                     } else if (channel.peerCopy) {
-                        peerTransfer(dest,devices[r],send.data(),devices[peer],bytes,p.exchange(),channel.posted);
+                        peerTransfer(dest,devices[r],send.data(),devices[peer],bytes,p.exchange(),channel.posted,
+                                     src.slot(r));
                     } else {
                         check(cudaMemcpy(dest,channel.staging.data(),bytes,cudaMemcpyHostToDevice),
                               "load staged boundary leaves");
@@ -1035,7 +1051,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                     if (peer) p.peerMoved+=slice.count;
                     auto copy=[&](auto* out,const auto* data) {
                         transfer(out+pos,devices[r],data+slice.first,devices[src],
-                                 slice.count*sizeof(*out),peer,staging,p.exchange());
+                                 slice.count*sizeof(*out),peer,staging,p.exchange(),s.parts[src]->slot(r));
                     };
                     copy(t.nextCodes_.data(),in.codes);
                     copy(t.nextLevels_.data(),in.levels);
@@ -1062,7 +1078,10 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     for (std::size_t i=0;i<seeds.size();++i)
         points[partition::owner(plan.ranges,seedKeys[i])].push_back(seeds[i]);
     if (options.sizing ? stats.migratedLeaves!=0 : !direct()) close(false);
-    for (const auto& p:s.parts) stats.postedPeerBytes+=p->postedBytes;
+    for (const auto& p:s.parts) {
+        stats.postedPeerBytes+=p->postedBytes;
+        if (p->transport) stats.mappedRangeBytes+=p->exchange()->takeRangeBytes();
+    }
 
     for (unsigned r=0;r<ranks;++r) s.offsets[r+1]=s.offsets[r]+s.parts[r]->tree.leafCount();
     stats.classifiedLeaves=s.offsets.back();
@@ -1180,7 +1199,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
             }
             p.border.reset();
         }
-        if (p.workspace) stats.workspace[r]=p.workspace->finish();
+        if (p.workspace) stats.workspace[r]=p.workspace->finish(*p.transport);
     });
     if (region) for (const auto& rows:region->shell)
         stats.hostInterfaceBytes+=2*rows.size()*sizeof(HaloLeaf3D);
@@ -1203,6 +1222,7 @@ void MultiGpuIbm3D::comparePrevious(const MultiGpuIbm3D& old,WindowChanges3D& ch
     for (auto& p:state_->parts) buffers.push_back(p->exchange());
     partition::compareWindow(old,*this,h.plan.codes,old.state_->history->published,h.published,
                              h.options.forceStaging,buffers,run,changes);
+    for (auto* buffer:buffers) state_->stats.mappedRangeBytes+=buffer->takeRangeBytes();
 }
 
 void MultiGpuIbm3D::describeExterior(std::span<const unsigned> open,WindowChanges3D& changes) {

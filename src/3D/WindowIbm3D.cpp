@@ -268,6 +268,7 @@ void addSetup(MultiGpuIbmStats& s,const MultiGpuIbmStats& b) {
     s.peerBytes+=b.peerBytes;
     s.postedPeerBytes+=b.postedPeerBytes;
     s.mappedPeerBytes+=b.mappedPeerBytes;
+    s.mappedRangeBytes+=b.mappedRangeBytes;
     s.stagedBytes+=b.stagedBytes;
     s.peerCopy|=b.peerCopy;
     s.hostInterfaceBytes+=b.hostInterfaceBytes;
@@ -421,6 +422,7 @@ struct WindowIbm3D::State {
     bool advance(const mesh::Geometry& wall,bool first,WindowChanges3D* changes,
                  const mesh::Geometry* localPrevious=nullptr) {
         Subdomain inner{&window,false,{},fieldLimits,interior};
+        if (first) inner.initial=background.get();
         if (seam) inner.seam=&*seam;
         Mesh next;
         try {

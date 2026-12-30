@@ -3,6 +3,7 @@
 #include <array>
 #include <functional>
 
+namespace octree {class MultiGpuIbm3D;}
 namespace octree::partition {
 
 // Morton order interleaves the window and its complement. Test each
@@ -51,6 +52,7 @@ struct Subdomain {
     surface::BoxD interior{};
     WindowSeam* seam=nullptr;
     std::vector<std::vector<unsigned>> rootCounts{};
+    MultiGpuIbm3D* initial=nullptr; // transfers the exterior communication buffers on first publication
 };
 void selectShell(const GridGeometry& grid,const Roots& plan,Subdomain& part);
 

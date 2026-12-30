@@ -45,6 +45,7 @@ struct MultiGpuIbmStats {
     std::uint64_t restrictedContacts=0; // per device, rays reusing the stationary search
     std::uint64_t postedPeerBytes=0; // subset of peerBytes prepared on senders
     std::uint64_t mappedPeerBytes=0; // subset of postedPeerBytes using read-only peer mappings
+    std::uint64_t mappedRangeBytes=0; // additional chunk traffic, including migration and comparison
 };
 
 // IBM on two or more distinct CUDA devices. Each device owns contiguous

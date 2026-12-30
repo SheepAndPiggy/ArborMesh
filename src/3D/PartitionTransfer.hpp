@@ -30,6 +30,11 @@ struct PostedPacket {
     }
 };
 
+struct PeerSlice {
+    void* data=nullptr;
+    std::size_t bytes=0;
+};
+
 // Owned by one receiver worker across frames. Its private pool and
 // those of its peers never need to be mapped into another GPU's context.
 class PeerBuffers {
@@ -37,14 +42,16 @@ class PeerBuffers {
     struct Block {
         void* data=nullptr;
         void* outbound=nullptr;
-        std::size_t reserved=0;
         cudaEvent_t done=nullptr;
     };
     std::map<int,Block> blocks_;
+    void* mapped_=nullptr;
+    std::size_t reserved_=0,slice_=0;
+    std::uint64_t rangeBytes_=0;
 
-    Block& get(int device) {
+    Block& get(int device,bool storage=true) {
         auto& b=blocks_[device];
-        if (!b.data) gpu::check(cudaMalloc(&b.data,capacity),"allocate peer buffer");
+        if (storage && !b.data) gpu::check(cudaMalloc(&b.data,capacity),"allocate peer buffer");
         if (!b.done) gpu::check(cudaEventCreateWithFlags(&b.done,cudaEventDisableTiming),
                                 "create peer fence");
         return b;
@@ -54,6 +61,7 @@ public:
     PeerBuffers(const PeerBuffers&)=delete;
     PeerBuffers& operator=(const PeerBuffers&)=delete;
     ~PeerBuffers() {
+        if (mapped_) unmapOutbound(mapped_,reserved_);
         if (blocks_.empty()) return;
         int saved;
         const bool restore=cudaGetDevice(&saved)==cudaSuccess;
@@ -61,39 +69,50 @@ public:
             cudaSetDevice(device);
             if (b.done) cudaEventDestroy(b.done);
             if (b.data) cudaFree(b.data);
-            if (b.reserved) unmapOutbound(b.outbound,b.reserved);
-            else if (b.outbound) cudaFree(b.outbound);
+            if (b.outbound) cudaFree(b.outbound);
         }
         if (restore) cudaSetDevice(saved);
     }
 
-    // One arena per sender. A completed producer phase makes every
-    // returned span visible until the receiver phase has joined.
-    PostedPacket post(int device,const void* source,std::size_t bytes,std::size_t& used,
-                      std::span<const int> devices) {
-        if (!bytes || used>=capacity || bytes>capacity-used) return {};
-        auto& b=blocks_[device];
-        if (!b.outbound) {
-            b.outbound=mapOutbound(device,devices,capacity,b.reserved);
-            if (!b.outbound) gpu::check(cudaMalloc(&b.outbound,capacity),"allocate outbound peer buffer");
-        }
-        auto* dst=static_cast<unsigned char*>(b.outbound)+used;
-        gpu::check(cudaMemcpyAsync(dst,source,bytes,cudaMemcpyDeviceToDevice),"prepare peer packet");
-        used+=bytes;
-        return {dst,b.reserved!=0};
+    // Do this once before any receiver starts. The prefix belongs to
+    // the producer, the suffix is partitioned by receiver rank. No
+    // receiver mutates a peer's allocator, events or buffer dictionary.
+    void configure(int owner,std::span<const int> devices) {
+        if (devices.size()<2) return;
+        mapped_=mapOutbound(owner,devices,2*capacity,reserved_);
+        if (mapped_) slice_=std::min(capacity,((reserved_-capacity)/devices.size())&~std::size_t(255));
     }
 
-    std::size_t mappedBytes() const {
-        std::size_t result=0;
-        for (const auto& [id,b]:blocks_) result+=b.reserved;
-        return result;
+    PeerSlice slice(unsigned receiver) const {
+        if (!slice_ || receiver>=(reserved_-capacity)/slice_) return {};
+        return {static_cast<unsigned char*>(mapped_)+capacity+receiver*slice_,slice_};
     }
+
+    // One arena per sender. A completed producer phase makes every
+    // returned span visible until the receiver phase has joined.
+    PostedPacket post(int device,const void* source,std::size_t bytes,std::size_t& used) {
+        if (!bytes || used>=capacity || bytes>capacity-used) return {};
+        auto* storage=mapped_;
+        if (!storage) {
+            auto& b=blocks_[device];
+            if (!b.outbound) gpu::check(cudaMalloc(&b.outbound,capacity),"allocate outbound peer buffer");
+            storage=b.outbound;
+        }
+        auto* dst=static_cast<unsigned char*>(storage)+used;
+        gpu::check(cudaMemcpyAsync(dst,source,bytes,cudaMemcpyDeviceToDevice),"prepare peer packet");
+        used+=bytes;
+        return {dst,mapped_!=nullptr};
+    }
+
+    std::size_t mappedBytes() const {return reserved_;}
+    std::uint64_t takeRangeBytes() {return std::exchange(rangeBytes_,0);}
 
     void* receiveBuffer(int device,std::size_t bytes) {
         return bytes && bytes<=capacity ? get(device).data : nullptr;
     }
 
-    void copy(void* dst,int to,const void* src,int from,std::size_t bytes,PostedPacket posted={}) {
+    void copy(void* dst,int to,const void* src,int from,std::size_t bytes,PostedPacket posted={},
+              PeerSlice slot={}) {
         using gpu::check;
         auto& rx=get(to);
         if (posted) {
@@ -102,24 +121,28 @@ public:
             check(cudaMemcpyAsync(dst,rx.data,bytes,cudaMemcpyDeviceToDevice),"unpack prepared peer packet");
             return;
         }
+        const auto limit=slot.data ? slot.bytes : capacity;
+        if (!limit || limit>capacity) throw std::logic_error("invalid peer slice");
         try {
-            for (std::size_t i=0;i<bytes;i+=capacity) {
-                const auto n=std::min(capacity,bytes-i);
+            for (std::size_t i=0;i<bytes;i+=limit) {
+                const auto n=std::min(limit,bytes-i);
                 check(cudaSetDevice(from),"select peer sender");
-                auto& tx=get(from);
+                auto& tx=get(from,!slot.data);
+                auto* packet=slot.data ? slot.data : tx.data;
                 // Do not overwrite the previous packet before the receiver
                 // has read it. An unrecorded event denotes an empty stream.
                 check(cudaStreamWaitEvent(nullptr,rx.done),"wait for peer buffer");
-                check(cudaMemcpyAsync(tx.data,static_cast<const char*>(src)+i,n,
+                check(cudaMemcpyAsync(packet,static_cast<const char*>(src)+i,n,
                                       cudaMemcpyDeviceToDevice),"pack peer data");
                 check(cudaEventRecord(tx.done),"record peer packet");
                 check(cudaSetDevice(to),"select peer receiver");
                 check(cudaStreamWaitEvent(nullptr,tx.done),"wait for peer packet");
-                check(cudaMemcpyPeerAsync(rx.data,to,tx.data,from,n,nullptr),"transfer peer packet");
+                PostedPacket{packet,bool(slot.data)}.receive(rx.data,to,from,n);
                 check(cudaEventRecord(rx.done),"release peer buffer");
                 check(cudaMemcpyAsync(static_cast<char*>(dst)+i,rx.data,n,
                                       cudaMemcpyDeviceToDevice),"unpack peer data");
             }
+            if (slot.data) rangeBytes_+=bytes;
         } catch (...) {
             cudaSetDevice(from);
             cudaStreamSynchronize(nullptr);
@@ -130,17 +153,17 @@ public:
 };
 
 inline void peerTransfer(void* dst,int to,const void* src,int from,std::size_t bytes,
-                         PeerBuffers* buffers,PostedPacket posted={}) {
-    if (buffers) buffers->copy(dst,to,src,from,bytes,posted);
+                         PeerBuffers* buffers,PostedPacket posted={},PeerSlice slot={}) {
+    if (buffers) buffers->copy(dst,to,src,from,bytes,posted,slot);
     else gpu::check(cudaMemcpyPeerAsync(dst,to,src,from,bytes,nullptr),"transfer partition data");
 }
 
 inline void transfer(void* dst,int to,const void* src,int from,std::size_t bytes,bool peer,
-              std::vector<unsigned char>& staging,PeerBuffers* buffers) {
+              std::vector<unsigned char>& staging,PeerBuffers* buffers,PeerSlice slot) {
     if (from==to) {
         gpu::check(cudaMemcpyAsync(dst,src,bytes,cudaMemcpyDeviceToDevice,nullptr),"retain local leaf range");
     } else if (peer) {
-        peerTransfer(dst,to,src,from,bytes,buffers);
+        peerTransfer(dst,to,src,from,bytes,buffers,{},slot);
     } else {
         // Bound host space even when a whole root subtree migrates.
         if (staging.empty()) staging.resize(1u<<20);

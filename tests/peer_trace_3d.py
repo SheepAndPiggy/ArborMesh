@@ -15,7 +15,7 @@ def compare(trace,log):
             frames.append(row)
     if not frames:
         raise ValueError('missing frame output')
-    reported=sum(int(r.get('mapped_peer_bytes',0)) for r in frames)
+    reported=sum(int(r.get('mapped_peer_bytes',0))+int(r.get('mapped_range_bytes',0)) for r in frames)
     with closing(sqlite3.connect(trace.resolve().as_uri()+'?mode=ro',uri=True)) as db:
         if db.execute('select count(distinct globalPid) from CUPTI_ACTIVITY_KIND_MEMCPY').fetchone()[0]!=1:
             raise ValueError('expected a single profiled process')

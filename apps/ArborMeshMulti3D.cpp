@@ -379,6 +379,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" balance_peer_bytes="<<s.peerBytes<<" balance_host_bytes="<<s.stagedBytes
                  <<" posted_peer_bytes="<<s.postedPeerBytes
                  <<" mapped_peer_bytes="<<s.mappedPeerBytes
+                 <<" mapped_range_bytes="<<s.mappedRangeBytes
                  <<" migration_peer_bytes="<<s.migrationPeerBytes
                  <<" migration_staged_bytes="<<s.migrationStagedBytes;
         if (o.changes) {

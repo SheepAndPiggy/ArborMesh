@@ -127,7 +127,8 @@ void compareWindow(const MultiGpuIbm3D& before,const MultiGpuIbm3D& after,
                 auto copy=[&](auto& buffer,auto& input) {
                     const auto bytes=old.count*sizeof(*input);
                     buffer.resizeDiscard(old.count);
-                    transfer(buffer.data(),to,input,from,bytes,peer,staging,buffers[r]);
+                    transfer(buffer.data(),to,input,from,bytes,peer,staging,buffers[r],
+                             buffers[a.rank]->slice(r));
                     traffic[r].bytes+=bytes;
                     input=buffer.data();
                 };

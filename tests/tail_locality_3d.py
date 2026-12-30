@@ -111,7 +111,7 @@ def summarize(directory, cycles):
             if all('restricted_contacts' in r for r in timed) else '')
         summary['balance_exchange_s'] = format(statistics.median(
             float(r['balance_s'])+float(r['exchange_s']) for r in timed), '.10g')
-        for field in ('balance_peer_bytes','balance_host_bytes','posted_peer_bytes','mapped_peer_bytes',
+        for field in ('balance_peer_bytes','balance_host_bytes','posted_peer_bytes','mapped_peer_bytes','mapped_range_bytes',
                       'migration_peer_bytes','migration_staged_bytes'):
             summary[field] = (format(statistics.median(int(r[field]) for r in timed), '.10g')
                               if all(field in r for r in timed) else '')

@@ -64,10 +64,11 @@ void peerPackets(int from) {
     constexpr unsigned limit=1u<<20;
     std::size_t used=0;
     const int devices[]={from,0};
-    const auto a=sender.post(from,source.data(),3,used,devices);
-    const auto skipped=sender.post(from,source.data()+3,limit-2,used,devices);
-    const auto b=sender.post(from,source.data()+3,limit-3,used,devices);
-    require(a && b && !skipped && used==limit && !sender.post(from,source.data(),1,used,devices),
+    sender.configure(from,devices);
+    const auto a=sender.post(from,source.data(),3,used);
+    const auto skipped=sender.post(from,source.data()+3,limit-2,used);
+    const auto b=sender.post(from,source.data()+3,limit-3,used);
+    require(a && b && !skipped && used==limit && !sender.post(from,source.data(),1,used),
             "invalid peer packet capacity accounting");
     gpu::check(cudaStreamSynchronize(nullptr),"finish packet input");
     gpu::check(cudaSetDevice(0),"bind receiver");
@@ -76,9 +77,10 @@ void peerPackets(int from) {
         gpu::DeviceArray<unsigned char> target(bytes.size());
         // Reverse the two segments and interleave a multi-chunk transfer.
         scratch.copy(target.data()+3,0,source.data()+3,from,limit-3,b);
-        scratch.copy(target.data()+limit,0,source.data()+limit,from,bytes.size()-limit);
+        scratch.copy(target.data()+limit,0,source.data()+limit,from,bytes.size()-limit,{},sender.slice(1));
         scratch.copy(target.data(),0,source.data(),from,3,a);
         require(target.download()==bytes,"corrupt prepared peer packets");
+        require(scratch.takeRangeBytes()==(a.mapped ? bytes.size()-limit : 0),"incorrect mapped range count");
         target.fillBytes(0);
         // Odd alignment, two full packets plus a tail, then immediate reuse.
         scratch.copy(target.data()+1,0,source.data()+1,from,bytes.size()-1);
@@ -303,7 +305,8 @@ void wideHalo(const std::vector<int>& devices) {
             require(stats.postedPeerBytes && stats.postedPeerBytes<stats.peerBytes,"no mixed peer traffic");
         std::cout<<"plate frame="<<frame<<" leaves="<<tree.leafCount()<<" pairs="<<pairs
                  <<" prepared="<<stats.postedPeerBytes<<" chunked="<<stats.peerBytes-stats.postedPeerBytes
-                 <<" staged="<<stats.stagedBytes<<" mapped="<<stats.mappedPeerBytes<<std::endl;
+                 <<" staged="<<stats.stagedBytes<<" mapped="<<stats.mappedPeerBytes
+                 <<" mapped_chunks="<<stats.mappedRangeBytes<<std::endl;
     }
 }
 
