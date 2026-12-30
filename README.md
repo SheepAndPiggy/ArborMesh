@@ -382,7 +382,7 @@ IBM 使用重复的 `--surface` 或 `--stl`，去掉 `--donors`。两种模式�
 
 ## 三维大规模动网格分区
 
-只需要完整 IBM 背景和 CUT 时，C++ 调用方可设 `MotionGrid3D::classifyZones=false` 跳过连通分区。公开头 `ArborMesh3D.hpp` 提供当前物面、独立邻接和可跨帧持有的 GPU 快照。参见[三维接入与生命周期](docs/mesh-access-3d.md)。
+只需要完整 IBM 背景和 CUT 时，C++ 调用方可设 `MotionGrid3D::classifyZones=false` 跳过连通分区。此时若未设置 `sizing`，满展向物面的包络可以接触周期轴两端，所有顶点仍须留在主域内。公开头 `ArborMesh3D.hpp` 提供当前物面、独立邻接和可跨帧持有的 GPU 快照。参见[三维接入与生命周期](docs/mesh-access-3d.md)。
 
 只读取设备数组时使用 `deviceView()`，需要完整邻接时调用 `deviceMesh()`。参见[双翼 L5、L7、L8 耗时和显存](docs/local-partition-3d.md)。
 

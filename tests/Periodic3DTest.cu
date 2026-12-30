@@ -192,6 +192,72 @@ void zones() {
     }
 }
 
+void fullSpan() {
+    const mesh::Geometry plate{{{-.5,-.12,-1},{.5,.12,-1},{.5,.12,1},{-.5,-.12,1}},
+                               {{0,1,2},{2,3,0}}};
+    MotionGrid3D cfg{{{-1,-1,-1},{1,1,1}},{1,.5,1},{},4,{{-.75,-.5,-1},{.75,.5,1}},1};
+    cfg.periodic=A::Z;
+    cfg.classifyZones=false;
+    auto reject=[](const MotionGrid3D& q,bool overset=false) {
+        const auto grid=OcTreeData::describeGrid(q.domain,q.root,overset,q.periodic);
+        try {motionRegion(q,grid);}
+        catch (const std::invalid_argument&) {return;}
+        throw std::runtime_error("unexpected permission to touch a domain endpoint");
+    };
+    auto bad=cfg;
+    bad.periodic=A::X;
+    reject(bad);
+    bad=cfg;
+    bad.classifyZones=true;
+    reject(bad);
+    bad=cfg;
+    bad.sizing.emplace();
+    reject(bad);
+    reject(cfg,true);
+    bad=cfg;
+    bad.envelope.max.z=std::nextafter(1.,2.);
+    reject(bad);
+    bad=cfg;
+    bad.envelope.min.x=-1;
+    reject(bad);
+
+    FixedMotion3D fixed(cfg,plate);
+    AdaptiveMotion3D adaptive(cfg,plate);
+    auto cuts=[&](const OcTreeHostData& data) {
+        std::vector<MortonCode> codes;
+        for (unsigned i=0;i<data.flags.size();++i) if (data.flags[i]&LeafSurface) {
+            check(data.levels[i]==cfg.level,"coarse full-span CUT");
+            codes.push_back(data.codes[i]);
+        }
+        return codes;
+    };
+    for (double offset:{0.,.2,-.2,0.}) {
+        const Pose3D pose{{},{0,0,1},offset,{offset,0,0}};
+        auto g=plate;
+        transform(g,pose);
+        surface::SurfaceData wall(g);
+        OcTreeData tree(cfg.domain,cfg.root,cfg.periodic);
+        tree.refineToSurface(wall,cfg.level);
+        tree.balance();
+        tree.refineCutLayers(wall,cfg.layers);
+        const auto ref=tree.download();
+        const auto a=adaptive.updateDevice(pose),f=fixed.updateDevice(pose);
+        check(!a.zones && !f.zones,"full-span topology unexpectedly classified");
+        verify(adaptive.tree());
+        verify(fixed.tree());
+        const auto actual=adaptive.tree().download();
+        check(actual.codes==ref.codes && actual.levels==ref.levels && actual.flags==ref.flags,
+              "full-span motion differs from static rebuild");
+        check(!cuts(ref).empty() && cuts(ref)==cuts(fixed.tree().download()),"fixed full-span CUT keys");
+    }
+    Pose3D outside;
+    outside.translation.z=1.e-9;
+    bool rejected=false;
+    try {adaptive.updateDevice(outside);}
+    catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected,"full-span wall left domain");
+}
+
 void motion() {
     const mesh::Geometry wall{{{.012,.014,.04},{.18,.018,.045},{.02,.17,.05},{.035,.025,.22}},
                               {{0,2,1},{0,1,3},{1,2,3},{2,0,3}}};
@@ -248,6 +314,7 @@ void motion() {
 int main() try {
     probeAndBalance();
     zones();
+    fullSpan();
     motion();
     std::cout<<"periodic pairing, wrapping, balance, connected components and moving layers passed\n";
 } catch (const std::exception& e) {

@@ -110,8 +110,14 @@ Domain motionEnvelope(const mesh::Geometry& wall, const std::vector<Pose3D>& pos
 refine::RefineRegion motionRegion(const MotionGrid3D& cfg, const GridGeometry& grid) {
     const auto& [a,b] = cfg.envelope;
     const auto& [lo,hi] = cfg.domain;
+    // A topology-only IBM surface can end on a periodic plane. Its
+    // triangles still live in the primary domain, with no image copies.
+    const auto outside=[&](int axis,double x,double y,double lower,double upper) {
+        const bool closed=!grid.overset && !cfg.classifyZones && !cfg.sizing && grid.isPeriodic(axis);
+        return closed ? x<lower || y>upper : x<=lower || y>=upper;
+    };
     if (!finite(a) || !finite(b) || a.x > b.x || a.y > b.y || a.z > b.z ||
-        a.x <= lo.x || a.y <= lo.y || a.z <= lo.z || b.x >= hi.x || b.y >= hi.y || b.z >= hi.z ||
+        outside(0,a.x,b.x,lo.x,hi.x) || outside(1,a.y,b.y,lo.y,hi.y) || outside(2,a.z,b.z,lo.z,hi.z) ||
         !cfg.level || cfg.level > grid.unitLevel) {
         throw std::invalid_argument("invalid level or motion envelope outside domain");
     }
