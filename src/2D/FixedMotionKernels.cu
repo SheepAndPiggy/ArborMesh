@@ -4,6 +4,7 @@
 #include <cub/device/device_scan.cuh>
 #include "AdaptiveTree.cuh"
 #include "MotionPose.cuh"
+#include "MotionSizing.hpp"
 
 namespace mesh2d {
 namespace {
@@ -14,13 +15,43 @@ __device__ unsigned locate(DeviceView tree, unsigned x, unsigned y) {
     return quadtree::findLeaf(tree,quadtree::encode(x,y));
 }
 
-__global__ void cacheFaces(DeviceView tree, unsigned* neighbors) {
+// The previous-index buffer is unused until packLayout. Borrow it for
+// the current indices of unrefined roots, then overwrite it completely.
+__global__ void indexRoots(DeviceView tree,unsigned* roots) {
+    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i>=tree.count || tree.levels[i]!=quadtree::kBaseLevel) return;
+    unsigned x,y;
+    quadtree::decode(tree.codes[i],x,y);
+    const auto h=quadtree::cellUnits(tree.grid,quadtree::kBaseLevel);
+    roots[(y/h)*tree.grid.rootCount[0]+x/h]=i;
+}
+
+template<bool cropped=false>
+__global__ void cacheFaces(DeviceView tree,unsigned* neighbors,motion::Sizing::Window window={},
+                           const unsigned* roots=nullptr,unsigned* parents=nullptr) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= tree.count) return;
     unsigned x,y;
     quadtree::decode(tree.codes[i],x,y);
     const auto size = quadtree::cellUnits(tree.grid,tree.levels[i]);
     const std::size_t n = tree.count;
+    if constexpr (cropped) {
+        if (!window(tree.codes[i])) {
+            // A strictly interior rectangle leaves a connected exterior.
+            // The checked inner rim guarantees all four neighbors are L1.
+            parents[i]=0;
+            const auto g=tree.grid;
+            const auto nx=g.rootCount[0],ny=g.rootCount[1];
+            const unsigned a=x/size,b=y/size;
+            for (unsigned d=0;d<4;++d) {
+                unsigned u=a+(d==0 ? -1 : d==1 ? 1 : 0);
+                unsigned v=b+(d==2 ? -1 : d==3 ? 1 : 0);
+                neighbors[d*n+i]=g.wrap(u,nx,0) && g.wrap(v,ny,1) ? roots[v*nx+u] : i;
+            }
+            return;
+        }
+        parents[i]=i;
+    }
     for (unsigned d=0;d<4;++d) {
         unsigned j=i;
         const int sign=d%2 ? 1 : -1;
@@ -76,14 +107,23 @@ __global__ void reset(unsigned n, unsigned* parents) {
 // Join roots only. Losing a race requires retrying that edge, not another
 // global sweep. Every fine side visits its coarse neighbor.
 template<class Flag>
-__global__ void join(unsigned n, const unsigned* neighbors, const Flag* mask, unsigned* parents) {
-    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=n || mask[i]) return;
+__device__ void joinLeaf(unsigned i,unsigned n,const unsigned* neighbors,const Flag* mask,unsigned* parents) {
+    if (mask[i]) return;
     for (int f=0;f<4;++f) {
         const auto j = neighbors[std::size_t(f)*n+i];
         if (i==j || mask[j]) continue;
         components::unite(parents,i,j);
     }
+}
+template<class Flag>
+__global__ void join(unsigned n, const unsigned* neighbors, const Flag* mask, unsigned* parents) {
+    const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n) joinLeaf(i,n,neighbors,mask,parents);
+}
+__global__ void joinWindow(DeviceView tree,const quadtree::MortonCode* active,unsigned count,
+                           const unsigned* neighbors,unsigned* parents) {
+    const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
+    if (k<count) joinLeaf(quadtree::findLeaf(tree,active[k]),tree.count,neighbors,tree.flags,parents);
 }
 template<class Flag>
 __global__ void label(unsigned n, unsigned seed, unsigned* parents, const Flag* mask, std::uint8_t* zones) {
@@ -200,10 +240,20 @@ void AdaptiveMotion2D::classify() {
     reserve(tree_.zones_,n);
     tree_.zones_.resizeDiscard(n);
     auto view=tree_.deviceView();
-    cacheFaces<<<blocks,threads>>>(view,neighbors_.data());
+    if (sizing_ && !sizing_->outside.empty()) {
+        // The dense merge swaps its compact input into nextCodes_.
+        const auto& active=tree_.nextCodes_;
+        indexRoots<<<blocks,threads>>>(view,devicePrevious_.data());
+        cacheFaces<true><<<blocks,threads>>>(view,neighbors_.data(),sizing_->window,
+                                            devicePrevious_.data(),parents_.data());
+        joinWindow<<<(active.size()-1)/threads+1,threads>>>(view,active.data(),active.size(),
+                                                           neighbors_.data(),parents_.data());
+    } else {
+        cacheFaces<<<blocks,threads>>>(view,neighbors_.data());
+        reset<<<blocks,threads>>>(n,parents_.data());
+        join<<<blocks,threads>>>(n,neighbors_.data(),view.flags,parents_.data());
+    }
     seedIndex<<<1,1>>>(view,x,y,counters_.data());
-    reset<<<blocks,threads>>>(n,parents_.data());
-    join<<<blocks,threads>>>(n,neighbors_.data(),view.flags,parents_.data());
     packZones<<<blocks,threads>>>(view,counters_.data(),parents_.data(),tree_.zones_.data());
     packLayout<<<blocks,threads>>>(view,tree_.zones_.data(),packed_.data(),keysNow_.data(),
                                   keysLast_.data(),view_.leaves.count,devicePrevious_.data());

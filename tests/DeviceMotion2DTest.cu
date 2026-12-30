@@ -93,6 +93,8 @@ void verify(const MotionGrid& cfg,const Body& input,const std::vector<Pose2D>& p
                 const auto roots=v.leaves.grid.rootCount[0]*v.leaves.grid.rootCount[1];
                 check(grid.sizeWork().roots && grid.sizeWork().roots<roots && eager.sizeWork().roots==roots,
                       "expected local and complete size fronts");
+                check(copy(v.neighbors,4ull*v.leaves.count)==copy(eager.deviceView().neighbors,4ull*v.leaves.count),
+                      "window changed a face neighbor");
             }
         }
         if (cfg.sizing && i<=2) check(v.unchanged==(i!=0),"held frame not reused");
@@ -203,6 +205,31 @@ void compareScale(MotionGrid cfg,const Body& input,const std::vector<Pose2D>& po
     }
 }
 
+void enclosedSeed() {
+    const Geometry rings{{{{-.7,-.6},{.7,-.6},{.7,.6},{-.7,.6}},
+                          {{-.3,-.3},{-.3,.3},{.3,.3},{.3,-.3}}}};
+    MotionGrid cfg{{{-8.125,-6.25},{7.875,7.25}},{.25,.125},{0,0},5,{{-1,-1},{1,1}},2};
+    cfg.sizing=SizeFieldOptions{};
+    cfg.sizing->gradation=1.5;
+    for (unsigned axes=0;axes<4;++axes) {
+        cfg.periodic=quadtree::PeriodicAxes(axes);
+        AdaptiveMotion2D local(cfg,rings);
+        auto full=cfg;
+        full.envelope.hi.x=cfg.domain.max.x-.01;
+        AdaptiveMotion2D reference(full,rings);
+        for (double angle:{0.,.21,-.13}) {
+            const Pose2D pose{{0,0},angle,{.02,-.04}};
+            const auto a=local.updateDevice(pose),b=reference.updateDevice(pose);
+            const auto zones=copy(a.zones,a.leaves.count);
+            check(local.sizeWork().roots<reference.sizeWork().roots && zones.front()==mesh::GEOM_ZONE &&
+                  zones==copy(b.zones,b.leaves.count) &&
+                  copy(a.neighbors,4ull*a.leaves.count)==copy(b.neighbors,4ull*b.leaves.count) &&
+                  copy(a.previous,a.leaves.count)==copy(b.previous,b.leaves.count),
+                  "enclosed seed or periodic exterior mismatch");
+        }
+    }
+}
+
 void sizingFallback() {
     // The diagonal strip fits when posed, but its conservative rotated
     // BVH box reaches far beyond the narrow physical envelope.
@@ -277,6 +304,7 @@ int main(int argc,char** argv) {
         verify<AdaptiveMotion2D>(cfg,wall,poses,true);
         verify<AdaptiveMotion2D>(cfg,body,poses,true);
         sizingFallback();
+        enclosedSeed();
         std::cout<<"Device geometry, links and sparse downloads verified\n";
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';
