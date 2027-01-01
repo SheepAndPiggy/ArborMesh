@@ -73,6 +73,60 @@ unsigned owner(std::span<const Range> ranges,MortonCode key) {
 }
 
 namespace {
+// A contiguous interval of whole roots is a union of aligned Morton
+// octants. Clip out holes in the rectangular lattice. A periodic contact
+// can cross one or two axes (IBM edges), but not a corner alone.
+bool touching(const RootWindow3D& x,const RootWindow3D& y,const GridGeometry& g) {
+    unsigned separated=0;
+    for (int a=0;a<3;++a) {
+        if (x.begin[a]<y.end[a] && y.begin[a]<x.end[a]) continue;
+        if (++separated>2) return false;
+        if (x.end[a]==y.begin[a] || y.end[a]==x.begin[a]) continue;
+        if (!g.isPeriodic(a) || !((!x.begin[a] && y.end[a]==g.rootCount[a]) ||
+                                 (!y.begin[a] && x.end[a]==g.rootCount[a]))) return false;
+    }
+    return true;
+}
+
+bool discoverBoxes(Roots& plan,const GridGeometry& g) {
+    // Bound even the worst-case pair count by the 18 probes per root
+    // of the direct traversal. Very fragmented layouts retain that path.
+    const auto ranks=plan.ranges.size();
+    const auto budget=36ull*plan.codes.size();
+    if (ranks*ranks>budget) return false;
+    const auto shift=3*(g.unitLevel-kBaseLevel);
+    std::vector<std::vector<RootWindow3D>> boxes(ranks);
+    std::uint64_t count=0;
+    for (unsigned r=0;r<ranks;++r) {
+        auto first=plan.ranges[r].first>>shift;
+        const auto end=(plan.ranges[r].last>>shift)+1;
+        while (first<end) {
+            const unsigned depth=std::min(unsigned(std::countr_zero(first)),
+                                          unsigned(std::bit_width(end-first)-1))/3;
+            RootWindow3D box;
+            auto& p=box.begin;
+            morton::decode(first,p[0],p[1],p[2]);
+            first+=MortonCode{1}<<(3*depth);
+            if (p[0]>=g.rootCount[0] || p[1]>=g.rootCount[1] || p[2]>=g.rootCount[2]) continue;
+            for (int a=0;a<3;++a) box.end[a]=std::min(g.rootCount[a],p[a]+(1u<<depth));
+            boxes[r].push_back(box);
+            ++count;
+            if (count*count>budget) return false;
+        }
+    }
+    for (auto& peers:plan.peers) peers.clear();
+    for (unsigned r=0;r<ranks;++r) for (unsigned s=0;s<r;++s) {
+        for (const auto& a:boxes[r]) {
+            if (std::any_of(boxes[s].begin(),boxes[s].end(),[&](const auto& b){return touching(a,b,g);})) {
+                plan.peers[r].push_back(s);
+                plan.peers[s].push_back(r);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 void discover(Roots& plan,const GridGeometry& g) {
     const auto& codes=plan.codes;
     const auto h=unitsPerRoot(g);
@@ -83,6 +137,7 @@ void discover(Roots& plan,const GridGeometry& g) {
         plan.ranges.push_back({codes[plan.first[r]],lastDescendant(g,codes[plan.first[r+1]-1],kBaseLevel),
                                plan.region});
     }
+    if (plan.region.hi==UINT64_MAX && discoverBoxes(plan,g)) return;
     // Rectangular domains can have holes in the Morton sequence. Discover
     // the actual face and edge partners, including wrapped nonconsecutive ranks.
     for (unsigned r=0;r<ranks;++r) {
@@ -202,7 +257,8 @@ Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> b
     }
     if (!ranks || total<ranks || total>UINT32_MAX)
         throw std::invalid_argument("partition requires at least one root per device and 32-bit root indices");
-    plan.codes.reserve(total);
+    if (blocks.empty()) plan.codes=rootInterval(g,0,unsigned(total));
+    else plan.codes.reserve(total);
     auto append=[&](const RootWindow3D& box) {
         for (unsigned z=box.begin[2];z<box.end[2];++z)
             for (unsigned y=box.begin[1];y<box.end[1];++y)
@@ -211,10 +267,10 @@ Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> b
                     if (!exterior || plan.region.contains(code)) plan.codes.push_back(code);
                 }
     };
-    if (blocks.empty() || exterior) append({{0,0,0},{g.rootCount[0],g.rootCount[1],g.rootCount[2]}});
+    if (!blocks.empty() && exterior) append({{0,0,0},{g.rootCount[0],g.rootCount[1],g.rootCount[2]}});
     else for (const auto& block:blocks) append(block.roots);
     auto& codes=plan.codes;
-    std::sort(codes.begin(),codes.end());
+    if (!blocks.empty()) std::sort(codes.begin(),codes.end());
     for (std::uint64_t i=0;i<=ranks;++i) plan.first.push_back(unsigned(total*i/ranks));
     discover(plan,g);
     return plan;

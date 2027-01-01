@@ -29,6 +29,62 @@ GridGeometry lattice(unsigned roots) {
     return g;
 }
 
+// Reference enumerates every root and all 18 face/edge directions.
+void checkPeers() {
+    unsigned cases=0;
+    for (auto [nx,ny,nz]:std::initializer_list<std::array<unsigned,3>>{
+        {1,1,23},{5,9,3},{11,3,7},{32,16,8},{31,27,11},{8,8,8}}) {
+        GridGeometry g;
+        g.rootCount[0]=nx; g.rootCount[1]=ny; g.rootCount[2]=nz;
+        g.unitLevel=22-std::bit_width(std::max({nx,ny,nz})-1);
+        const auto h=unitsPerRoot(g);
+        for (int d=0;d<3;++d) g.unitCount[d]=g.rootCount[d]*h;
+        for (unsigned axes=0;axes<8;++axes) for (unsigned ranks:{1,2,3,5,8,17}) {
+            g.periodic=PeriodicAxes(axes);
+            auto plan=divide(g,ranks);
+            auto verify=[&] {
+                std::vector<std::vector<bool>> expected(ranks,std::vector<bool>(ranks));
+                for (unsigned i=0;i<plan.codes.size();++i) {
+                    const auto p=plan.codes[i];
+                    const auto r=owner(plan.ranges,p);
+                    unsigned u[3];
+                    morton::decode(p,u[0],u[1],u[2]);
+                    for (int dx=-1;dx<=1;++dx) for (int dy=-1;dy<=1;++dy)
+                        for (int dz=-1;dz<=1;++dz) {
+                            if (dx && dy && dz) continue;
+                            const int step[]={dx,dy,dz};
+                            unsigned q[3];
+                            bool valid=true;
+                            for (int a=0;a<3;++a) {
+                                int k=int(u[a]/h)+step[a];
+                                const int n=int(g.rootCount[a]);
+                                if (!g.isPeriodic(a) && (k<0 || k>=n)) valid=false;
+                                q[a]=unsigned((k+n)%n)*h;
+                            }
+                            if (!valid) continue;
+                            const auto s=owner(plan.ranges,morton::encode(q[0],q[1],q[2]));
+                            if (r!=s) expected[r][s]=true;
+                        }
+                }
+                for (unsigned r=0;r<ranks;++r) {
+                    std::vector<unsigned> row;
+                    for (unsigned s=0;s<ranks;++s) if (expected[r][s]) row.push_back(s);
+                    check(row==plan.peers[r],"clipped Morton peer set differs from full stencil");
+                }
+                ++cases;
+            };
+            verify();
+            if (ranks>1) {
+                std::vector<unsigned> weights(plan.codes.size());
+                for (unsigned i=0;i<weights.size();++i) weights[i]=i<weights.size()/3 ? 37 : 1;
+                rebalance(plan,g,weights);
+                verify();
+            }
+        }
+    }
+    std::cout<<cases<<" root peer comparisons passed\n";
+}
+
 void checkIntervals() {
     // Independent enumerate-and-sort reference, including skinny lattices,
     // partial octants, cuts through complete octants and high Morton bits.
@@ -106,6 +162,7 @@ Migration test(std::span<const unsigned> w,unsigned ranks) {
 int main() {
     try {
         checkIntervals();
+        checkPeers();
         auto grid=lattice(8);
         grid.upper[0]=8; grid.upper[1]=grid.upper[2]=1;
         const auto plan=divide(grid,4);
