@@ -78,6 +78,12 @@ public:
                 const mesh::Geometry& wall,Level level,std::span<const mesh::Vec3d> seeds,
                 std::span<const RootWindow3D> windows,PeriodicAxes axes=PeriodicAxes::None,
                 const MultiGpuIbmOptions& options={});
+    // Opt-in nested layout: exterior (0), retained part of window (1),
+    // moving patch (2). On guard failure retry the original window.
+    WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
+                const mesh::Geometry& wall,Level level,std::span<const mesh::Vec3d> seeds,
+                RootWindow3D window,RootWindow3D patch,PeriodicAxes axes,
+                const MultiGpuIbmOptions& options={});
     ~WindowIbm3D();
     void updateGeometry(const mesh::Geometry& wall);
     // Optional sparse report. A rejected update leaves both the mesh
@@ -90,6 +96,9 @@ public:
     unsigned regionCount() const;
     const MultiGpuIbm3D& region(unsigned i) const;
     WindowFaces3D boundary(unsigned i,unsigned rank) const;
+    // Reverse rows are in boundary(other, peer, i). Query both sides
+    // of region 1 explicitly when consuming a three-region layout.
+    WindowFaces3D boundary(unsigned i,unsigned rank,unsigned other) const;
     const MultiGpuIbmStats& stats() const;
     void write(const std::filesystem::path& directory,bool inlineVtu=false) const;
 private:

@@ -26,6 +26,7 @@ struct Region {
     bool exterior=false;
     unsigned count=0;
     const WindowBlock* extra=nullptr;
+    MortonCode holeLo=0,holeHi=UINT64_MAX;
     OCTREE_HD static bool covers(MortonCode key,MortonCode lo,MortonCode hi) {
         bool inside=true;
         for (int d=0;d<3;++d) {
@@ -36,6 +37,7 @@ struct Region {
     }
     OCTREE_HD bool contains(MortonCode key) const {
         if (hi==UINT64_MAX) return true;
+        if (holeHi!=UINT64_MAX && covers(key,holeLo,holeHi)) return false;
         bool inside=covers(key,lo,hi);
         for (unsigned i=0;!inside && i<count;++i) inside=covers(key,extra[i].lo,extra[i].hi);
         return inside!=exterior;
@@ -59,7 +61,8 @@ struct Roots {
 };
 Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=nullptr,bool exterior=false);
 // Blocks must outlive the resulting ranges and their copies.
-Roots divide(const GridGeometry& grid,unsigned ranks,std::span<const WindowBlock> blocks,bool exterior);
+Roots divide(const GridGeometry& grid,unsigned ranks,std::span<const WindowBlock> blocks,bool exterior,
+             const WindowBlock* hole=nullptr);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
 // Half-open ranks within the sorted full-domain root sequence.
 std::vector<MortonCode> rootInterval(const GridGeometry& grid,unsigned begin,unsigned end);
@@ -76,6 +79,7 @@ struct Subdomain {
     WindowSeam* seam=nullptr;
     std::vector<std::vector<unsigned>> rootCounts{};
     MultiGpuIbm3D* initial=nullptr; // transfers the exterior communication buffers on first publication
+    const WindowBlock* hole=nullptr; // inner cutout of a retained window
 };
 void selectShell(const GridGeometry& grid,const Roots& plan,Subdomain& part);
 

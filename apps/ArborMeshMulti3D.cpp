@@ -28,7 +28,7 @@ struct Options {
     std::vector<int> devices;
     std::string surface,out,motion,deform;
     std::vector<std::string> others;
-    bool independent=false,changes=false,automaticWindow=false;
+    bool independent=false,changes=false,automaticWindow=false,localUpdates=false;
     mesh::Vec3d pivot{},axis{0,0,1};
     unsigned every=1;
     octree::Domain domain{};
@@ -109,6 +109,7 @@ Options parse(int argc,char** argv) {
         }
         else if (key=="--seed") point(o.seeds.emplace_back());
         else if (key=="--out") o.out=next();
+        else if (key=="--local-updates") o.localUpdates=true;
         else if (key=="--host-staging") o.policy.forceStaging=true;
         else if (key=="--rebalance") o.policy.rebalance=true;
         else if (key=="--predict-load") o.policy.predict=true;
@@ -146,6 +147,8 @@ Options parse(int argc,char** argv) {
     if (!o.others.empty() && !o.policy.trackMotion)
         throw std::invalid_argument("multiple surfaces require a trajectory");
     if (o.window && !o.policy.trackMotion) throw std::invalid_argument("--window-roots needs a trajectory");
+    if (o.localUpdates && (!o.window || o.automaticWindow))
+        throw std::invalid_argument("--local-updates needs explicit --window-roots bounds");
     if (o.changes && !o.window) throw std::invalid_argument("--changes needs --window-roots");
     if (o.policy.trackMotion && ((!o.window && o.devices.size()<2) || o.repeat))
         throw std::invalid_argument("moving IBM needs --devices without --repeat");
@@ -219,7 +222,8 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
     }
     std::vector<octree::VertexUpdate3D> edits;
     std::vector<octree::RootWindow3D> selected;
-    if (o.automaticWindow) {
+    std::optional<octree::RootWindow3D> patch;
+    if (o.automaticWindow || o.localUpdates) {
         std::vector<octree::MotionBounds3D> bounds;
         for (std::size_t b=0;b<bodies.size();++b) if (!fixed[b]) {
             const auto& ids=support[b];
@@ -238,12 +242,19 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         }
         const auto grid=octree::OcTreeData::describeGrid(o.domain,size,false,axes);
         selected=octree::MotionBounds3D::selectWindows(bounds,grid,o.level,o.policy);
+        if (o.localUpdates) {
+            if (selected.size()==1) patch=selected.front();
+            selected.clear();
+            selected.push_back(o.window.value());
+        }
         std::cout<<"window_roots=";
         for (const auto& box:selected) {
             if (&box!=&selected.front()) std::cout<<'|';
             std::cout<<box.begin[0]<<','<<box.begin[1]<<','<<box.begin[2]
                      <<','<<box.end[0]<<','<<box.end[1]<<','<<box.end[2];
         }
+        if (patch) std::cout<<" patch_roots="<<patch->begin[0]<<','<<patch->begin[1]<<','<<patch->begin[2]
+                            <<','<<patch->end[0]<<','<<patch->end[1]<<','<<patch->end[2];
         std::cout<<" window_scan_s="<<elapsed(scanStart)<<" window_count="<<selected.size()<<'\n';
     } else if (o.window) selected.push_back(*o.window);
     if (!dir.empty()) {
@@ -252,7 +263,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
     }
     for (std::size_t i=0;i<poses.times.size();++i) {
         const auto begin=Clock::now();
-        const bool edit=sparse && window && window->regionCount()==2;
+        const bool edit=sparse && window && window->regionCount()>1;
         edits.clear();
         unsigned base=0;
         for (std::size_t b=0;b<bodies.size();++b) {
@@ -270,7 +281,9 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
             base+=unsigned(bodies[b]->positions.size());
         }
         if (!selected.empty()) {
-            if (!window) window=std::make_unique<octree::WindowIbm3D>(
+            if (!window && patch) window=std::make_unique<octree::WindowIbm3D>(
+                o.devices,o.domain,size,wall,o.level,o.seeds,*o.window,*patch,axes,o.policy);
+            else if (!window) window=std::make_unique<octree::WindowIbm3D>(
                 o.devices,o.domain,size,wall,o.level,o.seeds,selected,axes,o.policy);
             else if (edit && o.changes) window->updateVertices(edits,changes);
             else if (edit) window->updateVertices(edits);
@@ -282,12 +295,16 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         const double update=elapsed(begin);
         std::uint64_t total=0;
         const auto regions=window ? window->regionCount() : 1u;
-        std::uint64_t peak=0,links=0;
+        std::uint64_t peak=0,links=0,windowLeaves=0,patchLeaves=0;
         for (unsigned r=0;r<o.devices.size();++r) {
             std::uint64_t n=0;
             for (unsigned j=0;j<regions;++j) {
-                n+=(window ? window->region(j) : *mesh).view(r).count;
+                const auto count=(window ? window->region(j) : *mesh).view(r).count;
+                n+=count;
+                if (j) windowLeaves+=count;
+                if (j+1==regions) patchLeaves+=count;
                 if (window) links+=window->boundary(j,r).count;
+                if (regions==3 && j==1) links+=window->boundary(1,r,2).count;
             }
             total+=n;
             peak=std::max(peak,n);
@@ -330,6 +347,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
                  <<" migration_staged_bytes="<<s.migrationStagedBytes
                  <<" seam_device_waves="<<s.seamDeviceWaves<<" seam_host_waves="<<s.seamHostWaves
                  <<" seam_bytes="<<s.seamBytes;
+        if (o.localUpdates) std::cout<<" window_leaves="<<windowLeaves<<" update_leaves="<<patchLeaves;
         if (o.changes) {
             std::uint64_t added=0,removed=0,relabeled=0,outside=0,moved=0;
             for (const auto& row:changes.roots) {
@@ -463,7 +481,7 @@ int main(int argc,char** argv) {
                        "  --seed x y z [--seed ...] [--periodic xyz] [--out new-directory [--inline-vtu] | --repeat N]\n"
                        "  [--motion poses.txt [--pivot x y z] [--axis x y z] | --body-motion poses.txt]\n"
                        "  [--surface another.vtu ...] [--deform frames.txt] [--export-every N]\n"
-                       "  [--window-roots auto | --window-roots i0 j0 k0 i1 j1 k1] [--changes]\n"
+                       "  [--window-roots auto | --window-roots i0 j0 k0 i1 j1 k1 [--local-updates]] [--changes]\n"
                        "  Window indices are zero-based with the upper end excluded. Auto reads the trajectory twice.\n"
                        "  --repeat runs one warm-up followed by N fresh builds in the same process.\n"
                        "  Without --out report timings only. Multi-GPU mode needs at least one root per device.\n";

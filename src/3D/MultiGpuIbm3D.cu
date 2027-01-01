@@ -656,7 +656,8 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
         throw std::invalid_argument("invalid static IBM depth or seeds");
     const auto* prior=previous ? previous->history.get() : nullptr;
     const auto windows=region ? region->windows : std::span<const WindowBlock>{};
-    auto plan=prior ? prior->plan : partition::divide(g,ranks,windows,region && region->exterior);
+    auto plan=prior ? prior->plan : partition::divide(g,ranks,windows,region && region->exterior,
+                                                      region ? region->hole : nullptr);
     const auto radius=options.sizing ? (g.maxRootSize()-std::ldexp(g.maxRootSize(),1-int(level)))/
                                       (options.sizing->gradation-1) : 0.;
     const bool trackContacts=options.trackMotion && options.sizing && options.sizing->stableContacts;

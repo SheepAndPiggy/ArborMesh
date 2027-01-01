@@ -293,7 +293,8 @@ Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,boo
     return divide(g,ranks,{&only,1},exterior);
 }
 
-Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> blocks,bool exterior) {
+Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> blocks,bool exterior,
+             const WindowBlock* hole) {
     if (g.overset || !g.unitLevel || g.unitLevel>morton::kBitsPerAxis+1)
         throw std::invalid_argument("multi-device partition requires an IBM lattice");
     const auto h=unitsPerRoot(g);
@@ -322,6 +323,19 @@ Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> b
         }
         total=exterior ? total-volume : volume;
     }
+    if (hole) {
+        if (blocks.size()!=1 || exterior) throw std::invalid_argument("one enclosing window required");
+        const auto& box=blocks.front().roots;
+        std::uint64_t volume=1;
+        for (unsigned a=0;a<3;++a) {
+            if (hole->roots.begin[a]<box.begin[a]+2 || hole->roots.end[a]+2>box.end[a])
+                throw std::invalid_argument("two distinct guard layers required");
+            volume*=hole->roots.end[a]-hole->roots.begin[a];
+        }
+        total-=volume;
+        plan.region.holeLo=hole->lo;
+        plan.region.holeHi=hole->hi;
+    }
     if (!ranks || total<ranks || total>UINT32_MAX)
         throw std::invalid_argument("partition requires at least one root per device and 32-bit root indices");
     plan.codes.reserve(total);
@@ -331,8 +345,10 @@ Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> b
             const auto& box=block.roots;
             for (unsigned z=box.begin[2];z<box.end[2];++z)
                 for (unsigned y=box.begin[1];y<box.end[1];++y)
-                    for (unsigned x=box.begin[0];x<box.end[0];++x)
-                        plan.codes.push_back(morton::encode(x*h,y*h,z*h));
+                    for (unsigned x=box.begin[0];x<box.end[0];++x) {
+                        const auto key=morton::encode(x*h,y*h,z*h);
+                        if (!hole || !Region::covers(key,hole->lo,hole->hi)) plan.codes.push_back(key);
+                    }
         }
         std::sort(plan.codes.begin(),plan.codes.end());
     }
@@ -343,13 +359,13 @@ Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> b
 }
 
 namespace {
-void appendShell(const GridGeometry& g,const Roots& plan,Subdomain& part,const RootWindow3D& box) {
+void appendShell(const GridGeometry& g,const Roots& plan,Subdomain& part,const RootWindow3D& box,bool exterior) {
     unsigned lo[3],hi[3];
     for (int a=0;a<3;++a) {
         if (!box.begin[a] || box.end[a]>=g.rootCount[a] || box.end[a]-box.begin[a]<3)
             throw std::invalid_argument("root window needs an interior and an exterior guard layer");
-        lo[a]=box.begin[a]-part.exterior;
-        hi[a]=box.end[a]+part.exterior;
+        lo[a]=box.begin[a]-exterior;
+        hi[a]=box.end[a]+exterior;
     }
     const auto h=unitsPerRoot(g);
     // Visit only the six faces. Shrink the tangential ranges after
@@ -372,7 +388,8 @@ void appendShell(const GridGeometry& g,const Roots& plan,Subdomain& part,const R
 
 void selectShell(const GridGeometry& g,const Roots& plan,Subdomain& part) {
     part.shell.assign(plan.ranges.size(),{});
-    for (const auto& w:part.windows) appendShell(g,plan,part,w.roots);
+    for (const auto& w:part.windows) appendShell(g,plan,part,w.roots,part.exterior);
+    if (part.hole) appendShell(g,plan,part,part.hole->roots,true);
     // Two windows with a one-root gap can share exterior guard cells.
     if (part.exterior && part.windows.size()>1) for (auto& rows:part.shell) {
         std::sort(rows.begin(),rows.end(),[](auto a,auto b){return a.code<b.code;});

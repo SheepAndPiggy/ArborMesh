@@ -404,7 +404,10 @@ struct WindowIbm3D::State {
     std::vector<partition::WindowBlock> windows;
     mesh::Geometry previous;
     LocalSurface subset;
-    Mesh background,active;
+    Mesh background,retained,active;
+    std::optional<partition::WindowBlock> enclosing;
+    std::unique_ptr<Links> outerLinks;
+    std::uint64_t outerBytes=0;
     Shell shell;
     std::optional<partition::WindowSeam> seam;
     int zone=-1;
@@ -428,7 +431,7 @@ struct WindowIbm3D::State {
 
     Mesh build(const mesh::Geometry& wall,Subdomain& part,const MultiGpuIbm3D* old=nullptr) const {
         auto policy=options;
-        policy.trackMotion=!part.exterior;
+        policy.trackMotion=!part.exterior && !part.hole;
         const auto& points=!part.windows.empty() && !part.exterior ? localSeeds : seeds;
         return Mesh(new MultiGpuIbm3D(devices,domain,spacing,wall,level,points,grid.periodic,policy,
                                        old ? old->state_.get() : nullptr,&part));
@@ -458,18 +461,32 @@ struct WindowIbm3D::State {
             inside+=volume;
         }
         if (inside<devices.size() || outside-inside<devices.size() || outside>UINT32_MAX) return false;
+        if (enclosing) {
+            const auto& big=enclosing->roots;
+            const auto& small=windows.front().roots;
+            std::uint64_t volume=1;
+            for (int a=0;a<3;++a) {
+                if (!big.begin[a] || big.end[a]>=grid.rootCount[a] ||
+                    small.begin[a]<big.begin[a]+2 || small.end[a]+2>big.end[a]) return false;
+                volume*=big.end[a]-big.begin[a];
+            }
+            if (volume-inside<devices.size() || outside-volume<devices.size()) return false;
+        }
         for (const auto seed:seeds) {
             MortonCode code;
             if (!pointCode(grid,seed,code)) throw std::invalid_argument("IBM seed outside domain");
+            if (enclosing && partition::Region::covers(code,enclosing->lo,enclosing->hi)) return false;
             for (const auto& w:windows) if (partition::Region::covers(code,w.lo,w.hi)) return false;
         }
         Subdomain outer{windows,true,{}};
+        if (enclosing) outer.windows={&*enclosing,1};
         // A size constraint can originate outside the spatial window.
         // Keep its complete input, including remote medial contacts.
         // Disconnected shells can belong to different components, even
         // when no triangle crosses them. Resolve each through real faces.
         if (subset.select(wall,boundaries,options.sizing.has_value()) || windows.size()>1)
             outer.seam=&seam.emplace();
+        if (enclosing && seam) return false;
         auto frozen=build(wall,outer);
         if (seam) {
             for (unsigned r=0;r<outer.shell.size();++r) for (unsigned i=0;i<outer.shell[r].size();++i) {
@@ -480,11 +497,29 @@ struct WindowIbm3D::State {
             }
         } else if (!certify(outer,zone,&shell)) return false;
         fieldLimits=std::move(outer.limits);
-        if (zone==mesh::FLUID_ZONE) {
-            const auto& window=windows.front().roots;
+        auto seedShell=[&](const RootWindow3D& window) {
+            localSeeds.clear();
+            if (zone!=mesh::FLUID_ZONE) return;
             const auto center=[&](int a) {return worldCoordinate(grid,a,window.begin[a]*h+h/2);};
             localSeeds.push_back({center(0),center(1),center(2)});
+        };
+        if (enclosing) {
+            // Both sides of the retained annulus must have complete,
+            // uncut, uniformly classified L1/L2 guard layers.
+            seedShell(enclosing->roots);
+            Subdomain band{outer.windows,false,{},fieldLimits};
+            band.hole=&windows.front();
+            Mesh middle;
+            try {middle=build(wall,band);}
+            catch (const partition::WindowInvalidated&) {return false;}
+            Shell insideShell;
+            if (!certify(band,zone,&insideShell)) return false;
+            outerLinks=std::make_unique<Links>(devices);
+            outerBytes=uploadLinks(simpleFaces(grid,shell,band),*outerLinks);
+            shell=std::move(insideShell);
+            retained=std::move(middle);
         }
+        seedShell(windows.front().roots);
         background=std::move(frozen);
         return true;
     }
@@ -534,6 +569,7 @@ struct WindowIbm3D::State {
             markGeometry(grid,wall,*changes);
             if (relabel) background->describeExterior(seam->pending,*changes);
             adjacentRoots(grid,shell,changes->roots);
+            if (retained) for (auto& row:changes->roots) ++row.region;
             if (relabel) resolveExterior(*background,*seam,shell,changes->roots);
             if (localPrevious)
                 for (auto& id:changes->movedTriangles) id=subset.inputFaces.at(id);
@@ -541,8 +577,10 @@ struct WindowIbm3D::State {
         }
         if (next->stats().layoutHeld) {
             stats=next->stats();
-            stats.rootCount+=background->stats().rootCount;
-            stats.reusedLeaves+=background->stats().classifiedLeaves;
+            for (auto* part:{background.get(),retained.get()}) if (part) {
+                stats.rootCount+=part->stats().rootCount;
+                stats.reusedLeaves+=part->stats().classifiedLeaves;
+            }
             active=std::move(next);
             return true;
         }
@@ -551,10 +589,12 @@ struct WindowIbm3D::State {
         const auto bytes=seam ? uploadLinks(seam->rows,*pairs) : uploadLinks(simpleFaces(grid,shell,inner),*pairs);
         auto result=next->stats();
         result.adjacency+=std::chrono::duration<double>(Clock::now()-start).count();
-        result.hostInterfaceBytes+=bytes;
-        result.rootCount+=background->stats().rootCount;
-        if (first) addSetup(result,background->stats());
-        else result.reusedLeaves+=background->stats().classifiedLeaves;
+        result.hostInterfaceBytes+=bytes+(first ? outerBytes:0);
+        for (auto* part:{background.get(),retained.get()}) if (part) {
+            result.rootCount+=part->stats().rootCount;
+            if (first) addSetup(result,part->stats());
+            else result.reusedLeaves+=part->stats().classifiedLeaves;
+        }
         if (relabel) {
             DeviceGuard restore;
             const auto begin=Clock::now();
@@ -570,15 +610,15 @@ struct WindowIbm3D::State {
 
     void hold() {
         const auto roots=stats.rootCount;
-        std::uint64_t retained=0;
-        for (auto* part:{background.get(),active.get()}) if (part)
-            for (unsigned r=0;r<part->rankCount();++r) retained+=part->view(r).count;
+        std::uint64_t kept=0;
+        for (auto* part:{background.get(),retained.get(),active.get()}) if (part)
+            for (unsigned r=0;r<part->rankCount();++r) kept+=part->view(r).count;
         auto memory=std::move(stats.workspace);
         stats={};
         stats.workspace=std::move(memory);
         stats.held=stats.layoutHeld=true;
         stats.rootCount=roots;
-        stats.reusedLeaves=retained;
+        stats.reusedLeaves=kept;
     }
 
     void update(const mesh::Geometry& wall,WindowChanges3D* report=nullptr,bool requireFull=false) {
@@ -601,6 +641,16 @@ struct WindowIbm3D::State {
             mesh::Geometry saved=wall;
             if (!local || !advance(wall,frame==1,report ? &pending : nullptr)) {
                 pending.full=true;
+                if (enclosing) {
+                    const auto original=enclosing->roots;
+                    State retry(devices,domain,spacing,level,seeds,{&original,1},grid.periodic,options);
+                    retry.update(wall);
+                    *this=std::move(retry);
+                    stats.frame=frame;
+                    if (report) *report=std::move(pending);
+                    stats.total=std::chrono::duration<double>(Clock::now()-start).count();
+                    return;
+                }
                 if (frame==1) background.reset();
                 Subdomain full;
                 auto next=build(wall,full,active || frame==1 ? nullptr : background.get());
@@ -698,6 +748,14 @@ WindowIbm3D::WindowIbm3D(const std::vector<int>& devices,const Domain& domain,co
 }
 
 WindowIbm3D::~WindowIbm3D()=default;
+WindowIbm3D::WindowIbm3D(const std::vector<int>& devices,const Domain& domain,const mesh::Vec3d& spacing,
+        const mesh::Geometry& wall,Level level,std::span<const mesh::Vec3d> seeds,RootWindow3D window,
+        RootWindow3D patch,PeriodicAxes axes,const MultiGpuIbmOptions& options)
+    :state_(std::make_unique<State>(devices,domain,spacing,level,seeds,
+                                     std::span<const RootWindow3D>(&patch,1),axes,options)) {
+    state_->enclosing.emplace(state_->grid,window);
+    state_->update(wall);
+}
 void WindowIbm3D::updateGeometry(const mesh::Geometry& wall) {state_->update(wall);}
 void WindowIbm3D::updateGeometry(const mesh::Geometry& wall,WindowChanges3D& changes) {
     state_->update(wall,&changes);
@@ -706,20 +764,29 @@ void WindowIbm3D::updateVertices(std::span<const VertexUpdate3D> updates) {state
 void WindowIbm3D::updateVertices(std::span<const VertexUpdate3D> updates,WindowChanges3D& changes) {
     state_->edit(updates,&changes);
 }
-unsigned WindowIbm3D::regionCount() const {return state_->active ? 2 : 1;}
+unsigned WindowIbm3D::regionCount() const {return state_->retained ? 3 : state_->active ? 2 : 1;}
 const MultiGpuIbm3D& WindowIbm3D::region(unsigned i) const {
     if (i>=regionCount()) throw std::out_of_range("invalid mesh region");
+    if (i==1 && state_->retained) return *state_->retained;
     return i ? *state_->active : *state_->background;
 }
 WindowFaces3D WindowIbm3D::boundary(unsigned i,unsigned rank) const {
     if (i>=regionCount() || rank>=region(i).rankCount()) throw std::out_of_range("invalid window boundary");
-    if (!state_->links) return {};
-    const auto& rows=state_->links->ranks[rank][i];
+    if (regionCount()==1) return {};
+    return boundary(i,rank,i ? i-1:1);
+}
+WindowFaces3D WindowIbm3D::boundary(unsigned i,unsigned rank,unsigned other) const {
+    if (i>=regionCount() || other>=regionCount() || rank>=region(i).rankCount())
+        throw std::out_of_range("invalid window boundary");
+    if (i+1!=other && other+1!=i) return {};
+    const auto& links=state_->retained && i+other==1 ? state_->outerLinks:state_->links;
+    const auto& rows=links->ranks[rank][i>other];
     return {rows.data(),unsigned(rows.size())};
 }
 const MultiGpuIbmStats& WindowIbm3D::stats() const {return state_->stats;}
 void WindowIbm3D::write(const std::filesystem::path& dir,bool inlineVtu) const {
-    const MultiGpuIbm3D* pieces[]={state_->background.get(),state_->active.get()};
+    const MultiGpuIbm3D* pieces[]={state_->background.get(),state_->retained ? state_->retained.get() :
+        state_->active.get(),state_->active.get()};
     MultiGpuIbm3D::writePieces({pieces,regionCount()},dir,inlineVtu);
 }
 } // namespace octree

@@ -28,7 +28,7 @@ struct Rank {
     std::vector<unsigned> global;
     std::vector<InterfaceFace3D> faces;
     std::vector<HaloLeaf3D> ghosts;
-    std::vector<WindowFace3D> links;
+    std::vector<WindowFace3D> links[2];
 };
 
 struct Root {
@@ -163,8 +163,11 @@ unsigned compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTre
             }
             row.faces=read(v.faces,v.faceCount);
             row.ghosts=read(v.ghosts,v.ghostCount);
-            const auto seam=mesh.boundary(w,r);
-            row.links=read(seam.data,seam.count);
+            for (unsigned other=0;other<mesh.regionCount();++other) if (other!=w) {
+                const auto seam=mesh.boundary(w,r,other);
+                if (other+1!=w && w+1!=other) check(!seam.count,"nonadjacent windows linked");
+                else row.links[other>w]=read(seam.data,seam.count);
+            }
         }
     }
     check(std::find(owner.begin(),owner.end(),UINT32_MAX)==owner.end(),"missing leaf");
@@ -190,11 +193,11 @@ unsigned compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTre
             if (f.owner) check(actual.emplace(a.global.at(f.local),remote,f.direction,f.quadrant,f.periodic).second,
                                "duplicate face");
         }
-        for (unsigned i=0;i<a.links.size();++i) {
-            const auto f=a.links[i];
-            check(mesh.regionCount()==2 && f.peer<n,"wrong peer on window");
-            const auto& b=ranks.at((1-w)*n+f.peer);
-            const auto back=b.links.at(f.reverse);
+        for (unsigned side:{0u,1u}) for (unsigned i=0;i<a.links[side].size();++i) {
+            const auto f=a.links[side][i];
+            check(mesh.regionCount()>=2 && f.peer<n,"wrong peer on window");
+            const auto& b=ranks.at((side ? w+1:w-1)*n+f.peer);
+            const auto back=b.links[1-side].at(f.reverse);
             check(back.peer==r && back.reverse==i && back.local==f.remote && back.remote==f.local &&
                   back.owner!=f.owner && back.direction==(f.direction^1) && back.quadrant==f.quadrant,
                   "wrong reverse on window");
@@ -207,7 +210,7 @@ unsigned compare(const WindowIbm3D& mesh,const OcTreeData& reference,const OcTre
             }
         }
     }
-    check((seam!=0)==(mesh.regionCount()==2),"missing window pairs");
+    check((seam!=0)==(mesh.regionCount()>=2),"missing window pairs");
     gpu::check(cudaSetDevice(0),"restore reference device");
     if (allFaces) {
         mesh3d::FacePatches3D faces;
@@ -232,6 +235,87 @@ mesh::Geometry combine(mesh::Geometry wall,const mesh::Geometry& other) {
     for (auto p:other.positions) wall.positions.push_back(p);
     for (auto t:other.triangles) wall.triangles.push_back({n+t.v0,n+t.v1,n+t.v2});
     return wall;
+}
+
+void nested(const std::vector<int>& devices,const mesh::Geometry& cube,bool sized) {
+    const Domain domain{{-12,-12,-12},{12,12,12}};
+    const mesh::Vec3d spacing{.75,.75,.75};
+    const std::vector<mesh::Vec3d> seeds{{-10.1,-10.2,-10.3}};
+    const RootWindow3D outer{{4,4,4},{28,28,28}},inner{{12,12,12},{20,20,20}};
+    const auto periodic=PeriodicAxes::X|PeriodicAxes::Z;
+    MultiGpuIbmOptions policy;
+    policy.predict=policy.rebalance=true;
+    if (sized) {policy.sizing.emplace();policy.sizing->gradation=2.5;}
+    const Level level=5;
+    auto fixed=cube;
+    for (auto& p:fixed.positions) p.x+=6.;
+    auto wall=combine(cube,fixed);
+    WindowIbm3D mesh(devices,domain,spacing,wall,level,seeds,outer,inner,periodic,policy);
+    check(mesh.regionCount()==3,"nested window not enabled");
+    std::vector<PartitionView3D> saved;
+    std::vector<const WindowFace3D*> outerFaces;
+    std::uint64_t retained=0;
+    for (unsigned w:{0u,1u}) for (unsigned r=0;r<devices.size();++r) {
+        const auto v=mesh.region(w).view(r);
+        saved.push_back(v);
+        outerFaces.push_back(mesh.boundary(w,r,1-w).data);
+        if (w) retained+=v.count;
+    }
+    check(retained>24*24*24-8*8*8,"missing static refinement inside the window");
+    WindowChanges3D changes;
+    SpanMap spans;
+    OcTreeHostData prior;
+    unsigned step=0;
+    for (double offset:{0.,.078,.078,-.12,0.,3.7,3.8,10.4}) {
+        auto posed=cube;
+        for (auto& p:posed.positions) {
+            p.x+=offset;
+            if (offset==-.12) p.y+=p.z*.13;
+        }
+        auto next=combine(posed,fixed);
+        if (step && step%2) {
+            std::vector<VertexUpdate3D> edits;
+            for (unsigned i=0;i<posed.positions.size();++i) edits.push_back({i,posed.positions[i]});
+            mesh.updateVertices(edits,changes);
+        } else if (step) mesh.updateGeometry(next,changes);
+        const unsigned regions=step<5 ? 3 : step<7 ? 2 : 1;
+        check(mesh.regionCount()==regions,"wrong nested guard fallback");
+        if (regions==3) for (unsigned i=0;i<saved.size();++i) {
+            const unsigned w=i/devices.size(),r=i%devices.size();
+            const auto v=mesh.region(w).view(r);
+            const auto& old=saved[i];
+            check(v.count==old.count && v.codes==old.codes && v.levels==old.levels && v.flags==old.flags &&
+                  v.zones==old.zones && v.faces==old.faces && v.ghosts==old.ghosts && v.offsets==old.offsets &&
+                  mesh.boundary(w,r,1-w).data==outerFaces[i],"retained interior or interface replaced");
+        }
+        gpu::check(cudaSetDevice(0),"reference device");
+        surface::SurfaceData shape(next);
+        OcTreeData tree(domain,spacing,periodic);
+        if (sized) {
+            const auto h=tree.grid().maxRootSize();
+            feature::SizeField field(shape,std::ldexp(h,1-int(level)),h,*policy.sizing);
+            tree.refineToSizeField(shape,field,level);
+        } else {tree.refineToSurface(shape,level);tree.balance();}
+        tree.classifyZonesFromSeeds(seeds);
+        auto current=tree.download();
+        SpanMap now;
+        compare(mesh,tree,current,true,now);
+        if (step) {
+            check(changes.full==(step==5 || step==7) && changes.from==step && changes.to==step+1,
+                  "wrong nested invalidation");
+            checkReport(changes,tree.grid(),wall,next,spans,now,prior,current);
+        }
+        if (step && regions==3 && !mesh.stats().layoutHeld) {
+            std::uint64_t active=0;
+            for (unsigned r=0;r<devices.size();++r) active+=mesh.region(2).view(r).count;
+            check(mesh.stats().classifiedLeaves==active,"nested update classified retained leaves");
+        }
+        std::cout<<" nested="<<step<<" sized="<<sized<<" regions="<<regions<<std::endl;
+        wall=std::move(next);
+        spans=std::move(now);
+        prior=std::move(current);
+        ++step;
+    }
 }
 
 void checkBounds(const mesh::Geometry& small,const mesh::Geometry& far) {
@@ -1106,7 +1190,11 @@ int main(int argc,char** argv) {
         std::iota(devices.rbegin(),devices.rend(),0);
         const auto level=argc>=4 ? std::stoi(argv[3]) : 9;
         check(level>=5 && level<=12,"test level must be in [5,12]");
-        if (argc==3 && std::string_view(argv[2])=="--wide-seam") wideSeam(devices,argv[1]);
+        if (argc==3 && std::string_view(argv[2])=="--nested") {
+            const auto cube=mesh::SurfaceMesh(argv[1]).geometry();
+            for (bool sized:{false,true}) nested(devices,cube,sized);
+        }
+        else if (argc==3 && std::string_view(argv[2])=="--wide-seam") wideSeam(devices,argv[1]);
         else if (door) scaledGate(devices,argv[1],argv[2],level);
         else if (pair || sizedPair) separatedBodies(devices,argv[1],argv[2],level,sizedPair);
         else if (tips || sizedTips) tail(devices,argv[1],std::stoi(argv[2]),level,sizedTips,true);
