@@ -110,6 +110,7 @@ void AdaptiveMotion2D::advance(const Pose2D& pose) {
     lastCount_=view_.leaves.count;
     priorOnHost_=downloaded_;
     keysLast_.swap(keysNow_);
+    if (sizing_) std::swap(sizing_->previous,sizing_->pending);
     lastPacked_.swap(packed_);
     view_=next;
     pose_=pose;

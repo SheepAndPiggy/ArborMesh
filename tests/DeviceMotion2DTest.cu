@@ -328,6 +328,25 @@ void sizingFallback() {
               local.layout().zones==full.layout().zones && local.previousIds()==full.previousIds(),
               "failed to restore the complete sizing grid");
     }
+    // Enter the dense fallback only after publishing a window. In particular,
+    // the first full step must read the compact history from before the turn.
+    cfg.domain={{-32,-32},{32,32}};
+    cfg.envelope={{-4.5,-3.2},{4.5,3.2}};
+    AdaptiveMotion2D moving(cfg,strip);
+    cfg.envelope.hi.x=31.9;
+    AdaptiveMotion2D control(cfg,strip);
+    unsigned step=0;
+    for (double angle:{0.,0.,-.01,-std::numbers::pi/4,0.}) {
+        const Pose2D pose{{0,0},angle,{}};
+        const auto a=moving.updateDevice(pose),b=control.updateDevice(pose);
+        check(a.leaves.count==b.leaves.count && a.unchanged==(step==1) &&
+              (a.unchanged || (moving.sizeWork().roots<65536)==(step<3)) &&
+              copy(a.previous,a.leaves.count)==copy(b.previous,b.leaves.count) &&
+              copy(a.leaves.codes,a.leaves.count)==copy(b.leaves.codes,b.leaves.count) &&
+              copy(a.leaves.levels,a.leaves.count)==copy(b.leaves.levels,b.leaves.count),
+              "incorrect leaf keys or previous IDs on guarded window fallback");
+        ++step;
+    }
 }
 }
 int main(int argc,char** argv) {

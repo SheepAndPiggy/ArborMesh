@@ -93,6 +93,12 @@ public:
             return lo[0]<=x && x<hi[0] && lo[1]<=y && y<hi[1];
         }
     } window{};
+    // Outside a guarded window every root is a single leaf. Keep its
+    // dense index directly, and store sorted keys only for active leaves.
+    struct LayoutIndex {
+        gpu::DeviceArray<unsigned> roots,slots;
+        unsigned count=0;
+    } previous,pending;
     gpu::DeviceArray<quadtree::MortonCode> outside;
     void selectWindow(const MotionGrid& config,quadtree::GridGeometry grid);
     void begin(const Pose2D& pose);

@@ -15,8 +15,8 @@ __device__ unsigned locate(DeviceView tree, unsigned x, unsigned y) {
     return quadtree::findLeaf(tree,quadtree::encode(x,y));
 }
 
-// The previous-index buffer is unused until packLayout. Borrow it for
-// the current indices of unrefined roots, then overwrite it completely.
+// A compact layout keeps this table for the next frame. The ordinary
+// layout borrows the previous-index buffer until packLayout.
 __global__ void indexRoots(DeviceView tree,unsigned* roots) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=tree.count || tree.levels[i]!=quadtree::kBaseLevel) return;
@@ -120,10 +120,22 @@ __global__ void join(unsigned n, const unsigned* neighbors, const Flag* mask, un
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i<n) joinLeaf(i,n,neighbors,mask,parents);
 }
+// The sentinel distinguishes a parent from its first child.
+__device__ quadtree::MortonCode leafKey(DeviceView tree,unsigned i) {
+    return (tree.codes[i]<<1)|(1ull<<(2*(tree.grid.unitLevel-tree.levels[i])));
+}
+
 __global__ void joinWindow(DeviceView tree,const quadtree::MortonCode* active,unsigned count,
-                           const unsigned* neighbors,unsigned* parents) {
+                           const unsigned* neighbors,unsigned* parents,
+                           quadtree::MortonCode* keys,unsigned* slots) {
     const unsigned k=blockIdx.x*blockDim.x+threadIdx.x;
-    if (k<count) joinLeaf(quadtree::findLeaf(tree,active[k]),tree.count,neighbors,tree.flags,parents);
+    if (k>=count) return;
+    const auto i=quadtree::findLeaf(tree,active[k]);
+    if (slots) {
+        keys[k]=leafKey(tree,i);
+        slots[k]=i;
+    }
+    joinLeaf(i,tree.count,neighbors,tree.flags,parents);
 }
 template<class Flag>
 __global__ void label(unsigned n, unsigned seed, unsigned* parents, const Flag* mask, std::uint8_t* zones) {
@@ -133,23 +145,32 @@ __global__ void label(unsigned n, unsigned seed, unsigned* parents, const Flag* 
 }
 }
 
-// The sentinel distinguishes a parent from its first child. Disjoint
-// leaves stay sorted by these keys, even on a rectangular root lattice.
+// Search the last successfully published layout, even when this frame
+// has fallen back to full refinement. The guarded window never moves.
 __global__ void packLayout(DeviceView tree,const std::uint8_t* zones,std::uint8_t* packed,
                            quadtree::MortonCode* keys,const quadtree::MortonCode* oldKeys,
-                           unsigned oldCount,unsigned* previous) {
+                           unsigned oldCount,unsigned* previous,motion::Sizing::Window window,
+                           const unsigned* oldRoots,const unsigned* oldSlots) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=tree.count) return;
     packed[i]=((tree.levels[i]-1)<<2)|zones[i];
-    const auto key=(tree.codes[i]<<1)|(1ull<<(2*(tree.grid.unitLevel-tree.levels[i])));
-    keys[i]=key;
+    const auto key=leafKey(tree,i);
+    if (keys) keys[i]=key;
+    if (oldRoots && !window(tree.codes[i])) {
+        unsigned x,y;
+        quadtree::decode(tree.codes[i],x,y);
+        const auto h=quadtree::cellUnits(tree.grid,quadtree::kBaseLevel);
+        previous[i]=tree.levels[i]==quadtree::kBaseLevel ?
+            oldRoots[(y/h)*tree.grid.rootCount[0]+x/h] : UINT32_MAX;
+        return;
+    }
     unsigned lo=0,hi=oldCount;
     while (lo<hi) {
         const unsigned mid=lo+(hi-lo)/2;
         if (oldKeys[mid]<key) lo=mid+1;
         else hi=mid;
     }
-    previous[i]=lo<oldCount && oldKeys[lo]==key ? lo : UINT32_MAX;
+    previous[i]=lo<oldCount && oldKeys[lo]==key ? (oldSlots ? oldSlots[lo]:lo) : UINT32_MAX;
 }
 
 template<class T>
@@ -235,19 +256,30 @@ void AdaptiveMotion2D::classify() {
     reserve(neighbors_,4*n);
     reserve(parents_,n);
     reserve(packed_,n);
-    reserve(keysNow_,n);
+    const bool local=sizing_ && !sizing_->outside.empty();
+    // Use two 32-bit maps plus active keys only if their total entry
+    // bytes do not exceed the original one-key-per-leaf representation.
+    const auto& active=tree_.nextCodes_;
+    const bool compact=local && active.size()+sizing_->roots.size()<=sizing_->outside.size();
+    reserve(keysNow_,compact ? active.size():n);
     reserve(devicePrevious_,n);
     reserve(tree_.zones_,n);
     tree_.zones_.resizeDiscard(n);
     auto view=tree_.deviceView();
-    if (sizing_ && !sizing_->outside.empty()) {
+    if (sizing_ && !compact) sizing_->pending={};
+    if (local) {
         // The dense merge swaps its compact input into nextCodes_.
-        const auto& active=tree_.nextCodes_;
-        indexRoots<<<blocks,threads>>>(view,devicePrevious_.data());
-        cacheFaces<true><<<blocks,threads>>>(view,neighbors_.data(),sizing_->window,
-                                            devicePrevious_.data(),parents_.data());
+        auto& next=sizing_->pending;
+        if (compact) {
+            next.roots.resizeDiscard(sizing_->roots.size()+sizing_->outside.size());
+            reserve(next.slots,active.size());
+            next.count=active.size();
+        }
+        auto* roots=compact ? next.roots.data():devicePrevious_.data();
+        indexRoots<<<blocks,threads>>>(view,roots);
+        cacheFaces<true><<<blocks,threads>>>(view,neighbors_.data(),sizing_->window,roots,parents_.data());
         joinWindow<<<(active.size()-1)/threads+1,threads>>>(view,active.data(),active.size(),
-                                                           neighbors_.data(),parents_.data());
+            neighbors_.data(),parents_.data(),keysNow_.data(),next.slots.data());
     } else {
         cacheFaces<<<blocks,threads>>>(view,neighbors_.data());
         reset<<<blocks,threads>>>(n,parents_.data());
@@ -255,8 +287,11 @@ void AdaptiveMotion2D::classify() {
     }
     seedIndex<<<1,1>>>(view,x,y,counters_.data());
     packZones<<<blocks,threads>>>(view,counters_.data(),parents_.data(),tree_.zones_.data());
-    packLayout<<<blocks,threads>>>(view,tree_.zones_.data(),packed_.data(),keysNow_.data(),
-                                  keysLast_.data(),view_.leaves.count,devicePrevious_.data());
+    const auto* old=sizing_ && sizing_->previous.count ? &sizing_->previous : nullptr;
+    packLayout<<<blocks,threads>>>(view,tree_.zones_.data(),packed_.data(),compact ? nullptr:keysNow_.data(),
+        keysLast_.data(),old ? old->count:view_.leaves.count,devicePrevious_.data(),
+        old ? sizing_->window:motion::Sizing::Window{},old ? old->roots.data():nullptr,
+        old ? old->slots.data():nullptr);
     gpu::check(cudaGetLastError(),"classify adaptive motion");
     tree_.zonesValid_=true;
 }
