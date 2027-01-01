@@ -145,18 +145,31 @@ __global__ void label(unsigned n, unsigned seed, unsigned* parents, const Flag* 
 }
 }
 
+// All unions are complete. The seed representative is common to every
+// leaf, and subsequent path compression cannot change it.
+__global__ void seedRoot(DeviceView tree,unsigned x,unsigned y,unsigned* parents,unsigned* seed) {
+    *seed=components::root(parents,locate(tree,x,y));
+}
+
 // Search the last successfully published layout, even when this frame
 // has fallen back to full refinement. The guarded window never moves.
-__global__ void packLayout(DeviceView tree,const std::uint8_t* zones,std::uint8_t* packed,
+__global__ void packLayout(DeviceView tree,const unsigned* seed,unsigned* parents,
+                           std::uint8_t* zones,std::uint8_t* packed,
                            quadtree::MortonCode* keys,const quadtree::MortonCode* oldKeys,
                            unsigned oldCount,unsigned* previous,motion::Sizing::Window window,
                            const unsigned* oldRoots,const unsigned* oldSlots) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=tree.count) return;
-    packed[i]=((tree.levels[i]-1)<<2)|zones[i];
+    const bool outside=(!keys || oldRoots) && !window(tree.codes[i]);
+    // Only a currently compact layout guarantees the exterior is rooted
+    // at zero. A compact predecessor alone does not imply that property.
+    const auto zone=tree.flags[i] ? mesh::CUT_ZONE :
+        ((!keys && outside ? 0u : components::root(parents,i))==*seed ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
+    zones[i]=zone;
+    packed[i]=((tree.levels[i]-1)<<2)|zone;
     const auto key=leafKey(tree,i);
     if (keys) keys[i]=key;
-    if (oldRoots && !window(tree.codes[i])) {
+    if (oldRoots && outside) {
         unsigned x,y;
         quadtree::decode(tree.codes[i],x,y);
         const auto h=quadtree::cellUnits(tree.grid,quadtree::kBaseLevel);
@@ -237,16 +250,6 @@ void AdaptiveMotion2D::adapt(const Pose2D& pose) {
     }
 }
 
-__global__ void seedIndex(DeviceView tree, unsigned x, unsigned y, unsigned* seed) {
-    *seed=locate(tree,x,y);
-}
-__global__ void packZones(DeviceView tree, const unsigned* seed, unsigned* parents, std::uint8_t* zones) {
-    const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
-    if (i>=tree.count) return;
-    zones[i]=tree.flags[i] ? mesh::CUT_ZONE :
-        (components::root(parents,i)==components::root(parents,*seed) ? mesh::FLUID_ZONE : mesh::GEOM_ZONE);
-}
-
 void AdaptiveMotion2D::classify() {
     const auto grid=tree_.grid();
     const auto p=config_.seed;
@@ -285,12 +288,12 @@ void AdaptiveMotion2D::classify() {
         reset<<<blocks,threads>>>(n,parents_.data());
         join<<<blocks,threads>>>(n,neighbors_.data(),view.flags,parents_.data());
     }
-    seedIndex<<<1,1>>>(view,x,y,counters_.data());
-    packZones<<<blocks,threads>>>(view,counters_.data(),parents_.data(),tree_.zones_.data());
+    seedRoot<<<1,1>>>(view,x,y,parents_.data(),counters_.data());
     const auto* old=sizing_ && sizing_->previous.count ? &sizing_->previous : nullptr;
-    packLayout<<<blocks,threads>>>(view,tree_.zones_.data(),packed_.data(),compact ? nullptr:keysNow_.data(),
+    packLayout<<<blocks,threads>>>(view,counters_.data(),parents_.data(),tree_.zones_.data(),
+        packed_.data(),compact ? nullptr:keysNow_.data(),
         keysLast_.data(),old ? old->count:view_.leaves.count,devicePrevious_.data(),
-        old ? sizing_->window:motion::Sizing::Window{},old ? old->roots.data():nullptr,
+        sizing_ ? sizing_->window:motion::Sizing::Window{},old ? old->roots.data():nullptr,
         old ? old->slots.data():nullptr);
     gpu::check(cudaGetLastError(),"classify adaptive motion");
     tree_.zonesValid_=true;
