@@ -371,6 +371,33 @@ void movingBlocks() {
         }
         check(direct>0,"mixed block did not exercise whole-face donors");
         check(motion.deviceView().reusedSamples > 0,"repeated pose lost all donors");
+        unsigned replayed=0;
+        auto inspect=[&](const std::array<octree::Pose3D,2>& pair) {
+            const auto v=motion.updateBodies(pair);
+            check(v.replayedFaces+v.interiorFaces<=v.backgroundReceivers,"invalid reused face count");
+            const auto links=motion.downloadConnections();
+            const auto expected=overset::connectivity(motion.tree(),motion.downloadBackground(),motion.downloadBlocks());
+            check(links.size()==expected.size(),"stationary fan count");
+            for (std::size_t j=0;j<links.size();++j)
+                check(links[j].receiver.cell==expected[j].receiver.cell &&
+                      links[j].receiver.side==expected[j].receiver.side &&
+                      links[j].donor==expected[j].donor,"stationary block donor or numbering changed");
+            return v.replayedFaces;
+        };
+        std::array<octree::Pose3D,2> pair{};
+        for (unsigned b:{0u,1u}) for (double dy:{.12,-.07,.06,0.}) {
+            pair[b].translation.y=dy;
+            replayed+=inspect(pair);
+        }
+        check(replayed,"stationary block did not reuse a donor row");
+        motion.updateBodies(pair,false);
+        check(!inspect(pair),"disconnected frame supplied donor rows");
+        pair[0].translation.y=2.;
+        bool rejected=false;
+        try {motion.updateBodies(pair);}
+        catch (const std::invalid_argument&) {rejected=true;}
+        pair[0].translation.y=0.;
+        check(rejected && !inspect(pair),"failed frame supplied donor rows");
         const std::array<octree::Pose3D,2> poses{{
             {{-1.1,0,0},{0,0,1},.12,{-.12,.07,.02}},
             {{1.1,0,0},{0,1,0},-.17,{.1,-.09,.04}}

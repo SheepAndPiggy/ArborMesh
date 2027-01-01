@@ -848,7 +848,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     motion_io::CutOutput3D contacts;
     double topologyTime=0,auditTime=0;
     std::string dmhFailure;
-    std::size_t reused = 0, samples = 0, cells = 0;
+    std::size_t reused = 0, samples = 0, cells = 0, replayed = 0;
     unsigned maxIterations=0;
     double maxResidual=0;
     gpu::DeviceArray<double> targets;
@@ -891,6 +891,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
             maxResidual=std::max(maxResidual,view.displacementResidual);
             cells = view.backgroundCount+view.nearCount;
             reused += view.reusedSamples;
+            replayed += view.replayedFaces;
             samples += view.totalSamples;
         }
         gpu::check(cudaDeviceSynchronize(), "complete motion frame");
@@ -991,6 +992,7 @@ int runMotion(const Options& o, const octree::Domain& domain, mesh::Vec3d root,
     row(o.adaptive ? "adaptive GPU updates" : "fixed GPU updates",updates,
         std::to_string(times.size())+" frames, "+std::to_string(cells)+" cells in last frame");
     if (samples) std::cout << "  reused donor samples: " << reused << " / " << samples << '\n';
+    if (samples) std::cout << "  replayed donor faces: " << replayed << '\n';
     row("motion VTU and diagnostics", exports);
     if (o.checkBackground) row("background audit",auditTime);
     if (o.periodic!=octree::PeriodicAxes::None || o.leafMap)

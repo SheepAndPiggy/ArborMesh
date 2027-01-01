@@ -193,11 +193,13 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
     if (repeats>0) {
         std::cout<<"repeat,frame,ms,leaves,active,links,live_bytes,peak_bytes,partition_leaves,iterations,residual,background_receivers,interior_faces";
         if (indices) std::cout<<",map_ms,pair_ms,pairs,total_ms";
+        if (!ibm) std::cout<<",reused_samples,total_samples,replayed_faces";
         std::cout<<'\n';
     }
     if (repeats==-2) std::cout<<"frame,leaves,pairs,hanging,same,refined,coarsened\n";
     if (repeats==-1) {
-        std::cout<<"frame,rays,reused_self,previous_bounds,searched,max_gap_delta,max_curvature_delta";
+        if (sized) std::cout<<"frame,rays,reused_self,previous_bounds,searched,max_gap_delta,max_curvature_delta";
+        else std::cout<<"frame,links,reused_samples,total_samples";
         if (ibm && adaptive) std::cout<<",leaves,resorted_leaves,resorted_equal,changed_witnesses,radius_delta,chord_delta";
         std::cout<<'\n';
     }
@@ -230,6 +232,19 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
 #endif
             if (repeats<0) {
 #ifndef TWIN_BASELINE
+                if (!ibm) {
+                    const auto actual=ov->downloadConnections();
+                    const auto expected=overset::connectivity(ov->tree(),ov->downloadBackground(),ov->downloadBlocks());
+                    if (actual.size()!=expected.size()) throw std::runtime_error("twin link count");
+                    for (std::size_t k=0;k<actual.size();++k)
+                        if (actual[k].receiver.cell!=expected[k].receiver.cell ||
+                            actual[k].receiver.side!=expected[k].receiver.side || actual[k].donor!=expected[k].donor)
+                            throw std::runtime_error("twin donor mismatch");
+                    if (!sized) {
+                        std::cout<<i<<','<<v.linkCount<<','<<v.reusedSamples<<','<<v.totalSamples<<'\n';
+                        continue;
+                    }
+                }
                 // Separate from timing and memory runs. Keep the exact same
                 // posed coordinates and ordering, but recompute all contacts.
                 const auto view=ibm ? im->sizeField() : ov->sizeField();
@@ -255,15 +270,6 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
                 if (gap>1e-10 || curve>1e-10) throw std::runtime_error("twin field mismatch");
                 if (ibm && adaptive) auditTree(grid,*im,full,i);
                 std::cout<<'\n';
-                if (!ibm) {
-                    const auto actual=ov->downloadConnections();
-                    const auto expected=overset::connectivity(ov->tree(),ov->downloadBackground(),ov->downloadBlocks());
-                    if (actual.size()!=expected.size()) throw std::runtime_error("twin link count");
-                    for (std::size_t k=0;k<actual.size();++k)
-                        if (actual[k].receiver.cell!=expected[k].receiver.cell ||
-                            actual[k].receiver.side!=expected[k].receiver.side || actual[k].donor!=expected[k].donor)
-                            throw std::runtime_error("twin donor mismatch");
-                }
 #endif
             } else if (!repeats) {
                 std::uint64_t info[]={t.count,v.backgroundCount,v.linkCount};
@@ -293,6 +299,7 @@ void run(const std::filesystem::path& dir, bool ibm, bool adaptive, int level, i
 #ifndef TWIN_BASELINE
                 if (indices) std::cout<<','<<topology.mapMs<<','<<topology.pairMs<<','
                     <<topology.table.pairs().size()<<','<<ms+topology.mapMs+topology.pairMs;
+                if (!ibm) std::cout<<','<<v.reusedSamples<<','<<v.totalSamples<<','<<v.replayedFaces;
 #endif
                 std::cout<<'\n';
             }
@@ -324,7 +331,7 @@ int main(int argc,char** argv) {
         const std::string kind=argv[2], mode=argv[3];
         if ((kind!="ibm" && kind!="overset") || (mode!="fixed" && mode!="adaptive") ||
             level<1 || level>22 || std::stoi(argv[5])<0 || std::stoi(argv[5])>2 ||
-            (audit ? !std::stoi(argv[5]) : (!check && repeats<0)) || (topologyOnly && (kind!="ibm" || audit)) ||
+            (audit ? kind=="ibm" && !std::stoi(argv[5]) : (!check && repeats<0)) || (topologyOnly && (kind!="ibm" || audit)) ||
             (indices && audit))
             throw std::invalid_argument("invalid benchmark parameters");
         run(argv[1],kind=="ibm",mode=="adaptive",level,std::stoi(argv[5]),repeats,flex,topologyOnly,

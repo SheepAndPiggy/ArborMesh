@@ -40,6 +40,7 @@ struct MotionView {
     unsigned displacementIterations = 0;
     double displacementResidual = 0;
     unsigned interiorFaces = 0; // whole receiver slabs verified inside a single HEX8
+    unsigned replayedFaces = 0; // complete previous near-wall donor rows copied and renumbered
 };
 
 // Explicit blocks. Select connectivity independently from output.

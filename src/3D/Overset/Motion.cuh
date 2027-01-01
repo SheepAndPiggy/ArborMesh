@@ -218,6 +218,16 @@ struct Motion3D::State {
         const auto move = octree::rigid::prepare(next,blocks.size(),motions);
         const auto transforms = next.size()>1 ? motions.data() : nullptr;
         const bool consecutive = ready && view.links;
+        unsigned stationary=0;
+        if (consecutive && !deformed && !warpFrame && blocks.size()<=16) {
+            const auto same=[](mesh::Vec3d a,mesh::Vec3d b){return a.x==b.x && a.y==b.y && a.z==b.z;};
+            for (unsigned b=0;b<blocks.size();++b) {
+                const auto& a=poses[poses.size()==1 ? 0:b];
+                const auto& p=next[next.size()==1 ? 0:b];
+                if (same(a.pivot,p.pivot) && same(a.axis,p.axis) && a.radians==p.radians &&
+                    same(a.translation,p.translation)) stationary|=1u<<b;
+            }
+        }
         ready = false;
         deformed=warpFrame;
         if (!deformed) vertices.invalidate();
@@ -303,7 +313,7 @@ struct Motion3D::State {
             // inverse active map, valid up to the next frame.
             connectFrame(*cache,view,neighborsValid ? partition.neighbors.data() : nullptr,
                          volumes,index->sortedIds(),consecutive ? layout.previousStarts() : nullptr,
-                         partition.fullFaces ? LocalGraph{} : graph,partition.owners,partition.scratch);
+                         partition.fullFaces ? LocalGraph{} : graph,stationary,partition.owners,partition.scratch);
         }
         poses.assign(next.begin(),next.end());
         if (transitions) transitions->publish(tree,adaptive,layout);

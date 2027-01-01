@@ -59,9 +59,14 @@ __global__ void seedNewton(const Cell* cells, unsigned count, InitialMap* initia
     initial[i]=value;
 }
 
-__global__ void trackBounds(surface::LbvhView volume, surface::BoxF* prior, bool valid,
-                            unsigned* displacement) {
+struct BlockRange {unsigned first,last;int root;};
+
+__global__ void trackBounds(Search s,surface::BoxF* prior,bool valid,unsigned* displacement,
+                            BlockRange* groups,unsigned groupCount) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
+    const auto volume=s.bvh;
+    if (i<groupCount)
+        groups[i].root=surface::groupRoot(volume,groups[i].first,groups[i].last);
     if (i >= volume.triangleCount) return;
     const auto box = volume.boxes[volume.triangleCount-1+i];
     if (valid) {
@@ -71,9 +76,41 @@ __global__ void trackBounds(surface::LbvhView volume, surface::BoxF* prior, bool
             delta = fmaxf(delta,fabsf(box.hi[a]-prior[i].hi[a]));
         }
         // Leaf extrema also bound displacement of every internal box.
-        atomicMax(displacement,__float_as_uint(nextafterf(delta,CUDART_INF_F)));
+        const auto block=groupCount ? s.cells[s.sortedIds[i]].block : 0u;
+        atomicMax(displacement+block,__float_as_uint(nextafterf(delta,CUDART_INF_F)));
     }
     prior[i] = box;
+}
+
+__device__ double slabGap(const surface::BoxF& box,const surface::BoxD& slab) {
+    double gap=0;
+    for (int d=0;d<3;++d) {
+        gap=fmax(gap,__dsub_rd(box.lo[d],slab.hi[d]));
+        gap=fmax(gap,__dsub_rd(slab.lo[d],box.hi[d]));
+    }
+    return gap;
+}
+
+// For each body every omitted cell is bounded both by its prior clearance
+// minus the body's motion and by the gap to its current enclosing box.
+// Keep a lower bound valid for ALL bodies, including those that may approach
+// the slab on a later frame. A missing group root cannot certify a gap.
+__device__ float remaining(float margin,const unsigned* displacement,const BlockRange* groups,
+                           unsigned n,surface::LbvhView volume,const surface::BoxD& slab) {
+    if (!(margin>0)) return 0;
+    if (!n) return __fsub_rd(margin,__uint_as_float(*displacement));
+    float result=margin;
+    for (unsigned b=0;b<n;++b) {
+        float bound=__fsub_rd(margin,__uint_as_float(displacement[b]));
+        if (!(bound>0)) {
+            const auto root=groups[b].root;
+            if (root<0) return 0;
+            bound=__double2float_rd(slabGap(volume.boxes[root],slab));
+            if (!(bound>0)) return 0;
+        }
+        result=fminf(result,bound);
+    }
+    return result;
 }
 
 __device__ surface::BoxD probeSlab(surface::BoxD slab, int direction) {
@@ -88,7 +125,9 @@ __device__ surface::BoxD probeSlab(surface::BoxD slab, int direction) {
 
 __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverKey* keys,
                               const ReceiverKey* old, unsigned prior, const Candidates* previous,
-                              Candidates* current, const unsigned* displacement) {
+                              Candidates* current, const unsigned* displacement,
+                              const BlockRange* groups,unsigned groupCount,unsigned stationary,
+                              const std::uint64_t* offsets,uint2* saved) {
     const unsigned i = blockIdx.x*blockDim.x+threadIdx.x;
     if (i >= n) return;
     const auto f = faces[i];
@@ -111,22 +150,34 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
         if (p.code < key.code || (p.code == key.code && p.side < key.side)) lo = mid+1;
         else hi = mid;
     }
-    const float movement = __uint_as_float(*displacement);
-    if (lo < prior && old[lo].code == key.code && old[lo].level == key.level &&
-        old[lo].side == key.side && previous[lo].clearance > movement) {
+    const auto cell=octree::cellBox(s.tree.grid,key.code,key.level);
+    const auto slab=probeSlab(cell,direction);
+    const bool match=lo<prior && old[lo].code==key.code && old[lo].level==key.level &&
+                     old[lo].side==key.side;
+    const float margin=match ? remaining(previous[lo].clearance,displacement,groups,groupCount,s.bvh,slab) : 0;
+    if (saved) saved[i]={};
+    if (margin>0) {
         current[i] = previous[lo];
-        current[i].clearance = __fsub_rd(previous[lo].clearance,movement);
+        current[i].clearance = margin;
         current[i].reused = 1;
         current[i].wholeHole = wholeHole;
         current[i].interiorSlot = 0; // the bounds, not the old winner, survive motion
+        // A whole hole has no background donors. Stationary candidates
+        // and a positive bound for omitted cells preserve every tie.
+        if (saved && wholeHole && previous[lo].wholeHole && previous[lo].valid()) {
+            const auto& list=previous[lo];
+            for (unsigned k=0;k<list.count;++k) {
+                const auto cell=s.sortedIds[list.node(k)-(s.bvh.triangleCount-1)];
+                if (!(stationary&(1u<<s.cells[cell].block))) return;
+            }
+            saved[i]={unsigned(offsets[lo]),unsigned(offsets[lo+1]-offsets[lo])};
+        }
         return;
     }
 
     // The 37 samples share a thin face slab. Keep a margin around it so
     // a small motion can reuse this candidate set, even across cell edges.
-    const auto cell=octree::cellBox(s.tree.grid,key.code,key.level);
     const double h = cell.hi[a]-cell.lo[a];
-    const auto slab=probeSlab(cell,direction);
     const int base = s.bvh.triangleCount-1;
     int stack[surface::kLbvhStackSize], depth = 0;
     stack[depth++] = 0;
@@ -137,11 +188,7 @@ __global__ void previousFaces(Search s, const Face* faces, unsigned n, ReceiverK
     while (depth) {
         const int node = stack[--depth];
         const auto box = s.bvh.boxes[node];
-        double gap = 0;
-        for (int d=0; d<3; ++d) {
-            gap = fmax(gap,__dsub_rd(box.lo[d],slab.hi[d]));
-            gap = fmax(gap,__dsub_rd(slab.lo[d],box.hi[d]));
-        }
+        const double gap=slabGap(box,slab);
         if (gap > padding) {
             list.clearance = fminf(list.clearance,__double2float_rd(gap));
         } else if (node < base) {
@@ -199,7 +246,8 @@ __global__ void checkWholeFaces(Search s, const ReceiverKey* keys, unsigned n, C
 // pool holds this permutation. Single-link rows store their donor directly.
 __global__ void selectRows(Search s, const Candidates* lists, unsigned n, unsigned background,
                            unsigned* active, unsigned* starts, std::uint64_t* lengths,
-                           unsigned* counters) {
+                           unsigned* counters,const uint2* saved,const Connection* links,
+                           unsigned oldCount,unsigned capacity) {
     const unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
     if (i>=n) return;
     if (!i) lengths[n]=0;
@@ -209,6 +257,19 @@ __global__ void selectRows(Search s, const Candidates* lists, unsigned n, unsign
         starts[i]=s.backgroundCount+s.sortedIds[leaf];
         lengths[i]=1;
         if (list.reused) atomicAdd(counters+1,kSamples);
+    } else if (i<background && saved && saved[i].y) {
+        const auto row=saved[i];
+        lengths[i]=row.y;
+        atomicAdd(counters+1,kSamples);
+        atomicAdd(counters+6,1u);
+        if (row.y==1) starts[i]=s.backgroundCount+(links[row.x].donor-oldCount);
+        else {
+            const auto start=atomicAdd(counters+3,row.y);
+            atomicAdd(counters+5,row.y-1);
+            starts[i]=start;
+            if (start+row.y<=capacity) for (unsigned k=0;k<row.y;++k)
+                active[std::size_t(n)+start+k]=s.backgroundCount+(links[row.x+k].donor-oldCount);
+        }
     } else active[atomicAdd(counters+4,1u)]=i;
 }
 
@@ -318,8 +379,12 @@ struct DonorCache {
     gpu::DeviceArray<unsigned> hints, nextHints;
     gpu::DeviceArray<Candidates> lists, nextLists;
     gpu::DeviceArray<surface::BoxF> boxes;
+    gpu::DeviceArray<BlockRange> groups;
+    gpu::DeviceArray<unsigned> movement;
+    gpu::DeviceArray<uint2> saved;
+    unsigned oldCount=0;
     // Counters in order: box motion, reused samples, first missing
-    // receiver, pooled donor IDs, unresolved rows, links beyond one per row.
+    // receiver, pooled donor IDs, unresolved rows, extra links, replayed rows.
     gpu::DeviceArray<unsigned> counters, starts, ids;
     gpu::DeviceArray<std::uint64_t> offsets;
     gpu::DeviceArray<Connection> links;
@@ -334,12 +399,18 @@ std::shared_ptr<DonorCache> makeDonorCache(const std::vector<Block>& blocks, con
     std::vector<unsigned> ends;
     unsigned end = 0;
     for (const auto& block : blocks) ends.push_back(end += block.volume.types.size());
+    if (blocks.size()>1 && blocks.size()<=16) {
+        std::vector<BlockRange> groups;
+        for (unsigned i=0;i<ends.size();++i) groups.push_back({i ? ends[i-1]:0u,ends[i],-1});
+        cache->groups.upload(groups);
+        cache->movement.resizeDiscard(groups.size());
+    }
     for (const auto f : top) {
         const auto i = std::upper_bound(ends.begin(),ends.end(),f.cell)-ends.begin();
         if (blocks[i].volume.types[f.cell-(i ? ends[i-1] : 0)] == 10) cache->padding += kSamples-kTetSamples;
     }
     cache->boxes.resizeDiscard(view.nearCount);
-    cache->counters.resizeDiscard(6);
+    cache->counters.resizeDiscard(7);
     cache->counters.fillBytes(0xff);
     checkJacobians<<<(view.nearCount+127)/128,128>>>(view.nearCells,view.nearCount,cache->counters.data());
     gpu::check(cudaGetLastError(),"check moving near-wall cells");
@@ -349,7 +420,7 @@ std::shared_ptr<DonorCache> makeDonorCache(const std::vector<Block>& blocks, con
 
 void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
                   surface::LbvhView volume, const unsigned* ids, const std::uint64_t* previous,
-                  octree::LocalGraph graph, gpu::DeviceArray<unsigned>& compact,
+                  octree::LocalGraph graph,unsigned stationary,gpu::DeviceArray<unsigned>& compact,
                   gpu::DeviceArray<std::byte>& scratch) {
     auto& r = c.receivers;
     r.build(view.tree,view.active,view.backgroundCount,neighbors,compact,graph);
@@ -379,30 +450,45 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     c.nextHints.resizeDiscard(r.top.size()*kSamples);
     c.starts.resizeDiscard(count);
     c.ids.resizeDiscard(std::max<std::size_t>(2ull*count,c.ids.size()));
-    c.offsets.resizeDiscard(count+1);
     c.counters.fillBytes(0);
     gpu::check(cudaMemset(c.counters.data()+2,0xff,sizeof(unsigned)),"reset missing receivers");
     const unsigned prior = c.prior;
     c.prior = 0; // no stale certificates after a failed update
-    trackBounds<<<(view.nearCount+127)/128,128>>>(volume,c.boxes.data(),prior != 0,c.counters.data());
+    // Per-block bounds pay off on a stationary donor patch. With all
+    // bodies moving, retain the cheaper single displacement comparison.
+    const unsigned groupCount=stationary ? c.groups.size():0;
+    if (groupCount) c.movement.fillBytes(0);
+    auto* movement=groupCount ? c.movement.data():c.counters.data();
+    trackBounds<<<(view.nearCount+127)/128,128>>>(search,c.boxes.data(),prior!=0,movement,
+        c.groups.data(),groupCount);
     gpu::check(cudaGetLastError(),"bound donor motion");
-    previousFaces<<<(r.background+127)/128,128>>>(search,r.faces.data(),r.background,c.nextKeys.data(),
-        c.keys.data(),prior,c.lists.data(),c.nextLists.data(),c.counters.data());
-    gpu::check(cudaGetLastError(),"match previous receiver faces");
+    const bool replay=stationary && prior && r.background;
+    if (replay) c.saved.resizeDiscard(r.background);
+    auto* saved=replay ? c.saved.data():nullptr;
+    if (r.background) {
+        previousFaces<<<(r.background+127)/128,128>>>(search,r.faces.data(),r.background,c.nextKeys.data(),
+            c.keys.data(),prior,c.lists.data(),c.nextLists.data(),movement,c.groups.data(),groupCount,
+            stationary,c.offsets.data(),saved);
+        gpu::check(cudaGetLastError(),"match previous receiver faces");
+    }
+    c.offsets.resizeDiscard(count+1);
     if (cache && r.background) {
         checkWholeFaces<<<(r.background+127)/128,128>>>(search,c.nextKeys.data(),r.background,c.nextLists.data());
         gpu::check(cudaGetLastError(),"classify interior receiver faces");
     }
     std::vector<unsigned> counters;
+    unsigned pool=0;
     for (;;) {
-        // The first pending entries hold the work list. The remaining
-        // entries hold only multi-donor rows, indexed from that boundary.
+        // Replay can write pooled IDs before the pending count is known.
+        // Reserve a disjoint work list prefix for that case.
         selectRows<<<(count+127)/128,128>>>(search,c.nextLists.data(),count,r.background,c.ids.data(),
-                                           c.starts.data(),c.offsets.data(),c.counters.data());
+            c.starts.data(),c.offsets.data(),c.counters.data(),saved,c.links.data(),c.oldCount,
+            std::min<std::size_t>(samples,c.ids.size()-count));
         gpu::check(cudaGetLastError(),"compact unresolved receiver rows");
         unsigned pending;
         gpu::check(cudaMemcpy(&pending,c.counters.data()+4,sizeof(unsigned),cudaMemcpyDeviceToHost),
                    "read unresolved receiver count");
+        pool=replay ? count : pending;
         for (unsigned first=0; first<pending; first+=batch) {
             const auto n=std::min(batch,pending-first);
             const auto* active=c.ids.data()+first;
@@ -411,14 +497,14 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
                 c.nextLists.data(),c.hints.data(),prior,c.nextHints.data(),hits,c.counters.data(),previous);
             gpu::check(cudaGetLastError(),"incremental donor search");
             reduceFaces<<<(n+127)/128,128>>>(active,n,hits,c.offsets.data(),c.counters.data(),
-                c.starts.data(),c.ids.data()+pending,std::min<std::size_t>(samples,c.ids.size()-pending));
+                c.starts.data(),c.ids.data()+pool,std::min<std::size_t>(samples,c.ids.size()-pool));
             gpu::check(cudaGetLastError(),"check moving receivers");
         }
         counters=c.counters.download();
-        if (counters[2]!=kMissing || counters[3]<=c.ids.size()-pending) break;
+        if (counters[2]!=kMissing || counters[3]<=c.ids.size()-pool) break;
         // Dense donor fans can exceed the initial estimate. Grow to the
         // measured total and replay with the same unmodified input hints.
-        c.ids.resizeDiscard(pending+std::min<std::size_t>(samples,counters[3]+counters[3]/8ull));
+        c.ids.resizeDiscard(std::size_t(pool)+std::min<std::size_t>(samples,counters[3]+counters[3]/8ull));
         c.counters.fillBytes(0);
         gpu::check(cudaMemset(c.counters.data()+2,0xff,sizeof(unsigned)),"reset donor retry");
     }
@@ -432,17 +518,19 @@ void connectFrame(DonorCache& c, MotionView& view, const unsigned* neighbors,
     thrust::exclusive_scan(thrust::device,offsets,offsets+count+1,offsets);
     const auto total=count+counters[5];
     c.links.resizeDiscard(total);
-    emitLinks<<<(count+127)/128,128>>>(r.faces.data(),count,offsets,c.starts.data(),c.ids.data()+counters[4],c.links.data());
+    emitLinks<<<(count+127)/128,128>>>(r.faces.data(),count,offsets,c.starts.data(),c.ids.data()+pool,c.links.data());
     gpu::check(cudaGetLastError(),"pack moving donor links");
     c.keys.swap(c.nextKeys);
     c.lists.swap(c.nextLists);
     c.hints.swap(c.nextHints);
     c.prior = r.background;
+    c.oldCount = view.backgroundCount;
     view.links = c.links.data();
     view.linkCount = total;
     view.reusedSamples = counters[1];
     view.totalSamples = samples-c.padding;
-    view.interiorFaces = count-counters[4];
+    view.replayedFaces=counters[6];
+    view.interiorFaces = count-counters[4]-view.replayedFaces;
     view.compact = compact.data();
     view.receiverOffsets = r.offsets.data();
     view.receiverMasks = r.masks.data();
