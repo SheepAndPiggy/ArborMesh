@@ -403,67 +403,71 @@ void MpiIbm3D::State::generate(const Group& g,GridGeometry grid,Level level,
         p.requests.build(p.tree.deviceView(),next.roots,level,ranges,{});
         if (!p.requests.ready) throw std::length_error("MPI split workspace unavailable");
     };
+    // No remote result is needed until the split counts. Keep the
+    // collective error check at the transfer boundary, not between kernels.
     auto begin=MPI_Wtime();
-    if (nextWall) {
-        g.local([&] {
-            if (changed) {
-                fresh=std::make_unique<IbmRank>();
-                fresh->geometry.build(*nextWall,{},false);
-            }
-        });
-        next.geometry=MPI_Wtime()-begin;
-        begin=MPI_Wtime();
-    }
-    g.local([&] {if (changed) primary(fresh ? *fresh : *part);});
-    next.refine=MPI_Wtime()-begin;
+    g.local([&] {
+        if (!changed) return;
+        if (nextWall) {
+            fresh=std::make_unique<IbmRank>();
+            fresh->geometry.build(*nextWall,{},false);
+            next.geometry=MPI_Wtime()-begin;
+            begin=MPI_Wtime();
+        }
+        auto& p=fresh ? *fresh:*part;
+        primary(p);
+        next.refine=MPI_Wtime()-begin;
+        if (level>kBaseLevel) {
+            begin=MPI_Wtime();
+            request(p);
+            next.balance=MPI_Wtime()-begin;
+        }
+    });
     if (level>kBaseLevel) {
-        begin=MPI_Wtime();
-        g.local([&] {if (changed) request(fresh ? *fresh : *part);});
-        next.balance=MPI_Wtime()-begin;
         begin=MPI_Wtime();
         incoming=exchangeSplits(g,changed ? (fresh ? fresh.get():part.get()) : nullptr,
                                 changed ? outgoing:motion->sent,next);
         next.exchange=MPI_Wtime()-begin;
         next.remoteBalance=!changed && incoming!=motion->received;
-        begin=MPI_Wtime();
-        g.local([&] {
-            if (next.remoteBalance) {
-                // A remote CUT can refine or release this rank even if
-                // no moving triangle touches it. Rebuild from the primary
-                // tree so removed requests can coarsen the old interface.
-                fresh=std::make_unique<IbmRank>();
-                fresh->geometry.build(*nextWall,{},false);
-                primary(*fresh);
-                request(*fresh);
-            }
-            if (changed || next.remoteBalance) {
-                auto& p=fresh ? *fresh:*part;
-                p.complete(range,roots,level,g.rank,incoming);
-                check(cudaStreamSynchronize(nullptr),"finish distributed balance");
-            }
-        });
-        next.balance+=MPI_Wtime()-begin;
     }
-    const bool reuse=nextWall && !fresh;
+    const bool reuse=!changed && !next.remoteBalance;
+    std::vector<std::uint64_t> offsets;
+    Border boundary;
+    // Finish local components while a different rank may still need
+    // to reconstruct a tree after a remote CUT approached or receded.
+    g.local([&] {
+        offsets.resize(g.size+1);
+        if (reuse) return;
+        begin=MPI_Wtime();
+        if (next.remoteBalance) {
+            fresh=std::make_unique<IbmRank>();
+            fresh->geometry.build(*nextWall,{},false);
+            primary(*fresh);
+            request(*fresh);
+        }
+        auto& p=fresh ? *fresh:*part;
+        if (level>kBaseLevel) {
+            p.complete(range,roots,level,g.rank,incoming);
+            check(cudaStreamSynchronize(nullptr),"finish distributed balance");
+            next.balance+=MPI_Wtime()-begin;
+        }
+        begin=MPI_Wtime();
+        boundary=p.classify(range,seeds,g.size>1);
+        next.classification=MPI_Wtime()-begin;
+    });
     auto& p=fresh ? *fresh:*part;
     const std::uint64_t owned=p.tree.leafCount();
     if (reuse) {
         next.reusedLeaves=owned;
         next.primary=stats.primary;
     }
-    std::vector<std::uint64_t> offsets;
-    Border boundary;
     begin=MPI_Wtime();
-    g.local([&] {
-        offsets.resize(g.size+1);
-        if (!reuse) boundary=p.classify(range,seeds,g.size>1);
-    });
     mpi(MPI_Allgather(&owned,1,MPI_UINT64_T,offsets.data()+1,1,MPI_UINT64_T,g.comm));
     std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
     next.globalLeaves=offsets.back();
     const auto& border=reuse ? motion->border:boundary;
     next.borderLeaves=border.leaves.size();
-    next.classification=MPI_Wtime()-begin;
+    next.classification+=MPI_Wtime()-begin;
     begin=MPI_Wtime();
     auto local=reconcile(g,grid,ranges,border,next);
     next.stitch=MPI_Wtime()-begin;
