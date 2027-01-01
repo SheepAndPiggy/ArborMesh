@@ -2,9 +2,10 @@
 #include "OctreeNeighbors.cuh"
 #include "OcTreeVtuWriter.hpp"
 #include "../3D/IbmRank.hpp"
+#include "RankFaces.hpp"
 
 #include <algorithm>
-#include <array>
+#include <optional>
 #include <climits>
 #include <cstdio>
 #include <cstring>
@@ -69,20 +70,6 @@ struct Group {
         for (std::size_t pos=0;pos<count*sizeof(T);) {
             const auto n=std::min<std::size_t>(INT_MAX,count*sizeof(T)-pos);
             mpi(MPI_Bcast(bytes+pos,int(n),MPI_BYTE,0,comm));
-            pos+=n;
-        }
-    }
-
-    // Point-to-point records are ordered on this private communicator.
-    // Chunk in bytes rather than assuming 64-bit MPI counts.
-    template<class T> void transfer(std::vector<T>& data,int from,int to) const {
-        static_assert(std::is_trivially_copyable_v<T>);
-        auto* p=reinterpret_cast<char*>(data.data());
-        const auto bytes=data.size()*sizeof(T);
-        for (std::size_t pos=0;pos<bytes;) {
-            const auto n=std::min<std::size_t>(INT_MAX,bytes-pos);
-            if (rank==from) mpi(MPI_Send(p+pos,int(n),MPI_BYTE,to,0,comm));
-            else mpi(MPI_Recv(p+pos,int(n),MPI_BYTE,from,0,comm,MPI_STATUS_IGNORE));
             pos+=n;
         }
     }
@@ -152,62 +139,86 @@ std::vector<MortonCode> exchangeSplits(const Group& g,IbmRank& part,MpiIbmStats&
     return received;
 }
 
-using Counts=std::array<std::uint64_t,3>;
+// Payloads go only to face neighbors. Resolve all local preparation errors
+// before posting the first receive on the private communicator.
+RankFaces::Packets exchangeFaces(const Group& g,const RankFaces::Packets& send,MpiIbmStats& stats) {
+    RankFaces::Packets recv;
+    std::vector<std::uint64_t> out,in;
+    std::vector<MPI_Request> pending;
+    g.local([&] {
+        recv.resize(g.size);
+        in.resize(g.size);
+        out.resize(g.size);
+        for (int r=0;r<g.size;++r) {
+            out[r]=send[r].size();
+            stats.interfaceBytes+=out[r];
+        }
+    });
+    mpi(MPI_Alltoall(out.data(),1,MPI_UINT64_T,in.data(),1,MPI_UINT64_T,g.comm));
+    g.local([&] {
+        std::size_t count=0;
+        auto chunks=[](std::uint64_t bytes) {return bytes/INT_MAX+(bytes%INT_MAX!=0);};
+        for (int r=0;r<g.size;++r) {
+            recv[r].resize(in[r]);
+            count+=chunks(in[r])+chunks(out[r]);
+        }
+        if (count>INT_MAX) throw std::length_error("too many MPI face packets");
+        pending.resize(count);
+    });
+    unsigned i=0;
+    for (int r=0;r<g.size;++r) for (std::size_t pos=0;pos<in[r];pos+=INT_MAX) {
+        const auto n=std::min<std::size_t>(INT_MAX,in[r]-pos);
+        mpi(MPI_Irecv(recv[r].data()+pos,int(n),MPI_BYTE,r,0,g.comm,&pending[i++]));
+    }
+    for (int r=0;r<g.size;++r) for (std::size_t pos=0;pos<out[r];pos+=INT_MAX) {
+        const auto n=std::min<std::size_t>(INT_MAX,out[r]-pos);
+        mpi(MPI_Isend(send[r].data()+pos,int(n),MPI_BYTE,r,0,g.comm,&pending[i++]));
+    }
+    mpi(MPI_Waitall(int(i),pending.data(),MPI_STATUSES_IGNORE));
+    return recv;
+}
 
-// Reconcile exterior components on the coordinator. Only interface rows
-// and seed labels travel here; complete owned trees stay on their GPUs.
-Stitch reconcile(const Group& g,const GridGeometry& grid,const Roots& plan,Border& mine,MpiIbmStats& stats) {
-    std::vector<Border> boundary;
-    std::vector<Counts> sizes;
+// A component shared through many patches contributes one link per
+// distinct pair of local labels. Only this graph is shared globally.
+Stitch reconcile(const Group& g,const GridGeometry& grid,const Roots& plan,const Border& mine,
+                 MpiIbmStats& stats) {
+    std::optional<RankFaces> faces;
+    RankFaces::Packets send;
     g.local([&] {
-        if (!g.rank) {
-            boundary.resize(g.size);
-            sizes.resize(g.size);
-        }
+        faces.emplace(grid,plan.ranges,g.rank,mine);
+        send=faces->describe();
     });
-    Counts counts{mine.leaves.size(),mine.labels.size(),mine.seeds.size()};
-    mpi(MPI_Gather(counts.data(),3,MPI_UINT64_T,sizes.data(),3,MPI_UINT64_T,0,g.comm));
-    g.local([&] {
-        if (g.rank) return;
-        boundary[0]=std::move(mine);
-        for (int r=1;r<g.size;++r) {
-            boundary[r].leaves.resize(sizes[r][0]);
-            boundary[r].labels.resize(sizes[r][1]);
-            boundary[r].seeds.resize(sizes[r][2]);
-        }
-    });
-    for (int r=1;r<g.size;++r) if (!g.rank || r==g.rank) {
-        auto& b=g.rank ? mine : boundary[r];
-        g.transfer(b.leaves,r,0);
-        g.transfer(b.labels,r,0);
-        g.transfer(b.seeds,r,0);
+    {
+        const auto received=exchangeFaces(g,send,stats);
+        g.local([&] {send=faces->match(received);});
     }
-    if (g.rank) stats.interfaceBytes=counts[0]*sizeof(HaloLeaf3D)+(counts[1]+counts[2])*sizeof(unsigned);
-    std::vector<Stitch> result;
+    const auto starts=exchangeFaces(g,send,stats);
+    const auto& links=faces->links();
+    static_assert(sizeof(RankFaces::Link)==2*sizeof(std::uint64_t));
+    std::vector<RankFaces::Link> graph;
+    std::vector<int> counts,offsets;
     g.local([&] {
-        if (g.rank) return;
-        result=stitch(grid,plan.ranges,boundary);
-        for (int r=0;r<g.size;++r)
-            sizes[r]={result[r].faces.size(),result[r].ghosts.size(),result[r].fluidLabels.size()};
+        if (links.size()>INT_MAX/2) throw std::length_error("too many MPI component pairs");
+        counts.resize(g.size);
+        offsets.resize(g.size);
     });
-    mpi(MPI_Scatter(sizes.data(),3,MPI_UINT64_T,counts.data(),3,MPI_UINT64_T,0,g.comm));
-    Stitch own;
+    const int n=int(2*links.size());
+    mpi(MPI_Allgather(&n,1,MPI_INT,counts.data(),1,MPI_INT,g.comm));
     g.local([&] {
-        if (g.rank) {
-            own.faces.resize(counts[0]);
-            own.ghosts.resize(counts[1]);
-            own.fluidLabels.resize(counts[2]);
-            stats.interfaceBytes+=counts[0]*sizeof(InterfaceFace3D)+counts[1]*sizeof(HaloLeaf3D)+
-                                  counts[2]*sizeof(unsigned);
-        } else own=std::move(result[0]);
+        int words=0;
+        for (int r=0;r<g.size;++r) {
+            if (counts[r]>INT_MAX-words) throw std::length_error("MPI component graph too large");
+            offsets[r]=words;
+            words+=counts[r];
+        }
+        graph.resize(words/2);
     });
-    for (int r=1;r<g.size;++r) if (!g.rank || r==g.rank) {
-        auto& s=g.rank ? own : result[r];
-        g.transfer(s.faces,0,r);
-        g.transfer(s.ghosts,0,r);
-        g.transfer(s.fluidLabels,0,r);
-    }
-    return own;
+    mpi(MPI_Allgatherv(links.data(),n,MPI_UINT64_T,graph.data(),counts.data(),offsets.data(),
+                       MPI_UINT64_T,g.comm));
+    stats.interfaceBytes+=links.size()*sizeof(RankFaces::Link)*(g.size-1);
+    Stitch result;
+    g.local([&] {result=faces->finish(starts,graph);});
+    return result;
 }
 } // namespace
 

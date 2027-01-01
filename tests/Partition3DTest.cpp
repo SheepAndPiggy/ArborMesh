@@ -2,6 +2,7 @@
 #include "../src/3D/FamilyLinks.hpp"
 #include "../src/3D/SplitClosure.hpp"
 #include "../src/3D/WindowSeam.hpp"
+#include "../src/mpi/RankFaces.hpp"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -409,6 +410,90 @@ void sharedShell() {
     }
 }
 
+void checkPackets() {
+    GridGeometry grid;
+    grid.rootCount[0]=2;
+    grid.unitLevel=4;
+    grid.unitCount[0]=16;
+    grid.unitCount[1]=grid.unitCount[2]=8;
+    grid.periodic=PeriodicAxes::X;
+    const auto roots=divide(grid,2);
+    Border a,b;
+    a.leaves.push_back({roots.codes[0],0,1,0,0});
+    b.leaves.push_back({roots.codes[1],UINT32_MAX-1,1,0,0});
+    a.labels={0};
+    b.labels={UINT32_MAX-2};
+    b.seeds=b.labels;
+    RankFaces left(grid,roots.ranges,0,a),right(grid,roots.ranges,1,b);
+    RankFaces::Packets toLeft(2),toRight(2);
+    toLeft[1]=right.describe()[0];
+    toRight[0]=left.describe()[1];
+    auto reject=[&](RankFaces::Packets broken) {
+        RankFaces trial(grid,roots.ranges,0,a);
+        try {trial.match(broken);}
+        catch (const std::logic_error&) {return;}
+        throw std::runtime_error("invalid MPI descriptions accepted");
+    };
+    auto broken=toLeft;
+    broken[1].pop_back();
+    reject(broken);
+    broken[1].assign(5,255);
+    reject(broken);
+    broken=toLeft;
+    broken[1].push_back(0);
+    reject(broken);
+    left.match(toLeft);
+    auto starts=right.match(toRight);
+    toLeft[1]=starts[0];
+    auto graph=right.links();
+    graph.insert(graph.end(),left.links().begin(),left.links().end());
+    const auto ok=left.finish(toLeft,graph);
+    check(ok.faces.size()==2 && ok.ghosts.size()==1 && ok.ghosts[0].local==UINT32_MAX-1 &&
+          ok.ghosts[0].zone==mesh::FLUID_ZONE && ok.fluidLabels==a.labels,
+          "large MPI indices or periodic duplicate");
+    a.leaves[0].level=2;
+    RankFaces gap(grid,roots.ranges,0,a);
+    try {gap.describe();}
+    catch (const std::invalid_argument&) {return;}
+    throw std::runtime_error("partial root face accepted");
+}
+
+void verifyExchange(GridGeometry grid,const std::vector<Range>& ranges,
+                    const std::vector<Border>& border,const std::vector<Stitch>& expected) {
+    const unsigned n=border.size();
+    std::vector<RankFaces> sides;
+    std::vector<RankFaces::Packets> descriptions,starts;
+    std::vector<RankFaces::Link> graph;
+    for (unsigned r=0;r<n;++r) {
+        sides.emplace_back(grid,ranges,r,border[r]);
+        descriptions.push_back(sides.back().describe());
+    }
+    auto exchange=[&](const auto& all,unsigned r) {
+        RankFaces::Packets input;
+        for (auto& row:all) input.push_back(row.at(r));
+        return input;
+    };
+    for (unsigned r=0;r<n;++r) {
+        starts.push_back(sides[r].match(exchange(descriptions,r)));
+        const auto& links=sides[r].links();
+        graph.insert(graph.end(),links.begin(),links.end());
+    }
+    for (unsigned r=0;r<n;++r) {
+        const auto result=sides[r].finish(exchange(starts,r),graph);
+        const auto& ref=expected[r];
+        check(result.fluidLabels==ref.fluidLabels && result.faces.size()==ref.faces.size() &&
+              result.ghosts.size()==ref.ghosts.size(),"neighbor exchange shape");
+        for (unsigned i=0;i<ref.faces.size();++i) {
+            const auto a=result.faces[i],b=ref.faces[i];
+            check(a.local==b.local && a.reverse==b.reverse && a.peer==b.peer && a.direction==b.direction &&
+                  a.quadrant==b.quadrant && a.owner==b.owner && a.periodic==b.periodic,"neighbor exchange face");
+            const auto x=result.ghosts.at(a.ghost),y=ref.ghosts.at(b.ghost);
+            check(x.local==y.local && x.code==y.code && x.flags==y.flags && x.level==y.level &&
+                  x.zone==y.zone,"neighbor exchange ghost");
+        }
+    }
+}
+
 void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
             bool uniform=false,bool weighted=false,std::span<const RootWindow3D> windows={},bool exterior=false) {
     GridGeometry g;
@@ -577,6 +662,7 @@ void verify(unsigned ranks,unsigned axes,unsigned nx,unsigned ny,unsigned nz,
                 border[r].labels.push_back(local.get(offsets[r]+leaf.local)-offsets[r]);
         border[0].seeds.push_back(local.get(0));
         const auto merged=stitch(g,roots.ranges,border);
+        verifyExchange(g,roots.ranges,border,merged);
         std::vector<PartitionView3D> views(ranks);
         for (unsigned r=0;r<ranks;++r) {
             const auto& m=merged[r];
@@ -665,6 +751,7 @@ int main() {
     try {
         unsigned cases=0;
         windowInterface();
+        checkPackets();
         sharedShell();
         siblingMasks();
         for (unsigned axes=0;axes<8;++axes) for (Level limit:{8,9,19}) deep(axes,limit);
