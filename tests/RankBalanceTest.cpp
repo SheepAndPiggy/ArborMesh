@@ -173,6 +173,8 @@ void checkMotionSearch() {
                         const auto boxes=changedBounds(wall,moved,support!=0);
                         unsigned tested=0;
                         const auto marked=changedRoots(plan,g,wall,moved,support,nullptr,&tested);
+                        if (!support) check(countChangedRoots(plan,g,boxes)==
+                            std::count(marked.begin(),marked.end(),1),"MPI root count differs from dense mask");
                         check(tested<=marked.size() && (support!=0 || tested<marked.size()),
                               "missed sparse root rejection");
                         for (unsigned i=0;i<plan.codes.size();++i) {

@@ -88,6 +88,8 @@ struct Changes {
 };
 Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool all,
                       std::vector<unsigned>* moved=nullptr);
+// Count only on MPI ranks. No dense mask is needed to retain a complete rank.
+unsigned countChangedRoots(const Roots& plan,const GridGeometry& grid,Changes bounds);
 // Closed old/new bounds of changed triangles. For nonlocal sizing, pass
 // the field's full support radius to expand both complete surface bounds.
 std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& grid,

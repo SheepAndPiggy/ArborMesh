@@ -49,11 +49,13 @@ std::vector<T> gather(MPI_Comm comm,const std::vector<T>& rows,const std::vector
     return all;
 }
 
-void compare(MPI_Comm comm,int device,const MpiIbmInput& input) {
+void compare(MPI_Comm comm,int device,const MpiIbmInput& input,const MpiIbm3D* currentFrame=nullptr) {
     int rank,size;
     MPI_Comm_rank(comm,&rank);
     MPI_Comm_size(comm,&size);
-    MpiIbm3D mesh(comm,device,rank ? nullptr : &input);
+    std::unique_ptr<MpiIbm3D> reference;
+    if (!currentFrame) reference=std::make_unique<MpiIbm3D>(comm,device,rank ? nullptr : &input);
+    const auto& mesh=currentFrame ? *currentFrame:*reference;
     int current=-1;
     gpu::check(cudaGetDevice(&current),"read restored MPI device");
     const auto v=mesh.view();
@@ -152,6 +154,75 @@ void compare(MPI_Comm comm,int device,const MpiIbmInput& input) {
              <<" hanging="<<fine<<" periodic="<<wrap<<" keys="<<total[0]<<std::endl;
 }
 
+// A zero-thickness sheet closes a periodic duct. Shortening its upper
+// edge opens the entire far end even on ranks with no local refinement.
+void motion(MPI_Comm comm) {
+    int rank,size;
+    MPI_Comm_rank(comm,&rank);
+    MPI_Comm_size(comm,&size);
+    const int device=MpiIbm3D::localDevice(comm);
+    gpu::check(cudaSetDevice(device),"MPI moving reference");
+    MpiIbmInput q;
+    q.domain={{-2,-2,-8},{2,2,8}};
+    q.rootSize={1,1,1};
+    q.level=5;
+    q.seeds={{-1.75,-1.75,-7.65}};
+    q.periodic=PeriodicAxes::X|PeriodicAxes::Y;
+    q.trackMotion=true;
+    auto plate=[](double z,double edge,double bend) {
+        return mesh::Geometry{{{-2,-2,z},{edge,-2,z},{edge,2,z+bend},{-2,2,z}},{{0,1,2},{2,3,0}}};
+    };
+    q.wall=plate(-5.44,2.,0.);
+    MpiIbm3D mesh(comm,device,rank ? nullptr : &q);
+    compare(comm,device,q,&mesh);
+    unsigned retained=0,relabeled=0,balance=0;
+    for (auto [z,edge,bend]:std::initializer_list<std::array<double,3>>{
+             {-5.44,1.35,.1},{-5.44,2.,0.},{-5.44,2.,0.},{-4.04,2.,0.},
+             {-3.96,2.,0.},{-.04,1.6,-.08},{.04,1.6,.15},{4.02,2.,0.},{-5.44,2.,0.}}) {
+        const auto before=mesh.view();
+        const auto frame=mesh.stats().frame;
+        q.wall=plate(z,edge,bend);
+        mesh.updateGeometry(rank ? nullptr : &q.wall);
+        const auto& s=mesh.stats();
+        const auto now=mesh.view();
+        require(s.frame==frame+1 && s.held==(frame==3),"wrong frame or hold");
+        if (s.reusedLeaves) {
+            require(s.reusedLeaves==now.count && before.codes==now.codes && before.flags==now.flags &&
+                    before.levels==now.levels,"changed retained partition");
+            require(s.relabeled==(before.zones!=now.zones),"wrong retained zone publication");
+            retained+=!s.held;
+        }
+        if (s.held) require(now.faces==before.faces && now.offsets==before.offsets &&
+                             !s.sentKeys && !s.interfaceBytes,"held frame communicated topology");
+        relabeled+=s.relabeled;
+        balance+=s.remoteBalance;
+        compare(comm,device,q,&mesh);
+        if (frame==2) {
+            for (bool cut:{false,true}) {
+                auto bad=plate(-7.65,2.,0.);
+                if (!cut) std::swap(bad.triangles[1].v0,bad.triangles[1].v1);
+                bool rejected=false;
+                try {mesh.updateGeometry(rank ? nullptr : &bad);}
+                catch (const std::exception& e) {
+                    rejected=std::string_view(e.what()).find(cut ? "seed intersects":"triangle indices")!=
+                        std::string_view::npos;
+                }
+                require(rejected && mesh.stats().frame==frame+1 && mesh.view().codes==now.codes &&
+                        mesh.view().zones==now.zones && mesh.view().faces==now.faces,
+                        "failed MPI move changed the published mesh");
+                compare(comm,device,q,&mesh);
+            }
+        }
+    }
+    const unsigned metrics[]={retained,relabeled,balance};
+    unsigned totals[3]{};
+    MPI_Allreduce(metrics,totals,3,MPI_UNSIGNED,MPI_SUM,comm);
+    if (!rank) std::cout<<"retained_ranks="<<totals[0]<<" remote_labels="<<totals[1]
+                       <<" remote_balance="<<totals[2]<<std::endl;
+    if (size==2 || size==4)
+        require(totals[0] && totals[1] && totals[2],"missing distributed motion coverage");
+}
+
 void check(MPI_Comm comm,unsigned level,double half,bool sweep) {
     int rank;
     MPI_Comm_rank(comm,&rank);
@@ -219,14 +290,16 @@ int main(int argc,char** argv) {
     try {
         const bool scale=argc==4 && std::string_view(argv[1])=="--scale";
         const bool sweep=argc==2 && std::string_view(argv[1])=="--root-sweep";
-        require(argc<=2 || scale,"usage: mpi_ibm_test [level | --scale level half-extent | --root-sweep]");
-        const auto level=argc>1 && !sweep ? std::stoul(argv[scale ? 2 : 1]) : 6;
+        const bool moving=argc==2 && std::string_view(argv[1])=="--motion";
+        require(argc<=2 || scale,"usage: mpi_ibm_test [level | --scale level half-extent | --root-sweep | --motion]");
+        const auto level=argc>1 && !sweep && !moving ? std::stoul(argv[scale ? 2 : 1]) : 6;
         const auto half=scale ? std::stod(argv[3]) : 0.;
         require(level>=4 && level<=(scale ? 12u : 9u) && (!scale || half==1.5 || half==2.),
                 "use level 4..9, or --scale 4..12 with half-extent 1.5 or 2");
         MPI_Comm reversed;
         MPI_Comm_split(MPI_COMM_WORLD,0,size-1-rank,&reversed);
-        check(reversed,level,half,sweep);
+        if (moving) motion(reversed);
+        else check(reversed,level,half,sweep);
         MPI_Comm_free(&reversed);
         if (!rank) std::cout<<"MPI IBM checks passed"<<std::endl;
     } catch (const std::exception& e) {

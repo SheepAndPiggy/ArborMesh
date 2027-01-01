@@ -410,7 +410,7 @@ python3 -B examples/flexible_wings.py periodic-wings --modes
 
 新增接口的耗时、显存、逐帧核对与复现命令见[三维网格接入验证](docs/mesh-access-validation-3d.md)，包括共享采样、有限线段可见性、外部加密与材料点映射。
 
-## 多节点静态三维 IBM（实验）
+## 多节点三维 IBM（实验）
 
 需要 CUDA、MPI 和各节点都能访问的程序与结果目录。启用可选程序后，每个进程使用一张不同的 GPU。先通过集群调度器或节点环境分配空闲卡。每个进程单独可见一张卡时，直接使用该卡。同一台机器的进程共享一个可见列表时，按本机进程顺序选卡。
 
@@ -426,7 +426,11 @@ mpirun --host nodeA:2,nodeB:2 -np 4 ./build-mpi/arbormesh_mpi3d \
   --out results/distributed --inline-vtu
 ```
 
-在 ParaView 打开 `results/distributed/mesh.pvtu`，保留目录中的全部 `partN.vtu`。输出目录必须尚不存在。省略 `--out` 和 `--inline-vtu` 可以只生成网格并查看计时。追加 `--repeat 5` 会先预热一次，再独立建网五次。重复计时不能同时写文件。至少提供一个流体种子，可重复使用 `--seed`。每个进程至少需要一个根单元。若各进程的 `owned` 差别大，可加 `--predict-load` 比较。该程序当前接收一个静止物面文件。运动、尺寸场和 Full OverSet 请使用对应的单机程序。
+在 ParaView 打开 `results/distributed/mesh.pvtu`，保留目录中的全部 `partN.vtu`。输出目录必须尚不存在。省略 `--out` 和 `--inline-vtu` 可以只生成网格并查看计时。追加 `--repeat 5` 会先预热一次，再独立建网五次。重复计时不能同时写文件。至少提供一个流体种子，可重复使用 `--seed`。每个进程至少需要一个根单元。若各进程的 `owned` 差别大，可加 `--predict-load` 比较。该程序接收一个物面文件，可包含多个物体。尺寸场和 Full OverSet 请使用对应的单机程序。
+
+在上面的命令中追加 `--motion poses.txt` 可整体平移和旋转，轨迹每行依次填写时间、角度、三个方向的平移量。可用 `--pivot x y z` 和 `--axis x y z` 指定转心和转轴。使用 `--deform frames.txt` 可逐点形变，格式与单机三维相同。两种输入同时使用时，时间必须一致。各帧保持输入顶点次序和三角面连接。示例输出目录必须是新目录，打开其中的 `motion.pvd` 查看运动。
+
+`--predict-load` 只在首帧选取分区，后续保持不变。日志中 `reused_leaves` 为保留的叶数，`remote_balance` 为仅因邻区约束变化而重建的进程数，`relabeled` 为保留叶但需刷新区域的进程数。`--rebuild` 用于对照，会在每帧重新建网。
 
 ## 单机多 GPU 三维 IBM（实验）
 

@@ -558,16 +558,26 @@ partition::Border partition::IbmRank::classify(Range range,std::span<const mesh:
     return result;
 }
 
-void partition::IbmRank::publish(const Stitch& result) {
-    ghosts.upload(result.ghosts);
-    faces.upload(result.faces);
+void partition::IbmRank::stage(Publication& next,const Stitch& result,
+        const std::vector<std::uint64_t>& prefix,bool classify) {
+    next.ghosts.upload(result.ghosts);
+    next.faces.upload(result.faces);
+    next.offsets.upload(prefix);
+    if (!classify) return;
     gpu::DeviceArray<unsigned> chosen;
     chosen.upload(result.fluidLabels);
-    tree.zones_.resizeDiscard(tree.leafCount());
+    next.zones.resizeDiscard(tree.leafCount());
     assignZones<<<blocks(tree.leafCount()),threads>>>(tree.deviceView(),tree.labels_.data(),chosen.data(),
-                                                     chosen.size(),tree.zones_.data());
+                                                     chosen.size(),next.zones.data());
     check(cudaGetLastError(),"classify distributed partition");
-    tree.labels_.reset();
+}
+
+void partition::IbmRank::publish(Publication& next,bool keepLabels) noexcept {
+    ghosts.swap(next.ghosts);
+    faces.swap(next.faces);
+    offsets.swap(next.offsets);
+    if (!next.zones.empty()) tree.zones_.swap(next.zones);
+    if (!keepLabels) tree.labels_.reset();
     tree.zonesValid_=true;
 }
 

@@ -102,17 +102,39 @@ void selectDevice(const Group& group,int device,Restore& restore) {
     });
 }
 
-// Exclude self traffic before staging. The sorted split keys for each
-// owner are already contiguous on the source device.
-std::vector<MortonCode> exchangeSplits(const Group& g,IbmRank& part,MpiIbmStats& stats) {
-    const auto& req=part.requests;
-    std::vector<int> send,recv,source,dest;
-    std::vector<MortonCode> packed,received;
+struct Outgoing {
+    std::vector<int> counts,offsets;
+    std::vector<MortonCode> keys;
+};
+
+struct Motion {
+    Level level;
+    Roots local;
+    std::vector<mesh::Vec3d> seeds;
+    mesh::Geometry wall;
+    Outgoing sent;
+    std::vector<MortonCode> received;
+    Border border;
+    std::vector<unsigned> fluid;
+};
+
+// Exclude self traffic before staging. If the local primary tree did not
+// change, its outgoing closure is unchanged, regardless of incoming keys.
+std::vector<MortonCode> exchangeSplits(const Group& g,const IbmRank* part,Outgoing& packet,
+                                        MpiIbmStats& stats) {
+    auto& [send,source,packed]=packet;
+    std::vector<int> recv,dest;
+    std::vector<MortonCode> received;
     g.local([&] {
-        send.resize(g.size);
         recv.resize(g.size);
-        source.resize(g.size);
         dest.resize(g.size);
+        if (!part) {
+            stats.sentKeys=packed.size();
+            return;
+        }
+        const auto& req=part->requests;
+        send.resize(g.size);
+        source.resize(g.size);
         for (int r=0;r<g.size;++r) if (r!=g.rank) {
             const auto n=req.first[r+1]-req.first[r];
             if (stats.sentKeys+n>INT_MAX) throw std::length_error("MPI outbound split count exceeds INT_MAX");
@@ -228,6 +250,11 @@ struct MpiIbm3D::State {
     MpiIbmStats stats;
     std::vector<std::uint64_t> prefix;
     std::unique_ptr<IbmRank> part;
+    std::unique_ptr<Motion> motion;
+
+    void generate(const Group& g,GridGeometry grid,Level level,const std::vector<MortonCode>& roots,
+                  const std::vector<Range>& ranges,const std::vector<mesh::Vec3d>& seeds,
+                  const mesh::Geometry* nextWall,MpiIbmStats& next);
 
     ~State() {
         if (!part) return;
@@ -276,6 +303,7 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
     mpi(MPI_Bcast(&in.level,1,MPI_UINT8_T,0,g.comm));
     mpi(MPI_Bcast(&in.periodic,1,MPI_UINT8_T,0,g.comm));
     mpi(MPI_Bcast(&in.predict,1,MPI_C_BOOL,0,g.comm));
+    mpi(MPI_Bcast(&in.trackMotion,1,MPI_C_BOOL,0,g.comm));
     g.broadcast(in.wall.positions);
     g.broadcast(in.wall.triangles);
     g.broadcast(in.seeds);
@@ -302,7 +330,8 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
     auto begin=MPI_Wtime();
     g.local([&] {
         part.geometry.build(in.wall,{},false);
-        in.wall={};
+        if (in.trackMotion) s.motion=std::make_unique<Motion>();
+        else in.wall={};
     });
     stats.geometry=MPI_Wtime()-begin;
     begin=MPI_Wtime();
@@ -344,50 +373,179 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
     });
     stats.roots=roots.size();
     stats.partition=MPI_Wtime()-begin;
-    begin=MPI_Wtime();
-    g.local([&] {
-        part.refine(grid,roots,in.level);
-        check(cudaStreamSynchronize(nullptr),"finish distributed primary tree");
-    });
-    stats.primary=part.tree.leafCount();
-    stats.refine=MPI_Wtime()-begin;
-    if (in.level>kBaseLevel) {
-        begin=MPI_Wtime();
-        g.local([&] {
-            part.requests.build(part.tree.deviceView(),stats.roots,in.level,ranges,{});
-            if (!part.requests.ready) throw std::length_error("MPI split workspace unavailable");
-        });
-        stats.balance=MPI_Wtime()-begin;
-        begin=MPI_Wtime();
-        const auto keys=exchangeSplits(g,part,stats);
-        stats.exchange=MPI_Wtime()-begin;
-        begin=MPI_Wtime();
-        g.local([&] {
-            part.complete(range,roots,in.level,g.rank,keys);
-            check(cudaStreamSynchronize(nullptr),"finish distributed balance");
-        });
-        stats.balance+=MPI_Wtime()-begin;
+    stats.changedRoots=stats.roots;
+    s.generate(g,grid,in.level,roots,ranges,seeds,nullptr,stats);
+    if (s.motion) {
+        auto& history=*s.motion;
+        history.level=in.level;
+        history.local.codes=std::move(roots);
+        history.local.ranges=std::move(ranges);
+        history.seeds=std::move(seeds);
+        history.wall=std::move(in.wall);
     }
-    const std::uint64_t owned=part.tree.leafCount();
-    mpi(MPI_Allgather(&owned,1,MPI_UINT64_T,s.prefix.data()+1,1,MPI_UINT64_T,g.comm));
-    std::partial_sum(s.prefix.begin(),s.prefix.end(),s.prefix.begin());
-    stats.globalLeaves=s.prefix.back();
-    begin=MPI_Wtime();
-    Border border;
-    g.local([&] {border=part.classify(range,seeds,g.size>1);});
-    stats.borderLeaves=border.leaves.size();
-    stats.classification=MPI_Wtime()-begin;
-    begin=MPI_Wtime();
-    const auto local=reconcile(g,grid,ranges,border,stats);
-    stats.stitch=MPI_Wtime()-begin;
+    stats.total=MPI_Wtime()-start;
+}
+
+void MpiIbm3D::State::generate(const Group& g,GridGeometry grid,Level level,
+        const std::vector<MortonCode>& roots,const std::vector<Range>& ranges,
+        const std::vector<mesh::Vec3d>& seeds,const mesh::Geometry* nextWall,MpiIbmStats& next) {
+    const bool changed=!nextWall || next.changedRoots;
+    const auto range=ranges[g.rank];
+    std::unique_ptr<IbmRank> fresh;
+    Outgoing outgoing;
+    std::vector<MortonCode> incoming;
+    auto primary=[&](IbmRank& p) {
+        p.refine(grid,roots,level);
+        check(cudaStreamSynchronize(nullptr),"finish distributed primary tree");
+        next.primary=p.tree.leafCount();
+    };
+    auto request=[&](IbmRank& p) {
+        p.requests.build(p.tree.deviceView(),next.roots,level,ranges,{});
+        if (!p.requests.ready) throw std::length_error("MPI split workspace unavailable");
+    };
+    auto begin=MPI_Wtime();
+    if (nextWall) {
+        g.local([&] {
+            if (changed) {
+                fresh=std::make_unique<IbmRank>();
+                fresh->geometry.build(*nextWall,{},false);
+            }
+        });
+        next.geometry=MPI_Wtime()-begin;
+        begin=MPI_Wtime();
+    }
+    g.local([&] {if (changed) primary(fresh ? *fresh : *part);});
+    next.refine=MPI_Wtime()-begin;
+    if (level>kBaseLevel) {
+        begin=MPI_Wtime();
+        g.local([&] {if (changed) request(fresh ? *fresh : *part);});
+        next.balance=MPI_Wtime()-begin;
+        begin=MPI_Wtime();
+        incoming=exchangeSplits(g,changed ? (fresh ? fresh.get():part.get()) : nullptr,
+                                changed ? outgoing:motion->sent,next);
+        next.exchange=MPI_Wtime()-begin;
+        next.remoteBalance=!changed && incoming!=motion->received;
+        begin=MPI_Wtime();
+        g.local([&] {
+            if (next.remoteBalance) {
+                // A remote CUT can refine or release this rank even if
+                // no moving triangle touches it. Rebuild from the primary
+                // tree so removed requests can coarsen the old interface.
+                fresh=std::make_unique<IbmRank>();
+                fresh->geometry.build(*nextWall,{},false);
+                primary(*fresh);
+                request(*fresh);
+            }
+            if (changed || next.remoteBalance) {
+                auto& p=fresh ? *fresh:*part;
+                p.complete(range,roots,level,g.rank,incoming);
+                check(cudaStreamSynchronize(nullptr),"finish distributed balance");
+            }
+        });
+        next.balance+=MPI_Wtime()-begin;
+    }
+    const bool reuse=nextWall && !fresh;
+    auto& p=fresh ? *fresh:*part;
+    const std::uint64_t owned=p.tree.leafCount();
+    if (reuse) {
+        next.reusedLeaves=owned;
+        next.primary=stats.primary;
+    }
+    std::vector<std::uint64_t> offsets;
+    Border boundary;
     begin=MPI_Wtime();
     g.local([&] {
-        part.offsets.upload(s.prefix);
-        part.publish(local);
-        check(cudaStreamSynchronize(nullptr),"publish MPI mesh");
+        offsets.resize(g.size+1);
+        if (!reuse) boundary=p.classify(range,seeds,g.size>1);
     });
-    stats.classification+=MPI_Wtime()-begin;
-    stats.total=MPI_Wtime()-start;
+    mpi(MPI_Allgather(&owned,1,MPI_UINT64_T,offsets.data()+1,1,MPI_UINT64_T,g.comm));
+    std::partial_sum(offsets.begin(),offsets.end(),offsets.begin());
+    next.globalLeaves=offsets.back();
+    const auto& border=reuse ? motion->border:boundary;
+    next.borderLeaves=border.leaves.size();
+    next.classification=MPI_Wtime()-begin;
+    begin=MPI_Wtime();
+    auto local=reconcile(g,grid,ranges,border,next);
+    next.stitch=MPI_Wtime()-begin;
+    begin=MPI_Wtime();
+    // The local graph can be unchanged while a remote opening changes
+    // its reachable labels. Stage all writes until every rank succeeds.
+    next.relabeled=reuse && local.fluidLabels!=motion->fluid;
+    IbmRank::Publication publication;
+    g.local([&] {
+        p.stage(publication,local,offsets,!reuse || next.relabeled);
+        check(cudaStreamSynchronize(nullptr),"stage MPI mesh");
+    });
+    p.publish(publication,bool(motion));
+    if (fresh) part.swap(fresh);
+    prefix.swap(offsets);
+    if (motion) {
+        if (changed) motion->sent=std::move(outgoing);
+        if (!reuse) {
+            motion->received=std::move(incoming);
+            motion->border=std::move(boundary);
+        }
+        motion->fluid=std::move(local.fluidLabels);
+    }
+    next.classification+=MPI_Wtime()-begin;
+}
+
+void MpiIbm3D::updateGeometry(const mesh::Geometry* rootWall) {
+    auto& s=*state_;
+    const auto start=MPI_Wtime();
+    Group g(s.comm);
+    Restore restore;
+    struct Edit {std::uint64_t vertex;mesh::Vec3d point;};
+    std::vector<Edit> edits;
+    Changes bounds{};
+    g.local([&] {
+        if (!s.motion) throw std::logic_error("enable trackMotion before MPI updates");
+        restore.bind(s.device);
+        if (g.rank) return;
+        if (!rootWall) throw std::invalid_argument("missing MPI motion frame");
+        const auto& prior=s.motion->wall;
+        bounds=changedBounds(prior,*rootWall,false);
+        for (std::size_t i=0;i<prior.positions.size();++i) {
+            const auto a=prior.positions[i],b=rootWall->positions[i];
+            if (!std::isfinite(b.x) || !std::isfinite(b.y) || !std::isfinite(b.z))
+                throw std::invalid_argument("invalid MPI vertex");
+            if (a.x!=b.x || a.y!=b.y || a.z!=b.z) edits.push_back({i,b});
+        }
+    });
+    g.broadcast(edits);
+    auto& history=*s.motion;
+    MpiIbmStats next;
+    next.frame=s.stats.frame+1;
+    next.roots=s.stats.roots;
+    next.updatedVertices=edits.size();
+    if (edits.empty()) {
+        next.held=true;
+        next.globalLeaves=s.stats.globalLeaves;
+        next.primary=s.stats.primary;
+        next.borderLeaves=s.stats.borderLeaves;
+        next.reusedLeaves=s.part->tree.leafCount();
+        next.input=MPI_Wtime()-start;
+    } else {
+        const auto grid=s.part->tree.grid();
+        static_assert(std::is_trivially_copyable_v<Changes>);
+        mpi(MPI_Bcast(&bounds,sizeof(bounds),MPI_BYTE,0,g.comm));
+        next.changedRoots=countChangedRoots(history.local,grid,bounds);
+        // Each changed vertex is sent once. The edit buffer doubles as
+        // the rollback log until every rank accepts its new publication.
+        auto apply=[&] {
+            for (auto& e:edits) std::swap(history.wall.positions[e.vertex],e.point);
+        };
+        apply();
+        next.input=MPI_Wtime()-start;
+        try {
+            s.generate(g,grid,history.level,history.local.codes,history.local.ranges,history.seeds,&history.wall,next);
+        } catch (...) {
+            apply();
+            throw;
+        }
+    }
+    next.total=MPI_Wtime()-start;
+    s.stats=next;
 }
 
 MpiIbm3D::~MpiIbm3D()=default;

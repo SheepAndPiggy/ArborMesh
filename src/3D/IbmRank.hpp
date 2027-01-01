@@ -20,7 +20,14 @@ public:
     void complete(Range range,std::span<const MortonCode> roots,Level level,
                   unsigned rank,std::span<const MortonCode> incoming);
     Border classify(Range range,std::span<const mesh::Vec3d> seeds,bool multiple);
-    void publish(const Stitch& result);
+    struct Publication {
+        gpu::DeviceArray<HaloLeaf3D> ghosts;
+        gpu::DeviceArray<InterfaceFace3D> faces;
+        gpu::DeviceArray<std::uint64_t> offsets;
+        gpu::DeviceArray<std::uint8_t> zones;
+    };
+    void stage(Publication& next,const Stitch& result,const std::vector<std::uint64_t>& prefix,bool classify);
+    void publish(Publication& next,bool keepLabels) noexcept;
 };
 
 void writeIndex(const std::filesystem::path& directory,unsigned count);

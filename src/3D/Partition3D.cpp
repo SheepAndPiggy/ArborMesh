@@ -44,10 +44,10 @@ Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool 
     return {before,after};
 }
 
-std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
-    const mesh::Geometry& old,const mesh::Geometry& next,double support,std::vector<unsigned>* moved,
-    unsigned* tested) {
-    auto [before,after]=changedBounds(old,next,support!=0,moved);
+namespace {
+unsigned visitChanged(const Roots& plan,const GridGeometry& g,Changes bounds,double support,
+                      std::uint8_t* marked,unsigned* tested) {
+    auto [before,after]=bounds;
     const auto inf=std::numeric_limits<double>::infinity();
     const auto limit=support*(1+1.e-12);
     for (auto box:{&before,&after}) for (int k=0;k<3;++k) {
@@ -62,8 +62,7 @@ std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
         }
         return !exact || !support || std::hypot(gap[0],gap[1],gap[2])<=limit;
     };
-    std::vector<std::uint8_t> changed(plan.codes.size());
-    unsigned count=0;
+    unsigned count=0,hits=0;
     // A common high-bit prefix bounds all roots in this sorted interval,
     // including when a window or the edge of the domain leaves gaps.
     auto visit=[&](auto&& self,std::size_t first,std::size_t end) -> void {
@@ -71,7 +70,9 @@ std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
             count+=end-first;
             for (auto i=first;i<end;++i) {
                 const auto root=cellBox(g,plan.codes[i],kBaseLevel);
-                changed[i]=overlaps(root,before,true) || overlaps(root,after,true);
+                const bool hit=overlaps(root,before,true) || overlaps(root,after,true);
+                if (marked) marked[i]=hit;
+                else hits+=hit;
             }
             return;
         }
@@ -94,6 +95,20 @@ std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
     };
     visit(visit,0,plan.codes.size());
     if (tested) *tested=count;
+    return hits;
+}
+}
+
+unsigned countChangedRoots(const Roots& plan,const GridGeometry& grid,Changes bounds) {
+    return visitChanged(plan,grid,bounds,0.,nullptr,nullptr);
+}
+
+std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
+    const mesh::Geometry& old,const mesh::Geometry& next,double support,std::vector<unsigned>* moved,
+    unsigned* tested) {
+    const auto bounds=changedBounds(old,next,support!=0,moved);
+    std::vector<std::uint8_t> changed(plan.codes.size());
+    visitChanged(plan,g,bounds,support,changed.data(),tested);
     return changed;
 }
 
