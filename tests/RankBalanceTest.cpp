@@ -62,7 +62,10 @@ void checkPeers() {
                                 q[a]=unsigned((k+n)%n)*h;
                             }
                             if (!valid) continue;
-                            const auto s=owner(plan.ranges,morton::encode(q[0],q[1],q[2]));
+                            const auto key=morton::encode(q[0],q[1],q[2]);
+                            if (plan.region.hi!=UINT64_MAX &&
+                                !std::binary_search(plan.codes.begin(),plan.codes.end(),key)) continue;
+                            const auto s=owner(plan.ranges,key);
                             if (r!=s) expected[r][s]=true;
                         }
                 }
@@ -79,6 +82,23 @@ void checkPeers() {
                 for (unsigned i=0;i<weights.size();++i) weights[i]=i<weights.size()/3 ? 37 : 1;
                 rebalance(plan,g,weights);
                 verify();
+            }
+            if (nx>=8 && ny>=8 && nz>=8) {
+                const WindowBlock holes[]={
+                    WindowBlock(g,{{0,1,1},{3,ny-1,nz-1}}),
+                    WindowBlock(g,{{nx-4,3,0},{nx,ny,nz-2}})};
+                for (bool exterior:{false,true}) {
+                    plan=divide(g,ranks,holes,exterior);
+                    std::vector<MortonCode> expected;
+                    for (unsigned z=0;z<nz;++z) for (unsigned y=0;y<ny;++y) for (unsigned x=0;x<nx;++x) {
+                        const bool inside=(x<3 && y>=1 && y<ny-1 && z>=1 && z<nz-1) ||
+                                          (x>=nx-4 && y>=3 && z<nz-2);
+                        if (inside!=exterior) expected.push_back(morton::encode(x*h,y*h,z*h));
+                    }
+                    std::sort(expected.begin(),expected.end());
+                    check(expected==plan.codes,"clipped root set with multiple windows");
+                    verify();
+                }
             }
         }
     }

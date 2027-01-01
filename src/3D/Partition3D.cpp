@@ -129,23 +129,33 @@ bool discoverBoxes(Roots& plan,const GridGeometry& g) {
     const auto shift=3*(g.unitLevel-kBaseLevel);
     std::vector<std::vector<RootWindow3D>> boxes(ranks);
     std::uint64_t count=0;
-    for (unsigned r=0;r<ranks;++r) {
-        auto first=plan.ranges[r].first>>shift;
-        const auto end=(plan.ranges[r].last>>shift)+1;
-        while (first<end) {
-            const unsigned depth=std::min(unsigned(std::countr_zero(first)),
-                                          unsigned(std::bit_width(end-first)-1))/3;
-            RootWindow3D box;
-            auto& p=box.begin;
-            morton::decode(first,p[0],p[1],p[2]);
-            first+=MortonCode{1}<<(3*depth);
-            if (p[0]>=g.rootCount[0] || p[1]>=g.rootCount[1] || p[2]>=g.rootCount[2]) continue;
-            for (int a=0;a<3;++a) box.end[a]=std::min(g.rootCount[a],p[a]+(1u<<depth));
+    // Sorted roots are unique, but a window can leave holes inside a
+    // partition. Accept a prefix box only when all its roots are present.
+    auto cover=[&](auto&& self,unsigned r,unsigned first,unsigned end) -> bool {
+        const auto low=plan.codes[first]>>shift,high=plan.codes[end-1]>>shift;
+        const auto bit=std::bit_floor(low^high);
+        const auto mask=bit ? bit|(bit-1) : 0;
+        RootWindow3D box;
+        auto& p=box.begin;
+        auto& q=box.end;
+        morton::decode(low&~mask,p[0],p[1],p[2]);
+        morton::decode(high|mask,q[0],q[1],q[2]);
+        std::uint64_t volume=1;
+        for (int a=0;a<3;++a) {
+            q[a]=std::min(g.rootCount[a],q[a]+1);
+            volume*=q[a]-p[a];
+        }
+        if (volume==end-first) {
             boxes[r].push_back(box);
             ++count;
-            if (count*count>budget) return false;
+            return count*count<=budget;
         }
-    }
+        const auto split=((low&~mask)|bit)<<shift;
+        const auto mid=std::lower_bound(plan.codes.begin()+first,plan.codes.begin()+end,split)-plan.codes.begin();
+        return self(self,r,first,mid) && self(self,r,mid,end);
+    };
+    for (unsigned r=0;r<ranks;++r)
+        if (!cover(cover,r,plan.first[r],plan.first[r+1])) return false;
     for (auto& peers:plan.peers) peers.clear();
     for (unsigned r=0;r<ranks;++r) for (unsigned s=0;s<r;++s) {
         for (const auto& a:boxes[r]) {
@@ -169,7 +179,7 @@ void discover(Roots& plan,const GridGeometry& g) {
         plan.ranges.push_back({codes[plan.first[r]],lastDescendant(g,codes[plan.first[r+1]-1],kBaseLevel),
                                plan.region});
     }
-    if (plan.region.hi==UINT64_MAX && discoverBoxes(plan,g)) return;
+    if (discoverBoxes(plan,g)) return;
     // Rectangular domains can have holes in the Morton sequence. Discover
     // the actual face and edge partners, including wrapped nonconsecutive ranks.
     for (unsigned r=0;r<ranks;++r) {
@@ -212,7 +222,9 @@ WindowBlock::WindowBlock(const GridGeometry& g,RootWindow3D box):roots(box) {
     hi=morton::encode(last[0],last[1],last[2]);
 }
 
-std::vector<MortonCode> rootInterval(const GridGeometry& g,unsigned begin,unsigned end) {
+namespace {
+void appendRoots(const GridGeometry& g,unsigned begin,std::uint64_t end,std::span<const WindowBlock> holes,
+                 std::vector<MortonCode>& result) {
     using Shape=std::array<unsigned,3>;
     const Shape size{g.rootCount[0],g.rootCount[1],g.rootCount[2]};
     const unsigned longest=*std::max_element(size.begin(),size.end());
@@ -220,15 +232,31 @@ std::vector<MortonCode> rootInterval(const GridGeometry& g,unsigned begin,unsign
         longest>(1u<<morton::kBitsPerAxis)/unitsPerRoot(g) ||
         begin>=end || end>std::uint64_t(size[0])*size[1]*size[2])
         throw std::invalid_argument("invalid local root interval");
+    if (holes.empty()) result.reserve(end-begin);
     const unsigned shift=3*(g.unitLevel-kBaseLevel);
-    std::vector<MortonCode> result;
-    result.reserve(end-begin);
     // Each octant is a Morton interval. Its physical intersection with
     // the rectangular root lattice is itself an origin-aligned box.
     // Skip its clipped volume, but advance the code by its full volume.
     auto visit=[&](auto&& self,Shape extent,unsigned width,MortonCode base,
-                   std::uint64_t skip,std::uint64_t take) -> void {
-        if (extent[0]==width && extent[1]==width && extent[2]==width) {
+                   std::uint64_t skip,std::uint64_t take,bool checkHoles) -> void {
+        bool partial=false;
+        if (checkHoles) {
+            Shape lo;
+            morton::decode(base,lo[0],lo[1],lo[2]);
+            // A contained box contributes no exterior roots. A disjoint
+            // box will not need the hole tests again in its descendants.
+            for (const auto& hole:holes) {
+                bool inside=true,disjoint=false;
+                for (int a=0;a<3;++a) {
+                    const auto hi=lo[a]+extent[a];
+                    disjoint|=lo[a]>=hole.roots.end[a] || hi<=hole.roots.begin[a];
+                    inside&=lo[a]>=hole.roots.begin[a] && hi<=hole.roots.end[a];
+                }
+                if (inside) return;
+                partial|=!disjoint;
+            }
+        }
+        if (!partial && extent[0]==width && extent[1]==width && extent[2]==width) {
             for (auto i=skip;i<skip+take;++i) result.push_back((base+i)<<shift);
             return;
         }
@@ -244,12 +272,18 @@ std::vector<MortonCode> rootInterval(const GridGeometry& g,unsigned begin,unsign
             }
             if (volume<=skip) {skip-=volume;continue;}
             const auto count=std::min(take,volume-skip);
-            self(self,part,half,base+k*stride,skip,count);
+            self(self,part,half,base+k*stride,skip,count,partial);
             take-=count;
             skip=0;
         }
     };
-    visit(visit,size,std::bit_ceil(longest),0,begin,end-begin);
+    visit(visit,size,std::bit_ceil(longest),0,begin,end-begin,!holes.empty());
+}
+}
+
+std::vector<MortonCode> rootInterval(const GridGeometry& g,unsigned begin,unsigned end) {
+    std::vector<MortonCode> result;
+    appendRoots(g,begin,end,{},result);
     return result;
 }
 
@@ -271,6 +305,7 @@ Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> b
         total*=g.rootCount[a];
     }
     Roots plan;
+    const auto domainRoots=total;
     if (!blocks.empty()) {
         if (blocks.size()>UINT32_MAX) throw std::length_error("too many root windows");
         const auto& first=blocks.front();
@@ -289,20 +324,19 @@ Roots divide(const GridGeometry& g,unsigned ranks,std::span<const WindowBlock> b
     }
     if (!ranks || total<ranks || total>UINT32_MAX)
         throw std::invalid_argument("partition requires at least one root per device and 32-bit root indices");
-    if (blocks.empty()) plan.codes=rootInterval(g,0,unsigned(total));
-    else plan.codes.reserve(total);
-    auto append=[&](const RootWindow3D& box) {
-        for (unsigned z=box.begin[2];z<box.end[2];++z)
-            for (unsigned y=box.begin[1];y<box.end[1];++y)
-                for (unsigned x=box.begin[0];x<box.end[0];++x) {
-                    const auto code=morton::encode(x*h,y*h,z*h);
-                    if (!exterior || plan.region.contains(code)) plan.codes.push_back(code);
-                }
-    };
-    if (!blocks.empty() && exterior) append({{0,0,0},{g.rootCount[0],g.rootCount[1],g.rootCount[2]}});
-    else for (const auto& block:blocks) append(block.roots);
-    auto& codes=plan.codes;
-    if (!blocks.empty()) std::sort(codes.begin(),codes.end());
+    plan.codes.reserve(total);
+    if (blocks.empty() || exterior) appendRoots(g,0,domainRoots,blocks,plan.codes);
+    else {
+        for (const auto& block:blocks) {
+            const auto& box=block.roots;
+            for (unsigned z=box.begin[2];z<box.end[2];++z)
+                for (unsigned y=box.begin[1];y<box.end[1];++y)
+                    for (unsigned x=box.begin[0];x<box.end[0];++x)
+                        plan.codes.push_back(morton::encode(x*h,y*h,z*h));
+        }
+        std::sort(plan.codes.begin(),plan.codes.end());
+    }
+    if (plan.codes.size()!=total) throw std::logic_error("incomplete Morton root sequence");
     for (std::uint64_t i=0;i<=ranks;++i) plan.first.push_back(unsigned(total*i/ranks));
     discover(plan,g);
     return plan;
