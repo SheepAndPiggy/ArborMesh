@@ -13,6 +13,18 @@ from multi_gpu_check import available, inventory
 CASES = [(9,2), (11,2), (12,2), (12,1.5)]
 
 
+def plate_geometry(template,n):
+    tree = ET.parse(template)
+    points = tree.find('.//Points/DataArray')
+    xyz = list(map(float,points.text.split()))
+    if len(xyz)!=24 or any(abs(x)!=.35 for x in xyz):
+        raise ValueError('expected examples/wall.vtu')
+    points.text = ' '.join(str((4*n-.17 if x>0 else .17) if i%3==0 else
+                              ((.37 if i%3==1 else .06)*(1 if x>0 else -1)))
+                           for i,x in enumerate(xyz))
+    return tree
+
+
 def run(args):
     inventory()
     ids = args.devices
@@ -21,16 +33,8 @@ def run(args):
     args.output.mkdir()
     template = args.wall
     for n in sorted(set([1,len(ids)]+[i for i in (2,4,8) if i<len(ids)])):
-        tree = ET.parse(template)
-        points = tree.find('.//Points/DataArray')
-        xyz = list(map(float,points.text.split()))
-        if len(xyz)!=24 or any(abs(x)!=.35 for x in xyz):
-            raise ValueError('expected examples/wall.vtu')
-        points.text = ' '.join(str((4*n-.17 if x>0 else .17) if i%3==0 else
-                                  ((.37 if i%3==1 else .06)*(1 if x>0 else -1)))
-                               for i,x in enumerate(xyz))
         plate = args.output/f'plate-{n}.vtu'
-        tree.write(plate)
+        plate_geometry(template,n).write(plate)
         which = ['--device','0'] if n==1 else ['--devices',*map(str,range(n))]
         def measure(name,surface,box,roots,seed,level):
             mask = available(ids)

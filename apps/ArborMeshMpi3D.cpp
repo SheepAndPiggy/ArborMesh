@@ -3,13 +3,18 @@
 #include "SurfaceMesh.hpp"
 #include <charconv>
 #include <iostream>
+#include <sstream>
 #include <sys/resource.h>
+#ifdef ARBORMESH_TRACE_ALLOCATIONS
+#include "AllocationTrace.hpp"
+#endif
 
 namespace {
 struct Options {
     octree::MpiIbmInput mesh;
     std::string surface,out;
     bool inlineVtu=false;
+    unsigned repeat=0;
 };
 
 Options parse(int argc,char** argv) {
@@ -36,6 +41,10 @@ Options parse(int argc,char** argv) {
         else if (key=="--level") number(level);
         else if (key=="--seed") point(q.seeds.emplace_back());
         else if (key=="--predict-load") q.predict=true;
+        else if (key=="--repeat") {
+            number(o.repeat);
+            if (!o.repeat) throw std::invalid_argument("repeat count must be positive");
+        }
         else if (key=="--out") o.out=next();
         else if (key=="--inline-vtu") o.inlineVtu=true;
         else if (key=="--periodic") {
@@ -50,6 +59,7 @@ Options parse(int argc,char** argv) {
     }
     if (o.surface.empty() || !level || level>22 || q.seeds.empty() || (o.inlineVtu && o.out.empty()))
         throw std::invalid_argument("invalid MPI mesh options, see --help");
+    if (o.repeat && !o.out.empty()) throw std::invalid_argument("--repeat is for timing without output");
     q.level=octree::Level(level);
     const auto a=q.domain.min,b=q.domain.max;
     q.rootSize={mesh::rootSpacing(b.x-a.x,roots[0]),mesh::rootSpacing(b.y-a.y,roots[1]),
@@ -57,12 +67,14 @@ Options parse(int argc,char** argv) {
     return o;
 }
 
-void generate(int argc,char** argv,int rank,int count) {
+void generate(const Options& o,int rank,int count,unsigned sample) {
+    MPI_Barrier(MPI_COMM_WORLD);
     const auto start=MPI_Wtime();
-    auto o=parse(argc,argv);
+    octree::MpiIbmInput input;
     int failed=0;
     if (!rank) try {
-        o.mesh.wall=mesh::SurfaceMesh(o.surface).geometry();
+        input=o.mesh;
+        input.wall=mesh::SurfaceMesh(o.surface).geometry();
     } catch (const std::exception& e) {
         std::cerr<<e.what()<<'\n';
         failed=1;
@@ -71,7 +83,7 @@ void generate(int argc,char** argv,int rank,int count) {
     if (failed) throw std::runtime_error("rank zero could not load the wall");
     const double read=MPI_Wtime()-start;
     const int device=octree::MpiIbm3D::localDevice(MPI_COMM_WORLD);
-    octree::MpiIbm3D grid(MPI_COMM_WORLD,device,rank ? nullptr : &o.mesh);
+    octree::MpiIbm3D grid(MPI_COMM_WORLD,device,rank ? nullptr : &input);
     const auto v=grid.view();
     const auto& s=grid.stats();
     const auto writeStart=MPI_Wtime();
@@ -86,10 +98,17 @@ void generate(int argc,char** argv,int rank,int count) {
     MPI_Reduce(volumes,sum,std::size(volumes),MPI_UINT64_T,MPI_SUM,0,MPI_COMM_WORLD);
     rusage rss{};
     getrusage(RUSAGE_SELF,&rss);
-    std::cout<<"rank="<<rank<<" device="<<device<<" roots="<<s.roots<<" base="<<v.base
-             <<" primary="<<s.primary<<" owned="<<v.count<<" ghosts="<<v.ghostCount
-             <<" faces="<<v.faceCount<<" border="<<s.borderLeaves<<" sent="<<s.sentKeys
-             <<" received="<<s.receivedKeys<<" rss_kib="<<rss.ru_maxrss<<std::endl;
+    std::ostringstream row;
+    row<<"rank="<<rank<<" device="<<device<<" roots="<<s.roots<<" base="<<v.base
+       <<" primary="<<s.primary<<" owned="<<v.count<<" ghosts="<<v.ghostCount
+       <<" faces="<<v.faceCount<<" border="<<s.borderLeaves<<" sent="<<s.sentKeys
+       <<" received="<<s.receivedKeys<<" rss_kib="<<rss.ru_maxrss;
+#ifdef ARBORMESH_TRACE_ALLOCATIONS
+    const auto& info=usage.at(device);
+    row<<" explicit_peak_bytes="<<info.peak<<" allocation_calls="<<info.calls;
+#endif
+    if (o.repeat) row<<" sample="<<sample;
+    std::cout<<row.str()<<std::endl;
     if (!rank) {
         std::cout<<"ranks="<<count<<" leaves="<<s.globalLeaves<<" patches="<<sum[3]/2
                  <<" ghosts="<<sum[4]<<" split_keys="<<sum[0]<<" received_keys="<<sum[1]
@@ -97,6 +116,7 @@ void generate(int argc,char** argv,int rank,int count) {
         const char* labels[]={"read","input","lbvh","partition","refine","balance","exchange",
                               "classification","stitch","build","write","total"};
         for (std::size_t i=0;i<std::size(times);++i) std::cout<<' '<<labels[i]<<"_s="<<peak[i];
+        if (o.repeat) std::cout<<" sample="<<sample;
         std::cout<<std::endl;
     }
 }
@@ -112,8 +132,22 @@ int main(int argc,char** argv) {
         if (argc==2 && std::string_view(argv[1])=="--help") {
             if (!rank) std::cout<<"arbormesh_mpi3d --surface FILE --domain x0 y0 z0 x1 y1 z1 "
                 "--root-count nx ny nz --level L --seed x y z [--seed ...] [--periodic xyz] "
-                "[--predict-load] [--out NEW_SHARED_DIRECTORY [--inline-vtu]]\n";
-        } else generate(argc,argv,rank,count);
+                "[--predict-load] [--out NEW_SHARED_DIRECTORY [--inline-vtu] | --repeat N]\n"
+                "  --repeat reports one warm-up (sample=0) and N fresh builds.\n";
+        } else {
+            const auto o=parse(argc,argv);
+            for (unsigned i=0;;++i) {
+                generate(o,rank,count,i);
+                if (i==o.repeat) break;
+#ifdef ARBORMESH_TRACE_ALLOCATIONS
+                const int live=!allocations.empty();
+                int any;
+                MPI_Allreduce(&live,&any,1,MPI_INT,MPI_MAX,MPI_COMM_WORLD);
+                if (any) throw std::runtime_error("live MPI mesh allocations after destruction");
+                usage.clear();
+#endif
+            }
+        }
     } catch (const std::exception& e) {
         if (!rank) std::cerr<<e.what()<<'\n';
         status=1;

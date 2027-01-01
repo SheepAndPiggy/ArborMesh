@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <cmath>
 #include <iostream>
 #include <set>
 #include <type_traits>
@@ -151,7 +152,7 @@ void compare(MPI_Comm comm,int device,const MpiIbmInput& input) {
              <<" hanging="<<fine<<" periodic="<<wrap<<" keys="<<total[0]<<std::endl;
 }
 
-void check(MPI_Comm comm,unsigned level) {
+void check(MPI_Comm comm,unsigned level,double half) {
     int rank;
     MPI_Comm_rank(comm,&rank);
     const int device=MpiIbm3D::localDevice(comm);
@@ -167,6 +168,16 @@ void check(MPI_Comm comm,unsigned level) {
              {0,2,6,4},{1,5,7,3},{0,4,5,1},{2,3,7,6},{0,1,3,2},{4,6,7,5}}) {
         q.wall.triangles.push_back({f[0],f[1],f[2]});
         q.wall.triangles.push_back({f[0],f[2],f[3]});
+    }
+    if (half) {
+        q.domain={{-half,-half,-half},{half,half,half}};
+        q.rootSize={half/2,half/2,half/2};
+        q.level=level;
+        q.seeds={{-1.4,-1.4,-.9}};
+        for (auto& p:q.wall.positions)
+            p={std::copysign(.35,p.x),std::copysign(.35,p.y),std::copysign(.35,p.z)};
+        compare(comm,device,q);
+        return;
     }
     compare(comm,device,q);
     q.level=level;
@@ -191,11 +202,15 @@ int main(int argc,char** argv) {
     MPI_Comm_rank(MPI_COMM_WORLD,&rank);
     MPI_Comm_size(MPI_COMM_WORLD,&size);
     try {
-        const auto level=argc==2 ? std::stoul(argv[1]) : 6;
-        require(level>=4 && level<=9,"reference level must be 4..9");
+        const bool scale=argc==4 && std::string_view(argv[1])=="--scale";
+        require(argc<=2 || scale,"usage: mpi_ibm_test [level | --scale level half-extent]");
+        const auto level=argc>1 ? std::stoul(argv[scale ? 2 : 1]) : 6;
+        const auto half=scale ? std::stod(argv[3]) : 0.;
+        require(level>=4 && level<=(scale ? 12u : 9u) && (!scale || half==1.5 || half==2.),
+                "use level 4..9, or --scale 4..12 with half-extent 1.5 or 2");
         MPI_Comm reversed;
         MPI_Comm_split(MPI_COMM_WORLD,0,size-1-rank,&reversed);
-        check(reversed,level);
+        check(reversed,level,half);
         MPI_Comm_free(&reversed);
         if (!rank) std::cout<<"MPI IBM checks passed"<<std::endl;
     } catch (const std::exception& e) {

@@ -426,7 +426,7 @@ mpirun --host nodeA:2,nodeB:2 -np 4 ./build-mpi/arbormesh_mpi3d \
   --out results/distributed --inline-vtu
 ```
 
-在 ParaView 打开 `results/distributed/mesh.pvtu`，保留目录中的全部 `partN.vtu`。输出目录必须尚不存在。可省略 `--out` 和 `--inline-vtu` 只生成网格并查看计时。至少提供一个流体种子，可重复使用 `--seed`。每个进程至少需要一个根单元。若各进程的 `owned` 差别大，可加 `--predict-load` 比较。该程序当前接收一个静止物面文件。运动、尺寸场和 Full OverSet 请使用对应的单机程序。
+在 ParaView 打开 `results/distributed/mesh.pvtu`，保留目录中的全部 `partN.vtu`。输出目录必须尚不存在。省略 `--out` 和 `--inline-vtu` 可以只生成网格并查看计时。追加 `--repeat 5` 会先预热一次，再独立建网五次。重复计时不能同时写文件。至少提供一个流体种子，可重复使用 `--seed`。每个进程至少需要一个根单元。若各进程的 `owned` 差别大，可加 `--predict-load` 比较。该程序当前接收一个静止物面文件。运动、尺寸场和 Full OverSet 请使用对应的单机程序。
 
 ## 单机多 GPU 三维 IBM（实验）
 
