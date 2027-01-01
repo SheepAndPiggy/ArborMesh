@@ -1,5 +1,6 @@
 #include "PartitionOps.hpp"
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -124,6 +125,47 @@ WindowBlock::WindowBlock(const GridGeometry& g,RootWindow3D box):roots(box) {
     hi=morton::encode(last[0],last[1],last[2]);
 }
 
+std::vector<MortonCode> rootInterval(const GridGeometry& g,unsigned begin,unsigned end) {
+    using Shape=std::array<unsigned,3>;
+    const Shape size{g.rootCount[0],g.rootCount[1],g.rootCount[2]};
+    const unsigned longest=*std::max_element(size.begin(),size.end());
+    if (!g.unitLevel || g.unitLevel>morton::kBitsPerAxis+1 ||
+        longest>(1u<<morton::kBitsPerAxis)/unitsPerRoot(g) ||
+        begin>=end || end>std::uint64_t(size[0])*size[1]*size[2])
+        throw std::invalid_argument("invalid local root interval");
+    const unsigned shift=3*(g.unitLevel-kBaseLevel);
+    std::vector<MortonCode> result;
+    result.reserve(end-begin);
+    // Each octant is a Morton interval. Its physical intersection with
+    // the rectangular root lattice is itself an origin-aligned box.
+    // Skip its clipped volume, but advance the code by its full volume.
+    auto visit=[&](auto&& self,Shape extent,unsigned width,MortonCode base,
+                   std::uint64_t skip,std::uint64_t take) -> void {
+        if (extent[0]==width && extent[1]==width && extent[2]==width) {
+            for (auto i=skip;i<skip+take;++i) result.push_back((base+i)<<shift);
+            return;
+        }
+        const auto half=width/2;
+        const auto stride=std::uint64_t(half)*half*half;
+        for (unsigned k=0;k<8 && take;++k) {
+            Shape part;
+            std::uint64_t volume=1;
+            for (unsigned a=0;a<3;++a) {
+                const auto low=std::min(half,extent[a]);
+                part[a]=k&(1u<<a) ? extent[a]-low : low;
+                volume*=part[a];
+            }
+            if (volume<=skip) {skip-=volume;continue;}
+            const auto count=std::min(take,volume-skip);
+            self(self,part,half,base+k*stride,skip,count);
+            take-=count;
+            skip=0;
+        }
+    };
+    visit(visit,size,std::bit_ceil(longest),0,begin,end-begin);
+    return result;
+}
+
 Roots divide(const GridGeometry& g,unsigned ranks,const RootWindow3D* window,bool exterior) {
     if (!window) return divide(g,ranks,std::span<const WindowBlock>{},false);
     const WindowBlock only(g,*window);
@@ -216,11 +258,12 @@ void selectShell(const GridGeometry& g,const Roots& plan,Subdomain& part) {
     }
 }
 
-Migration rebalance(Roots& plan,const GridGeometry& g,std::span<const unsigned> weights) {
-    if (weights.size()!=plan.codes.size() || weights.empty() || plan.first.size()<3)
+Migration balanceCuts(std::vector<unsigned>& cuts,std::span<const unsigned> weights) {
+    if (weights.empty() || cuts.size()<3 || cuts.front()!=0 || cuts.back()!=weights.size() ||
+        std::adjacent_find(cuts.begin(),cuts.end(),std::greater_equal<unsigned>{})!=cuts.end())
         throw std::invalid_argument("one measured leaf count per root required");
-    const unsigned ranks=plan.first.size()-1;
-    const auto old=plan.first;
+    const unsigned ranks=cuts.size()-1;
+    const auto old=cuts;
     Migration out;
     out.incoming.resize(ranks);
     std::vector<std::uint64_t> prefix(weights.size()+1);
@@ -257,17 +300,17 @@ Migration rebalance(Roots& plan,const GridGeometry& g,std::span<const unsigned> 
     std::vector<unsigned> right(ranks);
     for (unsigned r=1;r<ranks;++r) right[r]=reach(right[r-1],low);
     for (unsigned r=ranks-1;r>0;--r) {
-        const auto last=plan.first[r+1];
+        const auto last=cuts[r+1];
         const auto need=prefix[last]>low ? prefix[last]-low : 0;
         const auto left=std::lower_bound(prefix.begin(),prefix.end(),need)-prefix.begin();
-        plan.first[r]=std::clamp(old[r],std::max(unsigned(left),r),std::min(right[r],last-1));
+        cuts[r]=std::clamp(old[r],std::max(unsigned(left),r),std::min(right[r],last-1));
     }
     for (unsigned r=0;r<ranks;++r) {
-        if (old[r]==plan.first[r] && old[r+1]==plan.first[r+1]) continue;
-        auto start=plan.first[r];
+        if (old[r]==cuts[r] && old[r+1]==cuts[r+1]) continue;
+        auto start=cuts[r];
         unsigned src=std::upper_bound(old.begin(),old.end(),start)-old.begin()-1;
-        while (start<plan.first[r+1]) {
-            const unsigned end=std::min(plan.first[r+1],old[src+1]);
+        while (start<cuts[r+1]) {
+            const unsigned end=std::min(cuts[r+1],old[src+1]);
             const unsigned count=prefix[end]-prefix[start];
             out.incoming[r].push_back({src,unsigned(prefix[start]-prefix[old[src]]),count});
             if (src!=r) out.moved+=count;
@@ -275,7 +318,13 @@ Migration rebalance(Roots& plan,const GridGeometry& g,std::span<const unsigned> 
             ++src;
         }
     }
-    discover(plan,g);
+    return out;
+}
+
+Migration rebalance(Roots& plan,const GridGeometry& g,std::span<const unsigned> weights) {
+    if (weights.size()!=plan.codes.size()) throw std::invalid_argument("one measured leaf count per root required");
+    auto out=balanceCuts(plan.first,weights);
+    if (out.before!=out.after) discover(plan,g);
     return out;
 }
 

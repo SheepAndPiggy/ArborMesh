@@ -1,5 +1,6 @@
 #include "../src/3D/PartitionOps.hpp"
 #include <algorithm>
+#include <bit>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
@@ -26,6 +27,43 @@ GridGeometry lattice(unsigned roots) {
     g.rootCount[0]=roots;
     for (unsigned i=0;i<3;++i) g.unitCount[i]=unitsPerRoot(g)*g.rootCount[i];
     return g;
+}
+
+void checkIntervals() {
+    // Independent enumerate-and-sort reference, including skinny lattices,
+    // partial octants, cuts through complete octants and high Morton bits.
+    for (unsigned x=1;x<=11;++x) for (unsigned y=1;y<=8;++y) for (unsigned z=1;z<=6;++z) {
+        GridGeometry g;
+        g.rootCount[0]=x; g.rootCount[1]=y; g.rootCount[2]=z;
+        for (unsigned level:{1u,8u,22u-std::bit_width(std::max({x,y,z})-1)}) {
+            g.unitLevel=level;
+            const auto h=unitsPerRoot(g);
+            std::vector<MortonCode> expected;
+            for (unsigned k=0;k<z;++k) for (unsigned j=0;j<y;++j) for (unsigned i=0;i<x;++i)
+                expected.push_back(morton::encode(i*h,j*h,k*h));
+            std::sort(expected.begin(),expected.end());
+            check(rootInterval(g,0,x*y*z)==expected,"full Morton interval");
+            for (unsigned first=0;first<expected.size();) {
+                const auto last=std::min(x*y*z,first+1+(first*13+x*y)%29);
+                const auto local=rootInterval(g,first,last);
+                check(local.size()==last-first && std::equal(local.begin(),local.end(),expected.begin()+first),
+                      "clipped Morton interval");
+                first=last;
+            }
+        }
+    }
+    GridGeometry big;
+    big.rootCount[0]=65535;
+    big.rootCount[1]=65537;
+    big.unitLevel=5;
+    const auto tail=rootInterval(big,UINT32_MAX-3,UINT32_MAX);
+    const auto h=unitsPerRoot(big);
+    for (unsigned i=0;i<3;++i)
+        check(tail.at(i)==morton::encode((65532+i)*h,65536*h,0),"last 32-bit root interval");
+    bool rejected=false;
+    try {rootInterval(big,9,9);}
+    catch (const std::invalid_argument&) {rejected=true;}
+    check(rejected,"empty rank accepted");
 }
 
 Migration test(std::span<const unsigned> w,unsigned ranks) {
@@ -67,6 +105,7 @@ Migration test(std::span<const unsigned> w,unsigned ranks) {
 
 int main() {
     try {
+        checkIntervals();
         auto grid=lattice(8);
         grid.upper[0]=8; grid.upper[1]=grid.upper[2]=1;
         const auto plan=divide(grid,4);

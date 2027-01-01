@@ -61,6 +61,8 @@ Roots divide(const GridGeometry& grid,unsigned ranks,const RootWindow3D* window=
 // Blocks must outlive the resulting ranges and their copies.
 Roots divide(const GridGeometry& grid,unsigned ranks,std::span<const WindowBlock> blocks,bool exterior);
 unsigned owner(std::span<const Range> ranges,MortonCode key);
+// Half-open ranks within the sorted full-domain root sequence.
+std::vector<MortonCode> rootInterval(const GridGeometry& grid,unsigned begin,unsigned end);
 
 struct WindowInvalidated {};
 struct WindowSeam;
@@ -95,6 +97,7 @@ struct Migration {
     std::vector<std::vector<Slice>> incoming;
 };
 Migration rebalance(Roots& plan,const GridGeometry& grid,std::span<const unsigned> rootLeaves);
+Migration balanceCuts(std::vector<unsigned>& cuts,std::span<const unsigned> weights);
 
 // Probe a point on the other side of a face. A whole root belongs to one
 // rank, so all quadrants across a face have the same destination.

@@ -152,7 +152,7 @@ void compare(MPI_Comm comm,int device,const MpiIbmInput& input) {
              <<" hanging="<<fine<<" periodic="<<wrap<<" keys="<<total[0]<<std::endl;
 }
 
-void check(MPI_Comm comm,unsigned level,double half) {
+void check(MPI_Comm comm,unsigned level,double half,bool sweep) {
     int rank;
     MPI_Comm_rank(comm,&rank);
     const int device=MpiIbm3D::localDevice(comm);
@@ -169,13 +169,28 @@ void check(MPI_Comm comm,unsigned level,double half) {
         q.wall.triangles.push_back({f[0],f[1],f[2]});
         q.wall.triangles.push_back({f[0],f[2],f[3]});
     }
-    if (half) {
-        q.domain={{-half,-half,-half},{half,half,half}};
-        q.rootSize={half/2,half/2,half/2};
+    if (half || sweep) {
         q.level=level;
         q.seeds={{-1.4,-1.4,-.9}};
         for (auto& p:q.wall.positions)
             p={std::copysign(.35,p.x),std::copysign(.35,p.y),std::copysign(.35,p.z)};
+        if (sweep) {
+            q.rootSize={.75,.75,.75};
+            for (auto [x,y,z]:std::initializer_list<std::array<int,3>>{
+                     {16,16,16},{64,64,64},{128,128,128},{192,128,80},
+                     {256,256,256},{372,372,372},{468,468,468}}) {
+                q.domain={{-.375*x,-.375*y,-.375*z},{.375*x,.375*y,.375*z}};
+                q.predict=false;
+                compare(comm,device,q);
+                if (x==192) {
+                    q.predict=true;
+                    compare(comm,device,q);
+                }
+            }
+            return;
+        }
+        q.domain={{-half,-half,-half},{half,half,half}};
+        q.rootSize={half/2,half/2,half/2};
         compare(comm,device,q);
         return;
     }
@@ -203,14 +218,15 @@ int main(int argc,char** argv) {
     MPI_Comm_size(MPI_COMM_WORLD,&size);
     try {
         const bool scale=argc==4 && std::string_view(argv[1])=="--scale";
-        require(argc<=2 || scale,"usage: mpi_ibm_test [level | --scale level half-extent]");
-        const auto level=argc>1 ? std::stoul(argv[scale ? 2 : 1]) : 6;
+        const bool sweep=argc==2 && std::string_view(argv[1])=="--root-sweep";
+        require(argc<=2 || scale,"usage: mpi_ibm_test [level | --scale level half-extent | --root-sweep]");
+        const auto level=argc>1 && !sweep ? std::stoul(argv[scale ? 2 : 1]) : 6;
         const auto half=scale ? std::stod(argv[3]) : 0.;
         require(level>=4 && level<=(scale ? 12u : 9u) && (!scale || half==1.5 || half==2.),
                 "use level 4..9, or --scale 4..12 with half-extent 1.5 or 2");
         MPI_Comm reversed;
         MPI_Comm_split(MPI_COMM_WORLD,0,size-1-rank,&reversed);
-        check(reversed,level,half);
+        check(reversed,level,half,sweep);
         MPI_Comm_free(&reversed);
         if (!rank) std::cout<<"MPI IBM checks passed"<<std::endl;
     } catch (const std::exception& e) {

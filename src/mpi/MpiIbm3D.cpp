@@ -180,12 +180,12 @@ RankFaces::Packets exchangeFaces(const Group& g,const RankFaces::Packets& send,M
 
 // A component shared through many patches contributes one link per
 // distinct pair of local labels. Only this graph is shared globally.
-Stitch reconcile(const Group& g,const GridGeometry& grid,const Roots& plan,const Border& mine,
+Stitch reconcile(const Group& g,const GridGeometry& grid,std::span<const Range> ranges,const Border& mine,
                  MpiIbmStats& stats) {
     std::optional<RankFaces> faces;
     RankFaces::Packets send;
     g.local([&] {
-        faces.emplace(grid,plan.ranges,g.rank,mine);
+        faces.emplace(grid,ranges,g.rank,mine);
         send=faces->describe();
     });
     {
@@ -280,14 +280,22 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
     g.broadcast(in.wall.triangles);
     g.broadcast(in.seeds);
     GridGeometry grid;
-    Roots plan;
+    std::vector<unsigned> cuts;
+    std::vector<MortonCode> roots;
+    std::vector<Range> ranges;
+    std::vector<std::array<MortonCode,2>> endpoints;
     g.local([&] {
         grid=OcTreeData::describeGrid(in.domain,in.rootSize,false,in.periodic);
         if (!in.level || in.level>grid.unitLevel)
             throw std::invalid_argument("invalid MPI mesh level");
         if (in.level>kBaseLevel && !closure::supported(grid,in.level))
             throw std::invalid_argument("MPI split encoding requires a spare lattice level beyond level 8");
-        plan=divide(grid,g.size);
+        const auto count=std::uint64_t(grid.rootCount[0])*grid.rootCount[1]*grid.rootCount[2];
+        if (count<unsigned(g.size)) throw std::invalid_argument("MPI needs at least one root per rank");
+        for (std::uint64_t r=0;r<=unsigned(g.size);++r) cuts.push_back(unsigned(count*r/g.size));
+        roots=rootInterval(grid,cuts[g.rank],cuts[g.rank+1]);
+        endpoints.resize(g.size);
+        ranges.resize(g.size);
         s.prefix.resize(g.size+1);
     });
     stats.input=MPI_Wtime()-start;
@@ -297,28 +305,35 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
         in.wall={};
     });
     stats.geometry=MPI_Wtime()-begin;
-    auto roots=[&] {
-        return std::span<const MortonCode>(plan.codes).subspan(
-            plan.first[g.rank],plan.first[g.rank+1]-plan.first[g.rank]);
-    };
     begin=MPI_Wtime();
     if (in.predict && g.size>1 && in.level>1) {
+        const auto first=cuts[g.rank],last=cuts[g.rank+1];
         std::vector<unsigned> weights,local;
         std::vector<int> counts,offsets;
         g.local([&] {
-            if (plan.codes.size()>INT_MAX) throw std::length_error("MPI pilot root count exceeds INT_MAX");
-            local=part.forecast(grid,roots(),in.level);
-            weights.resize(plan.codes.size());
+            if (cuts.back()>INT_MAX) throw std::length_error("MPI pilot root count exceeds INT_MAX");
+            local=part.forecast(grid,roots,in.level);
+            if (g.rank) return;
+            weights.resize(cuts.back());
             for (int r=0;r<g.size;++r) {
-                counts.push_back(int(plan.first[r+1]-plan.first[r]));
-                offsets.push_back(int(plan.first[r]));
+                counts.push_back(int(cuts[r+1]-cuts[r]));
+                offsets.push_back(int(cuts[r]));
             }
         });
-        mpi(MPI_Allgatherv(local.data(),int(local.size()),MPI_UNSIGNED,weights.data(),counts.data(),
-                           offsets.data(),MPI_UNSIGNED,g.comm));
-        g.local([&] {rebalance(plan,grid,weights);});
+        mpi(MPI_Gatherv(local.data(),int(local.size()),MPI_UNSIGNED,weights.data(),counts.data(),
+                        offsets.data(),MPI_UNSIGNED,0,g.comm));
+        g.local([&] {if (!g.rank) balanceCuts(cuts,weights);});
+        // The final cut is the common total and needs no broadcast.
+        mpi(MPI_Bcast(cuts.data(),g.size,MPI_UNSIGNED,0,g.comm));
+        g.local([&] {
+            if (first!=cuts[g.rank] || last!=cuts[g.rank+1])
+                roots=rootInterval(grid,cuts[g.rank],cuts[g.rank+1]);
+        });
     }
-    const auto range=plan.ranges[g.rank];
+    const MortonCode bounds[]={roots.front(),lastDescendant(grid,roots.back(),kBaseLevel)};
+    mpi(MPI_Allgather(bounds,2,MPI_UINT64_T,endpoints.data(),2,MPI_UINT64_T,g.comm));
+    for (int r=0;r<g.size;++r) ranges[r]={endpoints[r][0],endpoints[r][1]};
+    const auto range=ranges[g.rank];
     std::vector<mesh::Vec3d> seeds;
     g.local([&] {
         for (const auto p:in.seeds) {
@@ -327,11 +342,11 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
             if (range.owns(key)) seeds.push_back(p);
         }
     });
-    stats.roots=roots().size();
+    stats.roots=roots.size();
     stats.partition=MPI_Wtime()-begin;
     begin=MPI_Wtime();
     g.local([&] {
-        part.refine(grid,roots(),in.level);
+        part.refine(grid,roots,in.level);
         check(cudaStreamSynchronize(nullptr),"finish distributed primary tree");
     });
     stats.primary=part.tree.leafCount();
@@ -339,7 +354,7 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
     if (in.level>kBaseLevel) {
         begin=MPI_Wtime();
         g.local([&] {
-            part.requests.build(part.tree.deviceView(),stats.roots,in.level,plan.ranges,plan.region);
+            part.requests.build(part.tree.deviceView(),stats.roots,in.level,ranges,{});
             if (!part.requests.ready) throw std::length_error("MPI split workspace unavailable");
         });
         stats.balance=MPI_Wtime()-begin;
@@ -348,7 +363,7 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
         stats.exchange=MPI_Wtime()-begin;
         begin=MPI_Wtime();
         g.local([&] {
-            part.complete(range,roots(),in.level,g.rank,keys);
+            part.complete(range,roots,in.level,g.rank,keys);
             check(cudaStreamSynchronize(nullptr),"finish distributed balance");
         });
         stats.balance+=MPI_Wtime()-begin;
@@ -363,7 +378,7 @@ MpiIbm3D::MpiIbm3D(MPI_Comm comm,int device,const MpiIbmInput* root) {
     stats.borderLeaves=border.leaves.size();
     stats.classification=MPI_Wtime()-begin;
     begin=MPI_Wtime();
-    const auto local=reconcile(g,grid,plan,border,stats);
+    const auto local=reconcile(g,grid,ranges,border,stats);
     stats.stitch=MPI_Wtime()-begin;
     begin=MPI_Wtime();
     g.local([&] {
