@@ -307,7 +307,7 @@ void moving(const Options& o,const mesh::Geometry& reference,mesh::Vec3d size,oc
         std::cout<<"frame="<<i<<" time="<<poses.times[i]<<" held="<<s.held
                  <<" layout_held="<<s.layoutHeld<<" regions="<<regions<<" window_pairs="<<links/2
                  <<" leaves="<<total<<" peak_owned="<<peak<<" changed_roots="<<s.changedRoots
-                 <<" roots="<<s.rootCount<<" reused_leaves="<<s.reusedLeaves
+                 <<" roots="<<s.rootCount<<" root_tests="<<s.rootTests<<" reused_leaves="<<s.reusedLeaves
                  <<" relocated="<<s.relocatedLeaves<<" migrated="<<s.migratedLeaves
                  <<" assembled="<<s.assembledLeaves<<" balance_visits="<<s.balanceVisits
                  <<" balance_writes="<<s.balanceWrites<<" direct="<<s.directBalance

@@ -45,23 +45,55 @@ Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool 
 }
 
 std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& g,
-    const mesh::Geometry& old,const mesh::Geometry& next,double support,std::vector<unsigned>* moved) {
-    const auto [before,after]=changedBounds(old,next,support!=0,moved);
+    const mesh::Geometry& old,const mesh::Geometry& next,double support,std::vector<unsigned>* moved,
+    unsigned* tested) {
+    auto [before,after]=changedBounds(old,next,support!=0,moved);
     const auto inf=std::numeric_limits<double>::infinity();
-    std::vector<std::uint8_t> changed(plan.codes.size());
-    for (std::size_t i=0;i<plan.codes.size();++i) {
-        const auto root=cellBox(g,plan.codes[i],kBaseLevel);
-        auto overlaps=[&](const surface::BoxD& box) {
-            double gap[3];
-            for (int k=0;k<3;++k) {
-                gap[k]=std::max({0.,root.lo[k]-std::nextafter(box.hi[k],inf),
-                                     std::nextafter(box.lo[k],-inf)-root.hi[k]});
-                if (gap[k]>support*(1+1.e-12)) return false;
-            }
-            return std::hypot(gap[0],gap[1],gap[2])<=support*(1+1.e-12);
-        };
-        changed[i]=overlaps(before) || overlaps(after);
+    const auto limit=support*(1+1.e-12);
+    for (auto box:{&before,&after}) for (int k=0;k<3;++k) {
+        box->hi[k]=std::nextafter(box->hi[k],inf);
+        box->lo[k]=std::nextafter(box->lo[k],-inf);
     }
+    auto overlaps=[&](const surface::BoxD& root,const surface::BoxD& box,bool exact) {
+        double gap[3];
+        for (int k=0;k<3;++k) {
+            gap[k]=std::max({0.,root.lo[k]-box.hi[k],box.lo[k]-root.hi[k]});
+            if (gap[k]>limit) return false;
+        }
+        return !exact || !support || std::hypot(gap[0],gap[1],gap[2])<=limit;
+    };
+    std::vector<std::uint8_t> changed(plan.codes.size());
+    unsigned count=0;
+    // A common high-bit prefix bounds all roots in this sorted interval,
+    // including when a window or the edge of the domain leaves gaps.
+    auto visit=[&](auto&& self,std::size_t first,std::size_t end) -> void {
+        if (end-first<=16) {
+            count+=end-first;
+            for (auto i=first;i<end;++i) {
+                const auto root=cellBox(g,plan.codes[i],kBaseLevel);
+                changed[i]=overlaps(root,before,true) || overlaps(root,after,true);
+            }
+            return;
+        }
+        const auto low=plan.codes[first],high=plan.codes[end-1];
+        const auto bit=std::bit_floor(low^high);
+        const auto mask=bit|(bit-1);
+        unsigned lo[3],hi[3];
+        morton::decode(low&~mask,lo[0],lo[1],lo[2]);
+        morton::decode(high|mask,hi[0],hi[1],hi[2]);
+        surface::BoxD bounds;
+        for (int a=0;a<3;++a) {
+            bounds.lo[a]=worldCoordinate(g,a,lo[a]);
+            bounds.hi[a]=worldCoordinate(g,a,std::min(hi[a]+1,g.unitCount[a]));
+        }
+        if (!overlaps(bounds,before,false) && !overlaps(bounds,after,false)) return;
+        const auto mid=std::lower_bound(plan.codes.begin()+first,plan.codes.begin()+end,
+                                       (low&~mask)|bit)-plan.codes.begin();
+        self(self,first,mid);
+        self(self,mid,end);
+    };
+    visit(visit,0,plan.codes.size());
+    if (tested) *tested=count;
     return changed;
 }
 

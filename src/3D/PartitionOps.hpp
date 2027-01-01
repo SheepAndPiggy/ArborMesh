@@ -88,7 +88,7 @@ Changes changedBounds(const mesh::Geometry& old,const mesh::Geometry& next,bool 
 // the field's full support radius to expand both complete surface bounds.
 std::vector<std::uint8_t> changedRoots(const Roots& plan,const GridGeometry& grid,
     const mesh::Geometry& old,const mesh::Geometry& next,double support,
-    std::vector<unsigned>* moved=nullptr);
+    std::vector<unsigned>* moved=nullptr,unsigned* tested=nullptr);
 
 struct Slice {unsigned source,first,count;};
 struct Migration {

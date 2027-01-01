@@ -661,8 +661,9 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
                                       (options.sizing->gradation-1) : 0.;
     const bool trackContacts=options.trackMotion && options.sizing && options.sizing->stableContacts;
     std::vector<unsigned> moved;
+    unsigned tested=0;
     const auto dirty=prior ? partition::changedRoots(plan,g,prior->wall,surface,radius,
-                                                     trackContacts ? &moved : nullptr) :
+                                                     trackContacts ? &moved : nullptr,&tested) :
                              std::vector<std::uint8_t>(plan.codes.size(),1);
 
     std::vector<MortonCode> seedKeys;
@@ -681,6 +682,7 @@ MultiGpuIbm3D::MultiGpuIbm3D(const std::vector<int>& devices,const Domain& domai
     auto& stats=s.stats;
     stats.frame=previous ? previous->stats.frame+1 : 1;
     stats.rootCount=plan.codes.size();
+    stats.rootTests=tested;
     stats.geometryTriangles=surface.triangles.size();
     stats.changedRoots=std::count(dirty.begin(),dirty.end(),1);
     std::vector<unsigned> stopped;

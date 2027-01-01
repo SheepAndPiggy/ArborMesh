@@ -122,6 +122,63 @@ void checkIntervals() {
     check(rejected,"empty rank accepted");
 }
 
+// Independent full scan with the original closed-box predicate. Include
+// one-ulp contacts, a jump with a gap, and an unchanged remote triangle.
+void checkMotionSearch() {
+    unsigned cases=0;
+    for (unsigned depth:{1u,7u,17u}) {
+        GridGeometry g;
+        g.unitLevel=depth;
+        g.periodic=PeriodicAxes::X|PeriodicAxes::Z;
+        const unsigned shape[]={29,19,23};
+        for (int a=0;a<3;++a) {
+            g.rootCount[a]=shape[a];
+            g.unitCount[a]=shape[a]*unitsPerRoot(g);
+            g.origin[a]=-3.2+a;
+            g.rootSize[a]=.17+.04*a;
+            g.upper[a]=g.origin[a]+shape[a]*g.rootSize[a];
+        }
+        const RootWindow3D window{{2,2,3},{22,16,20}};
+        for (const auto& plan:{divide(g,3),divide(g,3,&window),divide(g,3,&window,true)}) {
+            for (unsigned k:{0u,1u,3u,15u,21u,25u,29u}) {
+                const auto x=worldCoordinate(g,0,k*unitsPerRoot(g));
+                mesh::Geometry wall;
+                wall.positions={{x,-.3,.1},{x,.4,.2},{x,.2,.7},
+                                {.5,-1.,1.},{.5,-1.,1.3},{.9,-1.,1.}};
+                wall.triangles={{0,1,2},{3,4,5}};
+                for (double end:{x,std::nextafter(x,4.),x-1.52}) {
+                    auto moved=wall;
+                    for (unsigned j=0;j<3;++j) moved.positions[j].x=end;
+                    for (double support:{0.,.17,.73,8.}) {
+                        const auto boxes=changedBounds(wall,moved,support!=0);
+                        unsigned tested=0;
+                        const auto marked=changedRoots(plan,g,wall,moved,support,nullptr,&tested);
+                        check(tested<=marked.size() && (support!=0 || tested<marked.size()),
+                              "missed sparse root rejection");
+                        for (unsigned i=0;i<plan.codes.size();++i) {
+                            const auto root=cellBox(g,plan.codes[i],kBaseLevel);
+                            auto hit=[&](const surface::BoxD& b) {
+                                const auto inf=std::numeric_limits<double>::infinity();
+                                double gap[3];
+                                for (int a=0;a<3;++a) {
+                                    gap[a]=std::max({0.,root.lo[a]-std::nextafter(b.hi[a],inf),
+                                                     std::nextafter(b.lo[a],-inf)-root.hi[a]});
+                                    if (gap[a]>support*(1+1.e-12)) return false;
+                                }
+                                return std::hypot(gap[0],gap[1],gap[2])<=support*(1+1.e-12);
+                            };
+                            check(marked[i]==(hit(boxes.before) || hit(boxes.after)),
+                                  "root search differs from exhaustive scan");
+                        }
+                        ++cases;
+                    }
+                }
+            }
+        }
+    }
+    std::cout<<cases<<" moving root searches passed\n";
+}
+
 Migration test(std::span<const unsigned> w,unsigned ranks) {
     const auto g=lattice(w.size());
     auto plan=divide(g,ranks);
@@ -163,6 +220,7 @@ int main() {
     try {
         checkIntervals();
         checkPeers();
+        checkMotionSearch();
         auto grid=lattice(8);
         grid.upper[0]=8; grid.upper[1]=grid.upper[2]=1;
         const auto plan=divide(grid,4);
